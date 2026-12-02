@@ -1,7 +1,5 @@
 import { isMainModule, runJobAsScript } from "../lib/jobRunner.js";
 import { resolveDueYoloBets } from "../services/arena/betResolution.service.js";
-import { scoreUnscoredBanbets } from "../services/arena/banbetScoring.service.js";
-import { ingestBanbetsFromBot } from "../services/arena/banbetIngest.service.js";
 
 /**
  * WORKER JOB — settle the Arena.
@@ -28,22 +26,18 @@ import { ingestBanbetsFromBot } from "../services/arena/banbetIngest.service.js"
  */
 
 export async function resolveYoloBetsJob() {
-  // Confirmations first: a banbet is a record only once the WSB bot has
-  // published it, and the scorer below only touches confirmed rows.
-  const ingested = await ingestBanbetsFromBot();
+  // BANBETS ARE NOT THIS JOB'S BUSINESS ANY MORE. Collecting, confirming,
+  // resolving and scoring them now lives in syncWsbBanbets, which runs on its
+  // own cadence with its own checkpoint. Two jobs writing one lifecycle is the
+  // bug this split removes.
   const resolved = await resolveDueYoloBets();
-  const scored = await scoreUnscoredBanbets();
 
   return {
-    banbetIngest: ingested,
     yoloBets: resolved,
-    banbets: scored,
     // Surfaced rather than swallowed: bets whose window has passed but whose
     // bars never arrived are a DATA gap, and a silent zero here would look
     // exactly like a quiet week.
     unresolvableForMissingBars: resolved.unresolvable,
-    banbetsUnscoredForMissingHistory:
-      scored.skippedNoEntryPrice + scored.skippedNoVolatility,
   };
 }
 

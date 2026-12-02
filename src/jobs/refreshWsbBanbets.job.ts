@@ -3,7 +3,11 @@ import { prisma } from "../lib/prisma.js";
 import { num } from "../lib/numeric.js";
 import { readSocialItems } from "../repositories/socialSnapshots.repository.js";
 import { readLastQuotes } from "../repositories/wsbPortfolio.repository.js";
-import { upsertBanbets, expireDueBanbets } from "../repositories/wsbBanbets.repository.js";
+import {
+  upsertBanbets,
+  expireDueBanbets,
+  countAwaitingOutcome,
+} from "../repositories/wsbBanbets.repository.js";
 import { extractBanbetsFromItems, resolveOutcome } from "../services/wsb/banbetExtractor.service.js";
 import type { BanbetOperator } from "../services/wsb/wsb.types.js";
 
@@ -73,8 +77,14 @@ export async function refreshWsbBanbets(): Promise<JobMetadata> {
     : 0;
 
   // ── 2. Resolve ─────────────────────────────────────────────────────────────
+  // CANDIDATES ONLY. A confirmed banbet is settled by r/wallstreetbets' bot,
+  // and the bot's verdict cannot be reproduced from a single price: this job
+  // reads the LAST stored quote, which may be days after the deadline, and a
+  // bet that hit its target intraday and gave it back would be scored as lost.
+  // Without this filter the job overwrote authoritative outcomes with that
+  // inference every WSB_REFRESH_SECONDS.
   const due = await prisma.wsbBanbets.findMany({
-    where: { status: "open", expiresAt: { lt: now } },
+    where: { status: "open", expiresAt: { lt: now }, confirmation: "candidate" },
     take: RESOLVE_BATCH,
     select: { id: true, ticker: true, operator: true, targetPrice: true },
   });
@@ -100,6 +110,7 @@ export async function refreshWsbBanbets(): Promise<JobMetadata> {
 
   // ── 3. Expire ──────────────────────────────────────────────────────────────
   const expired = await expireDueBanbets(now);
+  const awaitingBotOutcome = await countAwaitingOutcome(now);
 
   return {
     itemsScanned: items.length,
@@ -109,7 +120,13 @@ export async function refreshWsbBanbets(): Promise<JobMetadata> {
     resolvedWon: won,
     resolvedLost: lost,
     expired,
+    // Confirmed records past their deadline with no bot verdict yet. Reported
+    // here because this job no longer touches them, so a number that only grows
+    // is the signal that outcome messages are being missed.
+    awaitingBotOutcome,
     isMock,
+    /** These three phases now only ever touch inferred candidates. */
+    scope: "candidates",
   };
 }
 

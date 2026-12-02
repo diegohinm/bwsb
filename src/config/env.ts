@@ -554,6 +554,55 @@ const envSchema = z.object({
    */
   ARCTIC_SHIFT_MAX_CATCHUP_HOURS: intEnv(24, 1, 8_760),
 
+  // ── The banbet bot's own stream ──────────────────────────────────────────
+  //
+  // FOUR VARIABLES, not the dozen a feature like this invites. Everything else
+  // it needs — the archive's base URL, its request pacing, the worker's
+  // interval — already exists and is reused rather than shadowed by a second
+  // setting that could disagree with the first.
+
+  /** Kill switch. False stops the dedicated stream; stored comments still ingest. */
+  WSB_BANBET_ENABLED: boolFromString(true),
+
+  /**
+   * The bot that owns the protocol. CONFIGURABLE because it is the one thing
+   * most likely to change without warning: if r/wallstreetbets moves the bot
+   * to another handle, every banbet silently stops being a record, and a
+   * redeploy to fix a string is a bad way to find that out.
+   */
+  WSB_BANBET_BOT_AUTHOR: z.string().trim().min(1).default("verified-trader"),
+
+  WSB_BANBET_SUBREDDIT: z.string().trim().min(1).default("wallstreetbets"),
+
+  /** Rows per archive request. The API rejects anything above 100. */
+  WSB_BANBET_FETCH_LIMIT: intEnv(100, 1, 100),
+
+  /**
+   * How far a cold start reaches when there is no checkpoint. Deliberately
+   * modest: recovering the full history is a BACKFILL, which is a deliberate
+   * command, not something a first tick should begin on its own.
+   */
+  WSB_BANBET_INITIAL_LOOKBACK_DAYS: intEnv(35, 1, 3_650),
+
+  /**
+   * Rewind applied to the checkpoint before resuming. The archive's `after` is
+   * EXCLUSIVE and several of the bot's comments can share one second, so
+   * resuming exactly at the checkpoint can step over a sibling of the last row
+   * stored. Re-reading a little is free — the upsert absorbs it — and a hole is
+   * not recoverable without noticing it first.
+   */
+  WSB_BANBET_OVERLAP_SECONDS: intEnv(120, 0, 86_400),
+
+  /** Abort an archive request that hangs. */
+  WSB_BANBET_REQUEST_TIMEOUT_MS: intEnv(30_000, 1_000, 300_000),
+
+  /**
+   * How often the dedicated banbet loop ticks. A minute by default: the bot's
+   * verdicts are what the leaderboard is made of, and one request to a free
+   * archive is cheap enough that the interval is about freshness, not cost.
+   */
+  WSB_BANBET_REFRESH_SECONDS: intEnv(60, 30, 86_400),
+
   /**
    * Whether the metered provider may be used as a fallback at all.
    *

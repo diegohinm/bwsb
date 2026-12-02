@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   isBanbetErrorMessage,
+  isBanbetProtocolMessage,
   isBanbetStatusMessage,
   isNonBetBotMessage,
   parseBanbetCommand,
@@ -156,8 +157,15 @@ describe("the bot's outcome", () => {
     assert.equal(r?.ticker, "SNDK");
     assert.equal(r?.entryPrice, 1548.17);
     assert.equal(r?.targetPrice, 2000);
-    assert.equal(r?.movePercent, 29.2);
+    // The bot's own rounded figure…
+    assert.equal(r?.reportedMovePct, 29.2);
+    // …and the exact one computed from the two prices, which is what scores.
+    // ((2000 - 1548.17) / 1548.17) * 100 = 29.18478…
+    assert.ok(Math.abs(r!.targetMovePct - 29.18478) < 1e-4, String(r!.targetMovePct));
     assert.equal(r?.side, "bull");
+    // "4w 2d" is accurate to the day, not the second.
+    assert.equal(r?.durationSeconds, (4 * 7 + 2) * 86_400);
+    assert.equal(r?.durationPrecision, "day");
   });
 
   it("keeps the bot's own W/L tally as an independent check", () => {
@@ -222,6 +230,54 @@ describe("realized return", () => {
     // successful bear below a failed one.
     const r = parseBanbetResult(WON);
     assert.equal(r?.side, "bear");
-    assert.ok((realizedReturnPercent("won", r!.movePercent) ?? 0) > 0);
+    assert.ok((realizedReturnPercent("won", r!.targetMovePct) ?? 0) > 0);
+  });
+});
+
+describe("is this message part of the banbet protocol at all?", () => {
+  // VERBATIM, from the collected corpus. u/verified-trader is not only the
+  // banbet bot: the same account publishes position-verification cards and
+  // writes ordinary comments. 1,268 of its 10,304 collected messages are one
+  // of those, and every one of them used to be counted as a PARSE FAILURE --
+  // which left the metric permanently non-zero and therefore useless as the
+  // alarm it exists to be.
+  const POSITION_CARD =
+    "**+121.001 SNDK** · open +$281 (+3.1%) https://i.redd.it/8mhyw6cqy14i1.png " +
+    "/u/fenton7's position, verified by the app.";
+  const HUMAN_COMMENT =
+    "Board broke from Reddit update. E are all verified traders";
+  const STATUS_TABLE = [
+    "| Ticker | Target | Entry | Current | Move | Expires |",
+    "|:---:|:---:|:---:|:---:|:---:|:---:|",
+    "| **SPY** ▼ | $718.00 (below) | $732.92 | $739.04 | -2.0% | Fri 4:00 PM ET |",
+  ].join("\n");
+
+  it("says a position-verification card is not a banbet", () => {
+    assert.equal(isBanbetProtocolMessage(POSITION_CARD), false);
+  });
+
+  it("says an ordinary comment is not a banbet", () => {
+    assert.equal(isBanbetProtocolMessage(HUMAN_COMMENT), false);
+  });
+
+  it("says an empty body is not a banbet", () => {
+    assert.equal(isBanbetProtocolMessage(""), false);
+    assert.equal(isBanbetProtocolMessage(null), false);
+    assert.equal(isBanbetProtocolMessage(undefined), false);
+  });
+
+  it("claims the status table, which never says the word", () => {
+    // The one in-scope shape with no literal "banbet" in it: the reply to a
+    // bare !banbet. Excluding it would hide a real format change.
+    assert.ok(!/banbet/i.test(STATUS_TABLE));
+    assert.equal(isBanbetProtocolMessage(STATUS_TABLE), true);
+  });
+
+  it("claims anything that says banbet, so a malformed one still raises", () => {
+    assert.equal(isBanbetProtocolMessage("**BanBet Created** but then garbage"), true);
+    assert.equal(isBanbetProtocolMessage("!banbet TSLA +5% 1d"), true);
+    // Even prose: a false alarm an operator can dismiss beats a format change
+    // nobody notices.
+    assert.equal(isBanbetProtocolMessage("I issue banbets on the regular."), true);
   });
 });

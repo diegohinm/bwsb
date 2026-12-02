@@ -4,13 +4,18 @@ import { asyncHandler, ok } from "../lib/response.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { prisma } from "../lib/prisma.js";
 import { readArenaSeason } from "../services/arena/arenaSeason.service.js";
+import { readBanbetCoverage } from "../services/arena/banbetCoverage.service.js";
+import { readBanbetUserHistory } from "../services/arena/banbetUserHistory.service.js";
 import {
   isBetStatusFilter,
   isBetType,
+  isLeaderboardSort,
+  LEADERBOARD_SORTS,
   readArenaSummary,
   readYoloLeaderboard,
   type BetStatusFilter,
   type BetType,
+  type LeaderboardSort,
 } from "../services/arena/yoloLeaderboard.service.js";
 import { isYoloPeriod, YOLO_PERIODS, type YoloPeriod } from "../services/arena/yoloPeriods.js";
 import { createYoloBet, previewYoloBet } from "../services/arena/yoloBetCreate.service.js";
@@ -49,11 +54,25 @@ function readStatus(raw: unknown): BetStatusFilter {
   return isBetStatusFilter(value) ? value : "all";
 }
 
+function readSort(raw: unknown): LeaderboardSort {
+  const value = firstString(raw);
+  return isLeaderboardSort(value) ? value : "score";
+}
+function readDirection(raw: unknown): "asc" | "desc" | undefined {
+  const value = firstString(raw)?.toLowerCase();
+  return value === "asc" || value === "desc" ? value : undefined;
+}
+
 /**
  * GET /api/arena/leaderboard?type=banbet|yolopulse&period=daily|weekly|monthly|alltime
- *   &status=all|active|won|lost&page=1&pageSize=25&search=
+ *   &status=all|active|won|lost&page=1&pageSize=25&search=&sort=score&direction=desc
  *
  * Public. The two types are separate boards and are never summed.
+ *
+ * Sorting, searching and paging all happen on the server: the client asks for
+ * one page and gets one page, so a board with six hundred traders never
+ * becomes a six-hundred-row payload. `rank` stays the YOLO Score standing
+ * whatever the sort -- see LeaderboardRow.
  */
 yoloArenaRouter.get(
   "/arena/leaderboard",
@@ -69,7 +88,14 @@ yoloArenaRouter.get(
       page,
       pageSize,
       search: firstString(req.query.search),
+      sort: readSort(req.query.sort),
+      direction: readDirection(req.query.direction),
     });
+
+    // WHERE THE DATA CAME FROM, beside the data. Only for the banbet board:
+    // YOLOPulse bets are placed here and have no upstream archive to be behind
+    // on, so attaching a coverage report to them would be noise.
+    const coverage = type === "banbet" ? await readBanbetCoverage() : null;
 
     return res.json({
       data: result.rows,
@@ -79,9 +105,55 @@ yoloArenaRouter.get(
         // the standings, because an unresolved bet has moved nobody's score.
         status: readStatus(req.query.status),
         periods: YOLO_PERIODS,
+        sorts: LEADERBOARD_SORTS,
         scoringVersion: result.meta.scoringVersion ?? YOLO_SCORING_VERSION,
+        coverage,
       },
     });
+  }),
+);
+
+/**
+ * GET /api/arena/banbets/user/:handle?page=1&pageSize=25
+ *
+ * One redditor's captured banbet history, paginated, beside the official WSB
+ * tally the bot publishes. Public and read-only: these are public bets on a
+ * public subreddit, and requiring a login to read a scoreboard would be
+ * strange.
+ *
+ * KEYED ON THE PUBLIC HANDLE. No internal author hash is accepted or returned.
+ */
+yoloArenaRouter.get(
+  "/arena/banbets/user/:handle",
+  asyncHandler(async (req, res) => {
+    const handle = String(req.params.handle ?? "");
+    const page = Math.max(1, Number(firstString(req.query.page) ?? 1) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(firstString(req.query.pageSize) ?? 25) || 25));
+
+    const history = await readBanbetUserHistory({ handle, page, pageSize });
+    if (!history) {
+      // 404 and not an empty page: "this trader has no bets" and "we hold no
+      // such trader" are different answers and the client renders them
+      // differently.
+      return res.status(404).json({ error: { code: "not_found", message: "No banbets on record for that handle." } });
+    }
+    return res.json({
+      data: { handle: history.handle, official: history.official, captured: history.captured, entries: history.entries },
+      meta: {
+        page: history.page,
+        pageSize: history.pageSize,
+        total: history.total,
+        hasMore: history.page * history.pageSize < history.total,
+      },
+    });
+  }),
+);
+
+/** GET /api/arena/banbets/coverage — ingestion and archive-coverage status. Public. */
+yoloArenaRouter.get(
+  "/arena/banbets/coverage",
+  asyncHandler(async (_req, res) => {
+    return res.json({ data: await readBanbetCoverage() });
   }),
 );
 

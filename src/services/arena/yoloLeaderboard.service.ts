@@ -37,21 +37,66 @@ export function isBetStatusFilter(value: unknown): value is BetStatusFilter {
   return typeof value === "string" && (BET_STATUS_FILTERS as readonly string[]).includes(value);
 }
 
+export const LEADERBOARD_SORTS = [
+  "score",
+  "wins",
+  "losses",
+  "winRate",
+  "avgMove",
+  "avgWinTime",
+  "bestScore",
+  "avgScore",
+  "bets",
+  "handle",
+] as const;
+export type LeaderboardSort = (typeof LEADERBOARD_SORTS)[number];
+
+export function isLeaderboardSort(value: unknown): value is LeaderboardSort {
+  return typeof value === "string" && (LEADERBOARD_SORTS as readonly string[]).includes(value);
+}
+
 export interface LeaderboardRow {
+  /**
+   * THE OFFICIAL YOLO SCORE RANK, always. Re-sorting the table by win rate or
+   * average move changes the ORDER OF THE ROWS and nothing else: the number
+   * beside a user is their standing on the board, not their position in the
+   * current view. A rank that renumbered itself per column would quietly tell
+   * a user they were third when they were thirtieth.
+   */
   rank: number | null;
   /** Display handle: a Reddit username for banbets, a YOLOPulse name for ours. */
   handle: string;
-  userKey: string;
+  /**
+   * The key for looking this user's history up, which is their PUBLIC handle —
+   * never the internal author hash. A hash is a pseudonym the pipeline uses
+   * internally and has no business on the wire.
+   */
+  profileKey: string | null;
   bets: number;
   wins: number;
   losses: number;
-  /** Null rather than 0 when nothing has resolved — "no data" is not "0%". */
+  /**
+   * Resolved by the bot as neither a win nor a loss. Reported separately
+   * because it is NOT a defeat and must not be read as one.
+   */
+  expired: number;
+  /**
+   * Wins over DECIDED bets (wins + losses). Null rather than 0 when nothing
+   * has been decided — "no data" is not "0%". Expiries are excluded from the
+   * denominator: they are missing verdicts, not losses.
+   */
   winRate: number | null;
   /** Null when nothing in the window could be scored — never 0. */
   yoloScore: number | null;
   /** How many of this user's bets in the window carry a score. */
   scoredBets: number;
   avgDifficulty: number | null;
+  /** Mean score across this user's SCORED bets — quality, not participation. */
+  avgScore: number | null;
+  /** Mean target move across their bets, in percent. */
+  avgTargetMovePct: number | null;
+  /** Mean time their WINNING bets took, in seconds. */
+  avgWinningDurationSeconds: number | null;
   bestBet: {
     ticker: string;
     movePercent: number | null;
@@ -82,6 +127,9 @@ export interface LeaderboardResult {
     pageSize: number;
     minResolvedBetsForRanking: number;
     scoringVersion: string | null;
+    /** Echoed so the client can light the right column header. */
+    sort: LeaderboardSort;
+    direction: "asc" | "desc";
   };
 }
 
@@ -91,9 +139,13 @@ interface AggregateRow {
   bets: bigint;
   wins: bigint;
   losses: bigint;
+  expired: bigint;
   yolo_score: Prisma.Decimal | null;
   scored_bets: bigint;
   avg_difficulty: Prisma.Decimal | null;
+  avg_score: Prisma.Decimal | null;
+  avg_move: Prisma.Decimal | null;
+  avg_win_seconds: Prisma.Decimal | null;
   best_score: Prisma.Decimal | null;
   best_ticker: string | null;
   best_move: Prisma.Decimal | null;
@@ -123,9 +175,13 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
         count(*)::bigint AS bets,
         count(*) FILTER (WHERE b.status = 'won')::bigint AS wins,
         count(*) FILTER (WHERE b.status = 'lost')::bigint AS losses,
+        0::bigint AS expired,
         COALESCE(sum(b.score_delta), 0) AS yolo_score,
-        count(*) FILTER (WHERE b.scoring_version IS NOT NULL)::bigint AS scored_bets,
+        count(*) FILTER (WHERE b.score_delta IS NOT NULL)::bigint AS scored_bets,
         avg(b.difficulty) AS avg_difficulty,
+        avg(b.score_delta) FILTER (WHERE b.scoring_version IS NOT NULL) AS avg_score,
+        avg(abs(b.target_price - b.entry_price) / NULLIF(b.entry_price, 0) * 100) AS avg_move,
+        NULL::numeric AS avg_win_seconds,
         max(b.score_delta) FILTER (WHERE b.status = 'won') AS best_score,
         (array_agg(b.ticker ORDER BY b.score_delta DESC NULLS LAST))[1] AS best_ticker,
         (array_agg(
@@ -147,13 +203,32 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
   return Prisma.sql`
     SELECT
       b.username_hash AS user_key,
-      COALESCE(b.display_username, 'Redditor ' || left(b.username_hash, 6)) AS handle,
+      -- NO HASH IN THE OUTPUT. This used to fall back to a slice of the author
+      -- hash, which put an internal pseudonym on a public page for no gain.
+      --
+      -- max(), and the GROUP BY is on the hash ALONE. Grouping on the handle as
+      -- well would split one trader into two rows the moment any of their bets
+      -- carried a null handle -- same person, half a record each, twice on the
+      -- board.
+      max(b.display_username) AS handle,
       count(*)::bigint AS bets,
       count(*) FILTER (WHERE b.status = 'won')::bigint AS wins,
-      count(*) FILTER (WHERE b.status IN ('lost','expired'))::bigint AS losses,
+      -- LOSSES ARE LOSSES ONLY. Expired bets used to be folded in here, which
+      -- turned "the bot never called this one either way" into a defeat on a
+      -- public scoreboard. An expiry scores nothing (see banbetScore.service)
+      -- and is counted in its own column instead.
+      count(*) FILTER (WHERE b.status = 'lost')::bigint AS losses,
+      count(*) FILTER (WHERE b.status = 'expired')::bigint AS expired,
       COALESCE(sum(b.score_delta), 0) AS yolo_score,
-      count(*) FILTER (WHERE b.scoring_version IS NOT NULL)::bigint AS scored_bets,
+      count(*) FILTER (WHERE b.score_delta IS NOT NULL)::bigint AS scored_bets,
       avg(b.difficulty) AS avg_difficulty,
+      -- Averaged over SCORED rows only. Including unscored ones would divide a
+      -- real total by a larger count and understate every trader's average.
+      avg(b.score_delta) FILTER (WHERE b.scoring_version IS NOT NULL) AS avg_score,
+      avg(b.target_move) AS avg_move,
+      -- Winning bets only: how long a LOSS ran says nothing about how quickly
+      -- this trader is right, which is the question the column answers.
+      avg(b.duration_seconds) FILTER (WHERE b.status = 'won') AS avg_win_seconds,
       max(b.score_delta) FILTER (WHERE b.status = 'won') AS best_score,
       (array_agg(b.ticker ORDER BY b.score_delta DESC NULLS LAST))[1] AS best_ticker,
       (array_agg(
@@ -165,8 +240,18 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
     FROM wsb_banbets b
     WHERE ${windowClause}
       AND b.confirmation = 'confirmed'
+      AND b.is_mock = false
+      -- The awaiting_outcome state is deliberately absent: a bet past its
+      -- deadline with no verdict from the bot is unresolved, and an unresolved
+      -- bet has nothing to contribute to a ranking.
       AND b.status IN ('won','lost','expired')
-    GROUP BY b.username_hash, b.display_username`;
+      -- A BET WITH NO KNOWN BETTOR IS NOT A PERSON. It is a real bet and it
+      -- stays in the totals, but it cannot be a row on a leaderboard of
+      -- traders. Both forms are excluded: the per-bet unresolved key and the
+      -- legacy shared placeholder that preceded it.
+      AND left(b.username_hash, 11) <> 'unresolved_'
+      AND b.username_hash <> 'anon_unknown'
+    GROUP BY b.username_hash`;
 }
 
 const toNumber = (d: Prisma.Decimal | null): number | null => (d === null ? null : Number(d));
@@ -177,15 +262,23 @@ export async function readYoloLeaderboard(params: {
   page?: number;
   pageSize?: number;
   search?: string;
+  sort?: LeaderboardSort;
+  direction?: "asc" | "desc";
   now?: Date;
 }): Promise<LeaderboardResult> {
   const { type, period } = params;
   const page = Math.max(1, params.page ?? 1);
   const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+  const sort: LeaderboardSort = params.sort ?? "score";
+  const direction = params.direction ?? (sort === "handle" ? "asc" : "desc");
   const window = yoloPeriodBounds(period, params.now ?? new Date());
 
   const rows = await prisma.$queryRaw<AggregateRow[]>(aggregateSql(type, window.start, window.end));
 
+  // SEARCH RUNS BEFORE RANKING, on the server. A handle is matched
+  // case-insensitively as a substring, which is what a user typing three
+  // letters of a name expects; the best-bet ticker is matched too so "TSLA"
+  // finds the people who called it.
   const search = params.search?.trim().toLowerCase() ?? "";
   const filtered = search
     ? rows.filter(
@@ -199,16 +292,23 @@ export async function readYoloLeaderboard(params: {
     const bets = Number(r.bets);
     const wins = Number(r.wins);
     const losses = Number(r.losses);
-    const resolved = wins + losses;
+    const expired = Number(r.expired);
+    /** Bets the bot actually called one way or the other. */
+    const decided = wins + losses;
+    const resolved = decided + expired;
     return {
       userKey: r.user_key,
-      handle: r.handle ?? r.user_key.slice(0, 8),
+      // No handle means no public identity to show. "Anonymous trader" is the
+      // truthful label; the alternative was a slice of the author hash.
+      handle: r.handle?.trim() || "Anonymous trader",
+      profileKey: r.handle?.trim() || null,
       bets,
       wins,
       losses,
-      // NULL, not 0, when nothing resolved. "0%" is a claim about a record
-      // that does not exist.
-      winRate: resolved > 0 ? Math.round((wins / resolved) * 1000) / 10 : null,
+      expired,
+      // NULL, not 0, when nothing has been DECIDED. "0%" is a claim about a
+      // record that does not exist, and an expiry is not a loss.
+      winRate: decided > 0 ? Math.round((wins / decided) * 1000) / 10 : null,
       // NULL, NOT ZERO, when none of this user's bets could be scored. A
       // banbet whose entry price or volatility could not be reconstructed has
       // no score; printing "0" would say the calls were worthless rather than
@@ -218,6 +318,18 @@ export async function readYoloLeaderboard(params: {
       avgDifficulty: (() => {
         const d = toNumber(r.avg_difficulty);
         return d === null ? null : Math.round(d * 100) / 100;
+      })(),
+      avgScore: (() => {
+        const v = toNumber(r.avg_score);
+        return v === null ? null : Math.round(v * 100) / 100;
+      })(),
+      avgTargetMovePct: (() => {
+        const v = toNumber(r.avg_move);
+        return v === null ? null : Math.round(v * 100) / 100;
+      })(),
+      avgWinningDurationSeconds: (() => {
+        const v = toNumber(r.avg_win_seconds);
+        return v === null ? null : Math.round(v);
       })(),
       bestBet: r.best_ticker
         ? {
@@ -271,9 +383,70 @@ export async function readYoloLeaderboard(params: {
     return b.wins + b.losses - (a.wins + a.losses);
   });
 
-  const total = mapped.length;
+  /**
+   * THE OFFICIAL RANK IS FROZEN HERE, after the score ordering and before any
+   * column sort. Everything below only changes which rows appear and in what
+   * order; the number each user carries is their standing on the board.
+   */
+  const ranked = mapped.map((row, index) => ({
+    ...row,
+    officialRank: row.provisional ? null : index + 1,
+  }));
+
+  /**
+   * SECONDARY COLUMN SORT. Nulls always sink, in both directions: a user whose
+   * average winning time is unknown has not "won instantly", and floating them
+   * to the top of an ascending sort would say exactly that.
+   */
+  const sorted = ranked.slice();
+  if (sort !== "score") {
+    const sign = direction === "asc" ? 1 : -1;
+    const value = (r: (typeof ranked)[number]): number | string | null => {
+      switch (sort) {
+        case "wins":
+          return r.wins;
+        case "losses":
+          return r.losses;
+        case "winRate":
+          return r.winRate;
+        case "avgMove":
+          return r.avgTargetMovePct;
+        case "avgWinTime":
+          return r.avgWinningDurationSeconds;
+        case "bestScore":
+          return r.bestBet?.score ?? null;
+        case "avgScore":
+          return r.avgScore;
+        case "bets":
+          return r.bets;
+        case "handle":
+          return r.handle.toLowerCase();
+        default:
+          return null;
+      }
+    };
+    sorted.sort((a, b) => {
+      const av = value(a);
+      const bv = value(b);
+      if (av === null && bv === null) return (a.officialRank ?? 1e9) - (b.officialRank ?? 1e9);
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      if (typeof av === "string" || typeof bv === "string") {
+        return sign * String(av).localeCompare(String(bv));
+      }
+      if (av !== bv) return sign * (av - bv);
+      // Ties fall back to the board's own order, so the view is stable.
+      return (a.officialRank ?? 1e9) - (b.officialRank ?? 1e9);
+    });
+  } else if (direction === "asc") {
+    // An explicit ascending score sort shows the bottom of the board, which is
+    // a legitimate thing to want to look at.
+    sorted.reverse();
+  }
+
+  const total = sorted.length;
   const start = (page - 1) * pageSize;
-  const visible = mapped.slice(start, start + pageSize);
+  const visible = sorted.slice(start, start + pageSize);
 
   const streaks = await currentStreaks(
     type,
@@ -281,21 +454,26 @@ export async function readYoloLeaderboard(params: {
     window.end,
   );
 
-  const rowsOut: LeaderboardRow[] = visible.map((v, i) => {
+  const rowsOut: LeaderboardRow[] = visible.map((v) => {
     const streak = streaks.get(v.userKey);
     return {
       // A provisional user carries NO rank number — showing "#1 (provisional)"
-      // still reads as first place at a glance.
-      rank: v.provisional ? null : start + i + 1,
+      // still reads as first place at a glance. And this is the SCORE rank,
+      // computed before any column sort, so it never moves with the view.
+      rank: v.officialRank,
       handle: v.handle,
-      userKey: v.userKey,
+      profileKey: v.profileKey,
       bets: v.bets,
       wins: v.wins,
       losses: v.losses,
+      expired: v.expired,
       winRate: v.winRate,
       yoloScore: v.yoloScore,
       scoredBets: v.scoredBets,
       avgDifficulty: v.avgDifficulty,
+      avgScore: v.avgScore,
+      avgTargetMovePct: v.avgTargetMovePct,
+      avgWinningDurationSeconds: v.avgWinningDurationSeconds,
       bestBet: v.bestBet,
       currentStreak: streak?.count ?? 0,
       streakKind: streak?.kind ?? null,
@@ -318,6 +496,8 @@ export async function readYoloLeaderboard(params: {
       pageSize,
       minResolvedBetsForRanking: YOLO_SCORE_CONFIG.minResolvedBetsForRanking,
       scoringVersion: visible[0]?.scoringVersion ?? null,
+      sort,
+      direction,
     },
   };
 }
@@ -419,10 +599,23 @@ export async function readArenaSummary(
   >(Prisma.sql`
     SELECT count(*)::bigint AS total,
            count(*) FILTER (WHERE status = 'open')::bigint AS active,
-           count(DISTINCT username_hash)::bigint AS users,
+           -- IDENTIFIED BETTORS ONLY. Every bet whose bettor is unknown now
+           -- carries a key of its own -- which is right for keeping them
+           -- separable, and wrong for a DISTINCT count, where it would report
+           -- several hundred unattributed bets as several hundred traders.
+           count(DISTINCT username_hash) FILTER (
+             WHERE left(username_hash, 11) <> 'unresolved_'
+               AND username_hash <> 'anon_unknown'
+           )::bigint AS users,
            count(*) FILTER (WHERE status IN ('won','lost','expired'))::bigint AS resolved
       FROM wsb_banbets
-     WHERE ${createdClause}`);
+      -- THE SAME PREDICATE THE BOARD USES. Without it these cards counted
+      -- prose-extracted CANDIDATES and demo rows: a "Total Banbets" figure
+      -- larger than the number of bets the WSB bot ever confirmed, sitting
+      -- directly above a table that correctly excluded them.
+     WHERE confirmation = 'confirmed'
+       AND is_mock = false
+       AND ${createdClause}`);
 
   const total = Number(row?.total ?? 0);
   const resolved = Number(row?.resolved ?? 0);

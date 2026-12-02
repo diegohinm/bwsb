@@ -1,5 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import { num } from "../lib/numeric.js";
+import { hashAuthor } from "./redditContent.repository.js";
 import type {
   BanbetOperator,
   BanbetSide,
@@ -74,13 +75,21 @@ export async function upsertBanbets(rows: BanbetInput[]): Promise<number> {
         source: r.source,
         isMock: r.isMock,
       },
-      // Only lifecycle fields move. The terms of a bet (ticker, target,
-      // operator, side, creation) are fixed the moment it is placed — rewriting
-      // them from a later fetch would silently rewrite history.
+      // NOTHING ABOUT THE OUTCOME MOVES HERE, and that is the point.
+      //
+      // The terms of a bet (ticker, target, operator, side, creation) are fixed
+      // the moment it is placed, so rewriting them from a later fetch would
+      // silently rewrite history. The LIFECYCLE is excluded for a sharper
+      // reason: every caller of this function re-ingests the same window and
+      // passes `status: "open", resultPct: null, resolvedAt: null`, because that
+      // is all a freshly-extracted call can say. Writing those three on update
+      // therefore reset every already-resolved bet back to open on the next run,
+      // and the resolver settled it again from whatever the price was by then.
+      //
+      // Resolution is written by the code that actually decides it — the
+      // resolve phase for candidates, the bot ingestion for records — never by
+      // re-ingestion.
       update: {
-        status: r.status,
-        resultPct: r.resultPct,
-        resolvedAt: r.resolvedAt,
         displayUsername: r.displayUsername,
         fetchedAt: new Date(),
       },
@@ -91,21 +100,74 @@ export async function upsertBanbets(rows: BanbetInput[]): Promise<number> {
 }
 
 /**
- * Move past-deadline open bets to `expired`.
+ * Move past-deadline open CANDIDATES to `expired`.
  *
- * This is a clock transition, not a price judgement: an unresolved bet whose
- * deadline passed is expired, never "lost". Deciding won/lost requires the
- * price at expiry, which is the resolver's job, not this one's.
+ * This is a clock transition, not a price judgement: an unresolved candidate
+ * whose deadline passed is expired, never "lost". Deciding won/lost requires
+ * the price at expiry, which is the resolver's job, not this one's.
+ *
+ * CONFIRMED RECORDS ARE EXCLUDED, and leaving them open is deliberate.
+ *
+ * A confirmed banbet's outcome belongs to r/wallstreetbets' bot, which
+ * publishes "BanBet Won", "BanBet Lost" and "BanBet Expired" itself. Expiring
+ * one here on our own clock did real damage: this ran every WSB_REFRESH_SECONDS
+ * with no `confirmation` filter, so a record was flipped to `expired` minutes
+ * after its deadline — and because the outcome matcher only considers OPEN
+ * bets, the bot's authoritative verdict arriving later could then never be
+ * attached to it. A guess overwrote the record and locked the record out.
+ *
+ * So a confirmed bet past its deadline stays `open`, meaning "awaiting the
+ * authoritative outcome", which is the truth. `countAwaitingOutcome` reports
+ * how many are in that state so it is visible rather than silent.
  */
 export async function expireDueBanbets(now: Date = new Date()): Promise<number> {
   const res = await prisma.wsbBanbets.updateMany({
-    where: { status: "open", expiresAt: { lt: now } },
+    where: { status: "open", expiresAt: { lt: now }, confirmation: "candidate" },
     data: { status: "expired", resolvedAt: now },
   });
   return res.count;
 }
 
+/**
+ * Confirmed records whose deadline has passed with no bot verdict yet.
+ *
+ * Not a failure on its own — the bot posts its outcome a little after the
+ * deadline — but a number that only ever grows means outcome messages are being
+ * missed, which is otherwise invisible.
+ */
+export async function countAwaitingOutcome(now: Date = new Date()): Promise<number> {
+  return prisma.wsbBanbets.count({
+    where: { status: "open", expiresAt: { lt: now }, confirmation: "confirmed" },
+  });
+}
+
 // ── API reads ────────────────────────────────────────────────────────────────
+
+/**
+ * WHAT COUNTS AS AN OFFICIAL BANBET, in one place.
+ *
+ * `confirmed` means r/wallstreetbets' bot published the bet; a `candidate` is a
+ * price call the text extractor INFERRED from prose, which has no entry price,
+ * no bot acceptance and no published outcome. Both live in this table and only
+ * the first is a record, so every public statistic applies this filter — it was
+ * previously applied by the Arena's own leaderboard but by none of the panels
+ * here, which meant the totals, win rate, top tickers and extremes were all
+ * computed over inferred guesses mixed in with records.
+ *
+ * Mock rows are excluded for the same reason: demo data must never be presented
+ * as a real standing.
+ */
+const OFFICIAL = { confirmation: "confirmed", isMock: false } as const;
+
+/** The same predicate for the raw-SQL panels. */
+const OFFICIAL_SQL = `confirmation = 'confirmed' AND is_mock = false`;
+
+/**
+ * A bet whose bettor was never identified — the confirmation's parent comment
+ * was not collected, so there is no author to attribute it to. It is a real bet
+ * and belongs in the totals, but it cannot be a row on a leaderboard of people.
+ */
+const UNIDENTIFIED_BETTOR = hashAuthor(null);
 
 type BanbetRow = Awaited<ReturnType<typeof prisma.wsbBanbets.findFirst>>;
 
@@ -146,6 +208,7 @@ export interface BanbetFilters {
 export async function readResolvedBanbets(f: BanbetFilters): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
     where: {
+      ...OFFICIAL,
       status: { in: ["won", "lost", "expired"] },
       ...(f.ticker ? { ticker: f.ticker.toUpperCase() } : {}),
       ...(f.side ? { side: f.side } : {}),
@@ -167,6 +230,7 @@ export async function readExpiringBanbets(
 ): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
     where: {
+      ...OFFICIAL,
       status: "open",
       expiresAt: { gte: now },
       ...(f.ticker ? { ticker: f.ticker.toUpperCase() } : {}),
@@ -198,7 +262,8 @@ export interface BanbetStanding {
   losses: number;
   expired: number;
   resolved: number;
-  winRatePct: number;
+  /** Wins over DECIDED bets. Null until one has been won or lost. */
+  winRatePct: number | null;
   /** Average result across resolved bets, null when none carried a result. */
   avgResultPct: number | null;
 }
@@ -211,72 +276,66 @@ export interface BanbetStanding {
  * has no outcome to score. Aggregated over the most recent `sampleSize`
  * resolutions so the query stays bounded on a table that only grows.
  */
-export async function readBanbetLeaderboard(
-  limit: number,
-  sampleSize = 2_000,
-): Promise<BanbetStanding[]> {
-  const rows = await prisma.wsbBanbets.findMany({
-    where: { status: { in: ["won", "lost", "expired"] } },
-    orderBy: [{ resolvedAt: { sort: "desc", nulls: "last" } }],
-    take: sampleSize,
-    select: {
-      usernameHash: true,
-      displayUsername: true,
-      status: true,
-      resultPct: true,
-    },
-  });
+export async function readBanbetLeaderboard(limit: number): Promise<BanbetStanding[]> {
+  const rows = await prisma.$queryRawUnsafe<
+    {
+      username_hash: string;
+      display_username: string | null;
+      wins: bigint;
+      losses: bigint;
+      expired: bigint;
+      avg_result: number | null;
+    }[]
+  >(
+    `SELECT username_hash,
+            max(display_username)                            AS display_username,
+            count(*) FILTER (WHERE status = 'won')           AS wins,
+            count(*) FILTER (WHERE status = 'lost')          AS losses,
+            count(*) FILTER (WHERE status = 'expired')       AS expired,
+            avg(result_pct) FILTER (WHERE result_pct IS NOT NULL) AS avg_result
+       FROM wsb_banbets
+      WHERE status IN ('won','lost','expired')
+        AND ${OFFICIAL_SQL}
+        AND username_hash <> $1
+        -- AND the per-bet unresolved keys. Each is unique by design, so
+        -- without this every bet whose bettor was never identified becomes its
+        -- own one-row "Anonymous trader" entry on a board of people.
+        AND left(username_hash, 11) <> 'unresolved_'
+      GROUP BY username_hash
+      ORDER BY count(*) FILTER (WHERE status = 'won') DESC, count(*) DESC
+      LIMIT $2`,
+    UNIDENTIFIED_BETTOR,
+    limit,
+  );
 
-  type Acc = {
-    username: string;
-    wins: number;
-    losses: number;
-    expired: number;
-    resultSum: number;
-    resultCount: number;
-  };
-  const byUser = new Map<string, Acc>();
-
-  for (const r of rows) {
-    let acc = byUser.get(r.usernameHash);
-    if (!acc) {
-      acc = {
-        username: r.displayUsername?.trim() || "Anonymous trader",
-        wins: 0,
-        losses: 0,
-        expired: 0,
-        resultSum: 0,
-        resultCount: 0,
-      };
-      byUser.set(r.usernameHash, acc);
-    }
-    if (r.status === "won") acc.wins += 1;
-    else if (r.status === "lost") acc.losses += 1;
-    else acc.expired += 1;
-
-    const result = num(r.resultPct);
-    if (result !== null) {
-      acc.resultSum += result;
-      acc.resultCount += 1;
-    }
-  }
-
-  return [...byUser.values()]
-    .map((a) => {
-      const resolved = a.wins + a.losses + a.expired;
+  return rows
+    .map((r) => {
+      const wins = Number(r.wins);
+      const losses = Number(r.losses);
+      const expired = Number(r.expired);
+      const decided = wins + losses;
       return {
-        username: a.username,
-        wins: a.wins,
-        losses: a.losses,
-        expired: a.expired,
-        resolved,
-        winRatePct: resolved > 0 ? Math.round((a.wins / resolved) * 1000) / 10 : 0,
+        username: r.display_username?.trim() || "Anonymous trader",
+        wins,
+        losses,
+        expired,
+        resolved: wins + losses + expired,
+        // DECIDED BETS ONLY IN THE DENOMINATOR. An expired bet is one the bot
+        // never called either way, so counting it below the line reported a
+        // trader who went 1-0 with two expiries as 33% — a losing record
+        // invented out of missing data. Null, not zero, when nothing has been
+        // decided: "no decided bets" and "lost them all" are different.
+        winRatePct: decided > 0 ? Math.round((wins / decided) * 1000) / 10 : null,
         avgResultPct:
-          a.resultCount > 0 ? Math.round((a.resultSum / a.resultCount) * 10) / 10 : null,
+          r.avg_result === null || !Number.isFinite(Number(r.avg_result))
+            ? null
+            : Math.round(Number(r.avg_result) * 10) / 10,
       };
     })
-    .sort((a, b) => b.wins - a.wins || b.winRatePct - a.winRatePct || b.resolved - a.resolved)
-    .slice(0, limit);
+    .sort(
+      (a, b) =>
+        b.wins - a.wins || (b.winRatePct ?? -1) - (a.winRatePct ?? -1) || b.resolved - a.resolved,
+    );
 }
 
 /**
@@ -307,12 +366,18 @@ export interface BanbetOverviewSummary {
   won: number;
   lost: number;
   expired: number;
-  /** Wins as a share of RESOLVED bets. Null until something has resolved. */
+  /** Wins as a share of DECIDED (won + lost) bets. Null until one decides. */
   winRate: number | null;
   avgWonReturn: number | null;
   avgLostReturn: number | null;
   /** Banbets opened in the last 30 days — the "+N this month" line. */
   openedLast30d: number;
+  /**
+   * Confirmed records whose deadline has passed with no bot verdict yet. These
+   * sit in `active` because they are still open, and they are surfaced
+   * separately so "awaiting the bot" is never read as "still running".
+   */
+  awaitingOutcome: number;
 }
 
 export interface BanbetTickerStanding {
@@ -350,6 +415,7 @@ export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
       lost: bigint;
       expired: bigint;
       opened_30d: bigint;
+      awaiting: bigint;
       avg_won: number | null;
       avg_lost: number | null;
     }[]
@@ -361,12 +427,15 @@ export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
            count(*) FILTER (WHERE status = 'expired')            AS expired,
            count(*) FILTER (WHERE created_at >= now() - interval '30 days')
                                                                  AS opened_30d,
+           count(*) FILTER (WHERE status = 'open' AND expires_at < now())
+                                                                 AS awaiting,
            -- Averaged over rows that HAVE a recorded result only; see above.
            avg(result_pct) FILTER (WHERE status = 'won'  AND result_pct IS NOT NULL)
                                                                  AS avg_won,
            avg(result_pct) FILTER (WHERE status = 'lost' AND result_pct IS NOT NULL)
                                                                  AS avg_lost
-      FROM wsb_banbets`;
+      FROM wsb_banbets
+     WHERE confirmation = 'confirmed' AND is_mock = false`;
 
   const r = rows[0];
   const n = (v: bigint | undefined): number => (v === undefined ? 0 : Number(v));
@@ -374,7 +443,7 @@ export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
   const won = n(r?.won);
   const lost = n(r?.lost);
   const expired = n(r?.expired);
-  const resolved = won + lost + expired;
+  const decided = won + lost;
 
   const round1 = (v: number | null | undefined): number | null =>
     v === null || v === undefined || !Number.isFinite(Number(v))
@@ -387,12 +456,15 @@ export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
     won,
     lost,
     expired,
-    // Null, not zero, until something resolves: "no bets have resolved" and
-    // "every resolved bet lost" must not render as the same 0%.
-    winRate: resolved > 0 ? Math.round((won / resolved) * 1000) / 10 : null,
+    // DECIDED bets only. An expired bet is one the bot never called either
+    // way; putting it in the denominator made missing data look like losing.
+    // Null, not zero, until something decides: "nothing has been decided" and
+    // "every decided bet lost" must not render as the same 0%.
+    winRate: decided > 0 ? Math.round((won / decided) * 1000) / 10 : null,
     avgWonReturn: round1(r?.avg_won),
     avgLostReturn: round1(r?.avg_lost),
     openedLast30d: n(r?.opened_30d),
+    awaitingOutcome: n(r?.awaiting),
   };
 }
 
@@ -404,6 +476,7 @@ export async function readBanbetTopTickers(limit = 5): Promise<BanbetTickerStand
       total_bets: bigint;
       resolved: bigint;
       wins: bigint;
+      decided: bigint;
       avg_return: number | null;
     }[]
   >`
@@ -411,19 +484,22 @@ export async function readBanbetTopTickers(limit = 5): Promise<BanbetTickerStand
            count(*)                                                   AS total_bets,
            count(*) FILTER (WHERE status IN ('won','lost','expired')) AS resolved,
            count(*) FILTER (WHERE status = 'won')                     AS wins,
+           count(*) FILTER (WHERE status IN ('won','lost'))           AS decided,
            avg(result_pct) FILTER (WHERE result_pct IS NOT NULL)      AS avg_return
       FROM wsb_banbets
+     WHERE confirmation = 'confirmed' AND is_mock = false
      GROUP BY ticker
      ORDER BY count(*) DESC, ticker ASC
      LIMIT ${limit}`;
 
   return rows.map((r) => {
     const resolved = Number(r.resolved);
+    const decided = Number(r.decided);
     return {
       ticker: r.ticker,
       totalBets: Number(r.total_bets),
       resolved,
-      winRate: resolved > 0 ? Math.round((Number(r.wins) / resolved) * 1000) / 10 : null,
+      winRate: decided > 0 ? Math.round((Number(r.wins) / decided) * 1000) / 10 : null,
       avgReturn:
         r.avg_return === null || !Number.isFinite(Number(r.avg_return))
           ? null
@@ -450,7 +526,11 @@ export async function readBanbetExtremes(limit = 5): Promise<{
     resolvedAt: true,
     sourceUrl: true,
   } as const;
-  const where = { resultPct: { not: null }, status: { in: ["won", "lost", "expired"] } };
+  const where = {
+    ...OFFICIAL,
+    resultPct: { not: null },
+    status: { in: ["won", "lost", "expired"] },
+  };
 
   const [top, bottom] = await Promise.all([
     prisma.wsbBanbets.findMany({

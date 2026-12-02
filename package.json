@@ -55,7 +55,14 @@
     "tokens:expire": "tsx src/jobs/expireAuthTokens.job.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.seed.json",
     "worker": "npm run start:worker:jobs",
-    "wsb:banbets:refresh": "tsx src/jobs/refreshWsbBanbets.job.ts",
+    "wsb:banbets:sync": "tsx src/jobs/syncWsbBanbets.job.ts",
+  "wsb:banbets:backfill": "tsx src/scripts/backfillWsbBanbets.ts",
+  "wsb:banbets:audit": "tsx src/scripts/banbetAudit.ts",
+  "wsb:banbets:coverage": "tsx src/scripts/banbetCoverage.ts",
+  "wsb:banbets:reconcile": "tsx src/scripts/reconcileBanbetOutcomes.ts",
+  "wsb:banbets:recover-bettors": "tsx src/scripts/recoverBanbetBettors.ts",
+  "wsb:banbets:rescore": "tsx src/scripts/rescoreWsbBanbets.ts",
+  "wsb:banbets:refresh": "tsx src/jobs/refreshWsbBanbets.job.ts",
     "wsb:portfolio:refresh": "tsx src/jobs/refreshWsbPortfolio.job.ts"
   },
   "prisma": {

@@ -34,6 +34,7 @@ import { recalculateArenaUserPerformance } from "./jobs/recalculateArenaUserPerf
 import { refreshEarningsCalendar } from "./jobs/refreshEarningsCalendar.job.js";
 import { refreshWsbPortfolio } from "./jobs/refreshWsbPortfolio.job.js";
 import { refreshWsbBanbets } from "./jobs/refreshWsbBanbets.job.js";
+import { syncWsbBanbets } from "./jobs/syncWsbBanbets.job.js";
 import { resolveYoloBetsJob } from "./jobs/resolveYoloBets.job.js";
 import { refreshTickerCatalog } from "./jobs/refreshTickerCatalog.job.js";
 import { runRedditIngestion } from "./workers/redditWorker.js";
@@ -366,6 +367,18 @@ export function startSchedulers(): void {
     // Settles the Arena: YOLOPulse bets against stored candles, then any
     // confirmed banbet that resolved without a score. Offset behind the banbet
     // refresh so it scores what that run just settled.
+    // THE OFFICIAL BANBET PIPELINE, on its own minute-scale cadence.
+    //
+    // Faster than the quarter-hour WSB jobs because the bot's verdicts are what
+    // the leaderboard is made of and a result arriving is worth picking up
+    // promptly. It costs one request to a FREE archive per tick, so the
+    // interval is a freshness choice rather than a budget one.
+    startJobLoop({
+      name: "syncWsbBanbets",
+      intervalSeconds: env.WSB_BANBET_REFRESH_SECONDS,
+      run: syncWsbBanbets,
+      initialDelayMs: 135_000,
+    }),
     startJobLoop({
       name: "resolveYoloBets",
       intervalSeconds: env.WSB_REFRESH_SECONDS,

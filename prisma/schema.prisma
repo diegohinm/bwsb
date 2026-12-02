@@ -2005,6 +2005,42 @@ model WsbBanbets {
   /// `candidate` | `confirmed`. Only confirmed rows reach the leaderboard.
   confirmation      String  @default("candidate")
 
+  /// The bot's outcome comment. Its uniqueness is what stops one published
+  /// result from being counted twice, and it is the provenance of the verdict.
+  outcomeCommentId  String? @unique @map("outcome_comment_id")
+
+  /// Elapsed time the bot reported, in seconds, with how coarse that figure is
+  /// (`minute` | `hour` | `day` | `week`). The bot prints "14m", never
+  /// "14m 22s", so the precision travels with the value instead of a scorer
+  /// treating a day-rounded duration as exact.
+  durationSeconds   Int?    @map("duration_seconds")
+  durationPrecision String? @map("duration_precision")
+
+  /// TRUE when `created_at` was derived from resolution time minus the bot's
+  /// reported duration, because the original confirmation was never collected.
+  /// Keeps a reconstructed timestamp from being read as an observed one.
+  createdAtEstimated Boolean @default(false) @map("created_at_estimated")
+
+  /// The bot's own rounded `Move` column (+0.9%), kept beside the exact figure
+  /// in `target_move`. Scoring uses the exact one; this is what the bot said.
+  reportedMovePct   Decimal? @map("reported_move_pct") @db.Decimal
+
+  /// THE OFFICIAL WSB RECORD, as a snapshot — "16W - 2L, 89%" is the user's
+  /// accumulated tally at the moment of one outcome, NOT sixteen new bets.
+  /// Stored to display beside YOLOPulse's own captured record and to show how
+  /// much of a user's history we actually hold.
+  botReportedWins           Int?      @map("bot_reported_wins")
+  botReportedLosses         Int?      @map("bot_reported_losses")
+  botReportedWinRate        Decimal?  @map("bot_reported_win_rate") @db.Decimal
+  botRecordUpdatedAt        DateTime? @map("bot_record_updated_at") @db.Timestamptz(6)
+  botRecordSourceCommentId  String?   @map("bot_record_source_comment_id")
+
+  /// YBS components, stored for auditability so a published score can be
+  /// explained without recomputing it from scratch. Distinct from the
+  /// volatility columns below, which belong to the older scheme.
+  magnitudeFactor   Decimal? @map("magnitude_factor") @db.Decimal
+  speedFactor       Decimal? @map("speed_factor") @db.Decimal
+
   /// Scoring, component by component — all nullable, because a historical
   /// banbet whose entry price or volatility cannot be reconstructed shows N/A
   /// rather than a fabricated score.
