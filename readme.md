@@ -125,3 +125,99 @@ Requested OAuth scope:
 
 ```text
 identity
+```
+
+## Versioning
+
+bwsb follows Semantic Versioning — `MAJOR.MINOR.PATCH` — independently of the
+frontend (fwsb keeps its own version and tags).
+
+| Part | Lives in | Changed by |
+|---|---|---|
+| `MAJOR`, `MINOR` | [`version.json`](version.json) | you, by hand, in a normal commit |
+| `PATCH` | git tags `vMAJOR.MINOR.PATCH` | CI, automatically, on every push to `main` |
+
+### How a version is assigned
+
+On every push to `main`, the **Generate Version** job of
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs
+[`scripts/assign-version.mjs`](scripts/assign-version.mjs), which:
+
+1. reads `major`/`minor` from `version.json` *as committed in that push*;
+2. lists the repository's `v*` tags;
+3. if the commit already has a `vMAJOR.MINOR.*` tag — a re-run — reuses it;
+4. otherwise tags it `vMAJOR.MINOR.<highest patch + 1>`, or `.0` for a new
+   `MAJOR.MINOR`, and pushes the tag.
+
+Nothing is committed, so nothing re-triggers the workflow. Tagging runs are
+serialized (`concurrency: semver-tagging`), and a tag push never overwrites an
+existing tag: if two runs ever claim the same number, the loser re-reads the
+tags and takes the next one. The version is the job's `version` output and
+appears in the run's job summary. **Deploy Production** needs it as well as
+every validation job, and both Render deploy hooks pass `ref=<sha>`, so the API
+and the Worker build exactly the commit that passed CI.
+
+A tag records the version *assigned* to a commit — not a successful deployment.
+
+### Changing MAJOR or MINOR
+
+Edit `version.json` and push to `main`:
+
+```json
+{
+  "major": 1,
+  "minor": 1
+}
+```
+
+That push becomes `v1.1.0`, the following ones `v1.1.1`, `v1.1.2`, … Never add a
+`patch` field (the scripts reject it), and do not lower the numbers below a
+series that already exists (CI warns). The workflow run number is deliberately
+not used as the patch: it could never restart at 0.
+
+`npm run version:assign -- --dry-run` shows what CI would assign to `HEAD`
+without pushing anything.
+
+### Which version a build reports
+
+`npm run build` runs [`scripts/generate-version.mjs`](scripts/generate-version.mjs)
+before `tsc`. It identifies the version of the **exact commit being compiled**
+and writes `dist/build-info.json` (application, version, commit SHA, build
+date). The compiled API and worker read that file, so they report the code they
+are actually running — not the latest tag on GitHub. The version is taken from:
+
+1. a `vMAJOR.MINOR.*` tag on the commit among the local tags; otherwise
+2. on CI / Render / Vercel only, the remote's tags: `git ls-remote` on `origin`,
+   then on `https://github.com/<owner>/<repo>.git` (from `RENDER_GIT_REPO_SLUG`
+   or `GITHUB_REPOSITORY`). Render clones shallowly and without tags, and may
+   not keep `.git` at all, which is why this step exists; otherwise
+3. a **development version**, `MAJOR.MINOR.0-dev+<sha7>`. Builds never create a
+   tag or bump anything.
+
+Under `npm run dev` (tsx) nothing is compiled, so the API reports
+`MAJOR.MINOR.0-dev+<sha7>` from `version.json` and the checkout's commit.
+
+Optional build-time variables:
+
+| Variable | Purpose |
+|---|---|
+| `VERSION_REMOTE_LOOKUP` | `true` / `false`: force or skip step 2 (default: on in CI, Render and Vercel; off locally) |
+| `VERSION_GITHUB_TOKEN` | Read-only token (fine-grained, *Contents: read*) for step 2 — only needed if this repository becomes private |
+| `EXPECTED_APP_VERSION` | Fail the build unless it resolves to exactly this version |
+
+None of these, nor any other secret, is ever written to the metadata.
+
+### Checking versions
+
+- **HTTP:** `GET /version` — public, no authentication, `Cache-Control: no-store`,
+  and allowed by the existing CORS policy for `FRONTEND_ORIGIN`:
+
+  ```json
+  { "application": "bwsb", "version": "1.0.15", "commit": "abc1234", "buildDate": "2026-12-02T18:00:00Z" }
+  ```
+
+- **Logs:** at startup the API prints `[API] Version: bwsb v1.0.15 (commit abc1234, built …)`
+  and the worker `[worker] Version: …`.
+- **Locally:** `npm run version:show` prints what a build of the current checkout
+  would report (run `git fetch --tags` first to see released versions).
+- **History:** `git tag --list "v*" --sort=-v:refname`, or the repository's Tags page.

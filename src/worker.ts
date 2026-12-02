@@ -4,6 +4,7 @@ import "./config/requireConnectionEnv.js";
 
 import { env } from "./config/env.js";
 import { BRANDING } from "./config/branding.js";
+import { describeBuildInfo } from "./lib/buildInfo.js";
 import { arcticShiftWorkerConfig, redditConfig } from "./config/reddit.config.js";
 import {
   describeRedditDataConfig,
@@ -129,6 +130,7 @@ function banner(): void {
   console.log(
     `${BRANDING.productName} ingestion worker (${WORKER_NAME}) starting — role=${SERVICE_ROLE}, env=${env.NODE_ENV}`,
   );
+  console.log(`[worker] Version: ${describeBuildInfo()}`);
   // THE COST-RELEVANT LINE. Printed once per boot so that, after any surprise on
   // the invoice, the log says exactly what this process believed it was allowed
   // to spend and on which communities. Seeing it TWICE in one startup means the
