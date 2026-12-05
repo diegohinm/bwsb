@@ -9,7 +9,9 @@ import morgan from "morgan";
 import cookieParser from "cookie-parser";
 
 import { env, isProduction, isRedditOAuthConfigured } from "./config/env.js";
+import { corsOptions } from "./config/cors.js";
 import { BRANDING } from "./config/branding.js";
+import { describeBuildInfo } from "./lib/buildInfo.js";
 import { SERVICE_ROLE, providerCallsAllowed } from "./config/serviceRole.js";
 import { getSocialProviderStatus } from "./services/social/index.js";
 import { verifyEmailTransport } from "./services/email/email.service.js";
@@ -17,6 +19,7 @@ import { closeSessionPool, sessionMiddleware } from "./lib/sessionStore.js";
 import { registerPrismaShutdown, registerProcessSafetyNet } from "./lib/prisma.js";
 import { optionalAuth } from "./middleware/optionalAuth.js";
 import { healthRouter } from "./routes/health.routes.js";
+import { versionRouter } from "./routes/version.routes.js";
 import {
   internalRuntimeConfigRouter,
   runtimeConfigRouter,
@@ -74,12 +77,7 @@ if (isProduction) {
 app.use(helmet());
 
 // Allow the frontend origin only, and permit cookies to be sent with requests.
-app.use(
-  cors({
-    origin: env.FRONTEND_ORIGIN,
-    credentials: true,
-  }),
-);
+app.use(cors(corsOptions));
 
 // Body parsing.
 app.use(express.json());
@@ -100,6 +98,8 @@ app.use(morgan("dev"));
 
 // Routes.
 app.use(healthRouter);
+// Public build metadata (GET /version, no auth, never cached).
+app.use(versionRouter);
 // Root-mounted: the worker asks for /internal/runtime-config, authenticated by
 // the shared worker secret. Public config is mounted under /api below.
 app.use(internalRuntimeConfigRouter);
@@ -166,6 +166,7 @@ const server = app.listen(env.PORT, "0.0.0.0", () => {
     `[API] Started — ${BRANDING.productName} (${BRANDING.backendName}) on port ${env.PORT}, ` +
       `host 0.0.0.0, role=${SERVICE_ROLE}`,
   );
+  console.log(`[API] Version: ${describeBuildInfo()}`);
   console.log(`[API] CORS origin: ${env.FRONTEND_ORIGIN}`);
   // THE SINGLE SOURCE OF TRUTH, stated at boot. Everything downstream — the
   // worker's Mindcase scope and the frontend's community list — derives from
