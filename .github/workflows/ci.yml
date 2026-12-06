@@ -2,8 +2,17 @@ name: YOLOPulse CI
 
 on:
   push:
+    # Every branch, as before — but not the version tags the "Generate Version"
+    # job pushes. (Tags pushed with GITHUB_TOKEN never start a workflow anyway;
+    # this keeps it that way if one is ever pushed with another credential.)
+    branches: ['**']
+    tags-ignore: ['v*']
   pull_request:
   workflow_dispatch:
+
+# Read-only by default. Only "Generate Version" gets write access, to push a tag.
+permissions:
+  contents: read
 
 jobs:
 
@@ -166,6 +175,68 @@ jobs:
         run: npm run test:integration
 
 
+  version:
+    name: Generate Version
+    runs-on: ubuntu-latest
+
+    # Only a push to main assigns a version. Every other build (pull requests,
+    # other branches, manual runs, local builds) reports X.Y.0-dev+<sha>.
+    # It does not wait for the validations: a tag records the version assigned
+    # to a commit, not a successful deployment.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # One tagging run at a time, in push order. Should two runs overlap anyway
+    # (a re-run, a tag pushed by hand), the tag push is atomic and
+    # scripts/assign-version.mjs retries with the next patch.
+    concurrency:
+      group: semver-tagging
+      cancel-in-progress: false
+
+    # The only job that writes to the repository — and all it writes is a tag.
+    # No commit is ever made, so nothing can re-trigger this workflow.
+    permissions:
+      contents: write
+
+    outputs:
+      version: ${{ steps.assign.outputs.version }}
+      tag: ${{ steps.assign.outputs.tag }}
+      reused: ${{ steps.assign.outputs.reused }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # MAJOR.MINOR from version.json at this commit; PATCH = highest
+      # vMAJOR.MINOR.* tag + 1 (0 for a new series). A re-run of a commit that
+      # already has a tag reuses it. Dependency-free, so no npm ci.
+      - name: Assign version tag
+        id: assign
+        run: node scripts/assign-version.mjs --sha "${GITHUB_SHA}"
+
+      - name: Job summary
+        env:
+          VERSION: ${{ steps.assign.outputs.version }}
+          TAG: ${{ steps.assign.outputs.tag }}
+          REUSED: ${{ steps.assign.outputs.reused }}
+        run: |
+          if [ "${REUSED}" = "true" ]; then STATUS="reused — this commit already had a version"; else STATUS="new tag created"; fi
+          {
+            echo "### bwsb \`v${VERSION}\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Status | ${STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
   deploy:
     name: Deploy Production
     runs-on: ubuntu-latest
@@ -176,6 +247,7 @@ jobs:
       - test
       - integration
       - build
+      - version
 
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
@@ -200,3 +272,18 @@ jobs:
         run: |
           curl --fail --silent --show-error \
             "${DEPLOY_URL}&ref=${GITHUB_SHA}"
+
+      # Both hooks pin ref=GITHUB_SHA: API and Worker build the commit that
+      # passed CI, and `npm run build` on Render resolves the version from that
+      # commit's tag. Render builds asynchronously — check GET /version and the
+      # "[API] Version:" / "[worker] Version:" startup lines once it finishes.
+      - name: Job summary
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          {
+            echo "### Render deploy triggered: bwsb \`v${VERSION}\`"
+            echo ""
+            echo "API and Worker deploy hooks were called with \`ref=${GITHUB_SHA}\`."
+            echo "Once Render finishes, \`GET /version\` should report \`${VERSION}\` and commit \`${GITHUB_SHA::7}\`."
+          } >> "$GITHUB_STEP_SUMMARY"

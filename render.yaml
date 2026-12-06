@@ -8,6 +8,14 @@
 #
 # Secrets are marked sync:false — set their values in the dashboard, never here.
 #
+# VERSIONING: `npm run build` first runs scripts/generate-version.mjs, which
+# finds the vX.Y.Z tag of the commit being built (RENDER_GIT_COMMIT) and writes
+# dist/build-info.json, served by GET /version. Render's clone is shallow and
+# tagless, so the script asks github.com for the tags (RENDER_GIT_REPO_SLUG); the
+# repository is public, so no credential is needed. Only if it becomes private,
+# add VERSION_GITHUB_TOKEN (read-only, Contents: read) to both services.
+# Deploys come from the CI deploy hooks with ref=<sha>, after the tag exists.
+#
 # DATABASE SCHEMA: owned by Prisma Migrate (bwsb/prisma). Run
 #   npm run db:setup     (= prisma migrate deploy)
 # against the database BEFORE deploying a release that adds or changes a

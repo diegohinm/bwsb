@@ -1,0 +1,36 @@
+# Version control
+.git
+.gitignore
+.gitattributes
+
+node_modules
+dist
+
+# Docker files
+Dockerfile
+.dockerignore
+docker-compose*.yml
+.env.docker
+
+# Playwright browser-validation output (screenshots, traces)
+e2e/.artifacts/
+playwright-report/
+test-results/
+
+# Vercel CLI (vercel link / vercel pull): project IDs and pulled env files
+.vercel
+
+# Log files
+**/*.log
+/logs
+
+# Actions
+/.github
+
+# Various files
+.env*
+
+# Tests
+coverage/
+
+
