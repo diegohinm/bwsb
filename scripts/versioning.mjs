@@ -25,7 +25,8 @@ import path from 'node:path'
 export const VERSION_FILE = 'version.json'
 
 const TAG_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
-const SHA_PATTERN = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/
+/** A full commit SHA, lowercase: SHA-1 (40) or SHA-256 (64) hex characters. */
+export const SHA_PATTERN = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/
 const SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 /** `<sha>\trefs/tags/<name>` or the peeled `<sha>\trefs/tags/<name>^{}`. */
 const TAG_REF_LINE = /^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\s+refs\/tags\/(.+?)(\^\{\})?$/
@@ -386,16 +387,18 @@ export function remoteCandidates({ cwd, env = process.env } = {}) {
 }
 
 /**
- * The version of the commit checked out in `cwd`.
+ * The version of the commit checked out in `cwd` — or of `sha`, when the
+ * caller already knows which commit is being built (a Docker build has no
+ * .git to ask).
  *
- * 1. a vX.Y.* tag on HEAD among the local tags;
+ * 1. a vX.Y.* tag on that commit among the local tags;
  * 2. otherwise (CI / deploy platforms only) the remote's tags — the first
  *    remote that answers is authoritative;
  * 3. otherwise a development version. Never creates or moves a tag.
  */
-export function resolveVersion({ cwd = process.cwd(), env = process.env, log = () => {} } = {}) {
+export function resolveVersion({ cwd = process.cwd(), env = process.env, log = () => {}, sha: knownSha } = {}) {
   const config = readVersionConfig(path.join(cwd, VERSION_FILE))
-  const { sha } = resolveCommitSha({ cwd, env })
+  const sha = knownSha ?? resolveCommitSha({ cwd, env }).sha
   const development = (reason) => ({
     version: developmentVersion(config, sha),
     sha,

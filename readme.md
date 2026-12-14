@@ -197,10 +197,28 @@ are actually running — not the latest tag on GitHub. The version is taken from
 Under `npm run dev` (tsx) nothing is compiled, so the API reports
 `MAJOR.MINOR.0-dev+<sha7>` from `version.json` and the checkout's commit.
 
+**Docker.** `.dockerignore` excludes `.git`, so an image build cannot ask git.
+Pass the metadata as build arguments instead (the Dockerfile's `ARG`s reach
+`npm run build` as environment variables):
+
+```bash
+docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" --build-arg APP_VERSION=1.0.15 .
+```
+
+`GIT_COMMIT` replaces `git rev-parse HEAD` (the version is still read from that
+commit's tag unless `APP_VERSION` is given too); `APP_VERSION` is used as-is,
+with no tag lookup, and needs a commit. The Dockerfile defaults `unknown` and
+`dev` mean "not provided" and fall back to the steps above, which yields
+`MAJOR.MINOR.0-dev` inside an image. Any other value must be a full commit SHA
+and a `MAJOR.MINOR.PATCH` (optionally `v`-prefixed) in the `version.json`
+series, or the build fails.
+
 Optional build-time variables:
 
 | Variable | Purpose |
 |---|---|
+| `GIT_COMMIT` | Full SHA of the commit being built; takes precedence over git (Docker) |
+| `APP_VERSION` | Release version CI assigned to that commit; takes precedence over tags (Docker) |
 | `VERSION_REMOTE_LOOKUP` | `true` / `false`: force or skip step 2 (default: on in CI, Render and Vercel; off locally) |
 | `VERSION_GITHUB_TOKEN` | Read-only token (fine-grained, *Contents: read*) for step 2 — only needed if this repository becomes private |
 | `EXPECTED_APP_VERSION` | Fail the build unless it resolves to exactly this version |

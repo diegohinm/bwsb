@@ -16,6 +16,10 @@ COPY . /app
 
 RUN npm run build
 
+ARG GIT_COMMIT=unknown
+
+ARG APP_VERSION=dev
+
 USER node
 
 EXPOSE 3000
