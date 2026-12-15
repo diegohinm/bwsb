@@ -4,6 +4,7 @@ import connectPgSimple from "connect-pg-simple";
 import pkg from "pg";
 
 import { env, isProduction } from "../config/env.js";
+import { SESSION_STORE_POOL_MAX } from "../config/databasePool.js";
 
 const { Pool } = pkg;
 
@@ -35,11 +36,13 @@ const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
  * the API process alone could hold 3 Prisma sessions plus 10 here, and adding
  * the worker's 3 put the deployment over the limit before any traffic arrived.
  *
- * Three is ample. A session lookup is one indexed read on the hot path of a
- * request, and requests that need one are already serialized behind the
- * Express handler.
+ * One is ample, and it is what the connection budget (config/databasePool.ts)
+ * allots: the store is only read for requests carrying the legacy OAuth
+ * handshake cookie (saveUninitialized=false, so no other request creates a
+ * session), plus connect-pg-simple's periodic prune. A second lookup waits for
+ * the first — bounded by connectionTimeoutMillis below.
  */
-const SESSION_POOL_MAX = 3;
+const SESSION_POOL_MAX = SESSION_STORE_POOL_MAX;
 
 const sessionPool = new Pool({
   connectionString: env.DATABASE_URL,

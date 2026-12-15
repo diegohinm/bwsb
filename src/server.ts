@@ -1,11 +1,12 @@
 // FIRST: refuse to start without DATABASE_URL / SUPABASE_* — before any import
 // below reads them while loading.
 import "./config/requireConnectionEnv.js";
+// SECOND: console.* becomes structured JSON (lib/logger.ts) for everything below.
+import "./lib/installLogging.js";
 
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import morgan from "morgan";
 import cookieParser from "cookie-parser";
 
 import { env, isProduction, isRedditOAuthConfigured } from "./config/env.js";
@@ -16,7 +17,9 @@ import { SERVICE_ROLE, providerCallsAllowed } from "./config/serviceRole.js";
 import { getSocialProviderStatus } from "./services/social/index.js";
 import { verifyEmailTransport } from "./services/email/email.service.js";
 import { closeSessionPool, sessionMiddleware } from "./lib/sessionStore.js";
-import { registerPrismaShutdown, registerProcessSafetyNet } from "./lib/prisma.js";
+import { prismaPool, registerPrismaShutdown, registerProcessSafetyNet } from "./lib/prisma.js";
+import { describePrismaPool } from "./config/databasePool.js";
+import { closeHttpServer } from "./lib/httpShutdown.js";
 import { optionalAuth } from "./middleware/optionalAuth.js";
 import { healthRouter } from "./routes/health.routes.js";
 import { versionRouter } from "./routes/version.routes.js";
@@ -56,6 +59,7 @@ import { attachDiscussionSocket } from "./realtime/discussionSocket.js";
 import { discussionSource } from "./realtime/discussionSource.js";
 import { notFound } from "./middleware/notFound.js";
 import { errorHandler } from "./middleware/errorHandler.js";
+import { requestLogging } from "./middleware/requestLogging.js";
 
 /**
  * YOLOPulse API server (bwsb-api).
@@ -72,6 +76,11 @@ const app = express();
 if (isProduction) {
   app.set("trust proxy", 1);
 }
+
+// Request ID + JSON access log, FIRST so that every request is logged and
+// correlated — including those rejected by CORS, session or auth middleware.
+// Never logs headers, cookies, query strings or bodies (see the module).
+app.use(requestLogging());
 
 // Security headers.
 app.use(helmet());
@@ -92,9 +101,6 @@ app.use(sessionMiddleware);
 // Best-effort auth: attaches req.user when a valid session exists, but never
 // blocks anonymous/public requests.
 app.use(optionalAuth);
-
-// Request logging.
-app.use(morgan("dev"));
 
 // Routes.
 app.use(healthRouter);
@@ -167,6 +173,7 @@ const server = app.listen(env.PORT, "0.0.0.0", () => {
       `host 0.0.0.0, role=${SERVICE_ROLE}`,
   );
   console.log(`[API] Version: ${describeBuildInfo()}`);
+  console.log(describePrismaPool(SERVICE_ROLE, prismaPool.effective));
   console.log(`[API] CORS origin: ${env.FRONTEND_ORIGIN}`);
   // THE SINGLE SOURCE OF TRUTH, stated at boot. Everything downstream — the
   // worker's Mindcase scope and the frontend's community list — derives from
@@ -219,15 +226,31 @@ const discussionWss = attachDiscussionSocket(server);
 // async call above has its own catch, so this firing means a new bug.
 registerProcessSafetyNet("API");
 
+// Shutdown budget. compose.yaml gives the api 20s (stop_grace_period) and
+// Render 30s before SIGKILL: requests get 10s to finish, the whole sequence 15s.
+const API_DRAIN_MS = 10_000;
+const API_SHUTDOWN_TIMEOUT_MS = 15_000;
+
 // On SIGTERM/SIGINT (a Render redeploy, a local Ctrl-C): stop accepting new
 // connections, let in-flight requests finish, then release the Prisma pool.
-registerPrismaShutdown("api", async () => {
-  discussionSource.stop();
-  for (const client of discussionWss.clients) client.close(1001, "Server shutting down");
-  discussionWss.close();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  // The session store keeps its own pg pool, so it holds pooler slots that
-  // Prisma's disconnect does not release. Closed here, after the server has
-  // stopped accepting requests that might still need a session.
-  await closeSessionPool();
-});
+registerPrismaShutdown(
+  "api",
+  async () => {
+    discussionSource.stop();
+    for (const client of discussionWss.clients) client.close(1001, "Server shutting down");
+    discussionWss.close();
+    // SSE streams and WebSockets never end on their own; after the drain window
+    // they are cut so the server can close (clients reconnect elsewhere).
+    await closeHttpServer(server, {
+      drainMs: API_DRAIN_MS,
+      onForce: () => {
+        for (const client of discussionWss.clients) client.terminate();
+      },
+    });
+    // The session store keeps its own pg pool, so it holds pooler slots that
+    // Prisma's disconnect does not release. Closed here, after the server has
+    // stopped accepting requests that might still need a session.
+    await closeSessionPool();
+  },
+  { timeoutMs: API_SHUTDOWN_TIMEOUT_MS },
+);

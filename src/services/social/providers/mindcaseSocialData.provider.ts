@@ -4,6 +4,7 @@ import { canonicalRedditUrl, normalizeFlair } from "../redditPermalink.js";
 
 import { env } from "../../../config/env.js";
 import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
+import { backoffDelayMs, isRetryableAfterAmbiguousFailure } from "../../../lib/backoff.js";
 import { assertCommunityIsActive } from "../../reddit/redditRuntimeConfig.js";
 import { resolveEffectiveRedditCommunities } from "../../../config/redditCommunities.js";
 import { classifySocialItem } from "../socialClassifier.service.js";
@@ -459,7 +460,10 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
    *   - otherwise back off exponentially: 2s → 4s → 8s;
    *   - after the last retry raise MindcaseRateLimitError so callers can serve
    *     stale cache instead of an error.
-   * 5xx and network/timeout errors use the same backoff ladder.
+   * 5xx and network/timeout errors use the same backoff ladder — for GETs
+   * only. After a POST to /agents/.../run they are ambiguous (the job may exist
+   * and be billed), so they fail at once and the next scheduled run tries again.
+   * Other 4xx are never retried: the request itself is wrong.
    *
    * The Authorization header is never logged: only method, redacted path and
    * status appear in messages, and sanitizeErr strips any stray Bearer token.
@@ -474,6 +478,7 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
 
     const url = `${this.baseUrl}${path}`;
     const maxRetries = env.MINDCASE_MAX_RETRIES;
+    const retryAmbiguous = isRetryableAfterAmbiguousFailure(method);
     let lastErr: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -502,23 +507,26 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
 
         if (!res.ok) {
           // 5xx is transient and worth the same backoff; other 4xx are not.
-          if (res.status >= 500 && !isLastAttempt) {
+          if (res.status >= 500 && !isLastAttempt && retryAmbiguous) {
             lastErr = new Error(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
             await sleep(backoffMs(attempt));
             continue;
           }
-          throw new Error(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
+          throw new MindcaseHttpError(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
         }
 
         return (await res.json()) as T;
       } catch (err) {
-        // A rate-limit error is final — it already exhausted its own retries.
-        if (err instanceof MindcaseRateLimitError) throw err;
+        // Final: a rate-limit error already exhausted its own retries, and an
+        // HTTP error was classified above.
+        if (err instanceof MindcaseRateLimitError || err instanceof MindcaseHttpError) throw err;
+        // Timeout / network error.
         lastErr = err;
-        if (!isLastAttempt) {
+        if (!isLastAttempt && retryAmbiguous) {
           await sleep(backoffMs(attempt));
           continue;
         }
+        throw err instanceof Error ? err : new Error("Mindcase request failed");
       } finally {
         clearTimeout(timer);
       }
@@ -565,9 +573,20 @@ function partialWarning(sweep: SweepResult): string | undefined {
   );
 }
 
-/** Exponential backoff for retry `attempt` (0-based): 2s, 4s, 8s, … capped. */
+/**
+ * Exponential backoff for retry `attempt` (0-based): 2s, 4s, 8s, … capped, plus
+ * up to 25% jitter so subreddits that failed together do not retry together.
+ */
 function backoffMs(attempt: number): number {
-  return Math.min(MAX_BACKOFF_MS, BACKOFF_BASE_MS * 2 ** attempt);
+  return backoffDelayMs(attempt, { baseMs: BACKOFF_BASE_MS, maxMs: MAX_BACKOFF_MS });
+}
+
+/** An HTTP answer whose retry decision has already been made. */
+class MindcaseHttpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MindcaseHttpError";
+  }
 }
 
 /**

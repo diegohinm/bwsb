@@ -4,8 +4,10 @@ import { memoryCache } from "../cache/memoryCache.js";
 import {
   readLatestRunPerJob,
   readLastSuccess,
+  readLastSuccessPerJob,
   readRecentErrors,
 } from "../../repositories/workerRuns.repository.js";
+import { assessWorkerHealth } from "../ingestion/workerHealth.js";
 import { readLatestPulseMeta } from "../../repositories/socialSnapshots.repository.js";
 import { getSocialDataProvider } from "./socialDataProvider.factory.js";
 import {
@@ -106,13 +108,21 @@ const SOCIAL_JOBS = ["refreshSocialPulse", "refreshTickerStrip"] as const;
 /**
  * GET /api/ingestion/status payload — worker health from `worker_runs` plus the
  * freshest snapshot timestamps. No secrets, no provider calls.
+ *
+ * `worker.status` / `staleJobs` / `failingJobs` and the per-job `lastSuccessAt`
+ * / `stale` fields are the freshness verdict (services/ingestion/workerHealth):
+ * every snapshot is written by a job, so a job past its stale window means its
+ * snapshot is stale.
  */
 export async function getIngestionStatus() {
-  const [social, latestRuns, recentErrors] = await Promise.all([
+  const [social, latestRuns, recentErrors, lastSuccessByJob] = await Promise.all([
     getSocialProviderStatus(),
     readLatestRunPerJob(),
     readRecentErrors(5),
+    readLastSuccessPerJob(),
   ]);
+  const health = assessWorkerHealth({ latestRuns, lastSuccessByJob, now: new Date() });
+  const freshnessByJob = new Map(health.jobs.map((j) => [j.jobName, j]));
 
   const [marketSuccesses, socialSuccesses, pulseMetas] = await Promise.all([
     Promise.all(MARKET_JOBS.map((j) => readLastSuccess(j))),
@@ -135,6 +145,11 @@ export async function getIngestionStatus() {
       configuredMarketProvider: env.MARKET_DATA_PROVIDER,
     },
     worker: {
+      // ok | degraded (stale or failing jobs) | down (silent) | unknown.
+      status: health.status,
+      silentForSeconds: health.silentForSeconds,
+      staleJobs: health.staleJobs,
+      failingJobs: health.failingJobs,
       // The worker is "seen" if any job ever reported in.
       lastRunAt: newest(latestRuns.map((r) => r.finishedAt)),
       lastMarketSuccessAt: lastMarketSuccess,
@@ -146,6 +161,9 @@ export async function getIngestionStatus() {
         durationMs: r.durationMs,
         errorMessage: r.errorMessage,
         metadata: r.metadata,
+        lastSuccessAt: freshnessByJob.get(r.jobName)?.lastSuccessAt ?? null,
+        staleAfterSeconds: freshnessByJob.get(r.jobName)?.staleAfterSeconds ?? null,
+        stale: freshnessByJob.get(r.jobName)?.stale ?? null,
       })),
       recentErrors: recentErrors.map((r) => ({
         jobName: r.jobName,

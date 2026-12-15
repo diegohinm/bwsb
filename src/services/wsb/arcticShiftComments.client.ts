@@ -104,8 +104,9 @@ async function getJson(
         stats.retries += 1;
         // Linear growth rather than doubling: the archive recovers in a couple
         // of seconds, and an exponential backoff would idle for minutes in the
-        // middle of a long paged walk.
-        await sleep(baseDelay * (attempt + 1));
+        // middle of a long paged walk. Up to 25% jitter on top, so two callers
+        // throttled together do not come back together.
+        await sleep(Math.round(baseDelay * (attempt + 1) * (1 + 0.25 * Math.random())));
         continue;
       }
 

@@ -131,7 +131,10 @@ docker compose logs -f jobs-worker
 docker compose logs --tail 100 --since 10m reddit-worker
 ```
 
-Logs are rotated (json-file, 3 × 10 MB per container).
+Logs are rotated (json-file, 3 × 10 MB per container). Every process writes one
+JSON object per line (errors on stderr); fields, redaction and request/job
+correlation are described in [LOGGING.md](LOGGING.md). To follow one request:
+`docker compose logs api | grep '"requestId":"<X-Request-Id value>"'`.
 
 ### 8. Stop one service
 

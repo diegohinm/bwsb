@@ -4,6 +4,7 @@ import {
   getRedditDataConfig,
 } from "../config/redditDataConfig.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
+import { installConsoleBridge } from "../lib/logger.js";
 import { disconnectPrisma, registerProcessSafetyNet } from "../lib/prisma.js";
 import { getRedditDataProvider } from "../providers/reddit/RedditProviderFactory.js";
 import { ingestRedditPosts } from "../services/redditIngestionService.js";
@@ -90,6 +91,8 @@ function redditIngestCommentsEnabled(): boolean {
  * `--once` runs a single cycle instead (still rate-guarded), and `--ingest`
  * runs the legacy multi-subreddit ingestion used by `npm run reddit:ingest`.
  */
+const STANDALONE_SHUTDOWN_TIMEOUT_MS = 40_000;
+
 async function runStandaloneArcticShiftWorker(): Promise<never> {
   // A single unambiguous first line: on a hosting platform the log IS the only
   // window into a service with no URL.
@@ -112,6 +115,17 @@ async function runStandaloneArcticShiftWorker(): Promise<never> {
         `${worker.isRunning() ? "waiting for the in-flight request" : "nothing in flight"}.`,
     );
     worker.stop();
+    // Hard deadline inside compose's 45s stop_grace_period: the in-flight
+    // request is bounded by ARCTIC_SHIFT_REQUEST_TIMEOUT_MS (30s), so this only
+    // fires if a write hangs. The cycle's lease in reddit_worker_state expires
+    // on its own, and its cursor only advances after a complete write.
+    const deadline = setTimeout(() => {
+      console.error(
+        `[ArcticShiftWorker] shutdown did not finish within ${STANDALONE_SHUTDOWN_TIMEOUT_MS}ms — forcing exit`,
+      );
+      process.exit(1);
+    }, STANDALONE_SHUTDOWN_TIMEOUT_MS);
+    deadline.unref?.();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -135,6 +149,9 @@ async function runStandaloneArcticShiftWorker(): Promise<never> {
 }
 
 if (isMainModule(import.meta.url)) {
+  // An entrypoint (npm run start:worker:reddit): JSON logs like the other
+  // processes. Not at import — src/worker.ts imports this module too.
+  installConsoleBridge();
   if (process.argv.includes("--ingest")) {
     // Legacy one-shot backfill across every subreddit: npm run reddit:ingest
     void runJobAsScript("runRedditIngestion", runRedditIngestion);

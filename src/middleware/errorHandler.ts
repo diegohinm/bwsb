@@ -1,5 +1,7 @@
 import { type NextFunction, type Request, type Response } from "express";
 
+import { logRequestError } from "./requestLogging.js";
+
 /**
  * Generic Express error handler.
  *
@@ -8,11 +10,12 @@ import { type NextFunction, type Request, type Response } from "express";
  */
 export function errorHandler(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction,
 ) {
-  // Log the real error server-side; return a generic message to the client.
-  console.error("Unhandled error:", err);
+  // Log the real error server-side (structured, redacted, with the request ID);
+  // return a generic message to the client.
+  logRequestError(err, req);
   res.status(500).json({ error: "Internal server error" });
 }

@@ -1,6 +1,8 @@
 // FIRST: refuse to start without DATABASE_URL / SUPABASE_* — before any import
 // below reads them while loading.
 import "./config/requireConnectionEnv.js";
+// SECOND: console.* becomes structured JSON (lib/logger.ts) for everything below.
+import "./lib/installLogging.js";
 
 import { env } from "./config/env.js";
 import { BRANDING } from "./config/branding.js";
@@ -12,8 +14,15 @@ import {
 } from "./config/redditDataConfig.js";
 import { SERVICE_ROLE, isApiRole } from "./config/serviceRole.js";
 import { WORKER_NAME } from "./config/ingestion.js";
+import { WORKER_JOB_INTERVAL_SECONDS } from "./config/workerSchedule.js";
+import { describePrismaPool } from "./config/databasePool.js";
 import { isMainModule, startJobLoop, type JobLoopHandle } from "./lib/jobRunner.js";
-import { prisma, registerPrismaShutdown, registerProcessSafetyNet } from "./lib/prisma.js";
+import {
+  prisma,
+  prismaPool,
+  registerPrismaShutdown,
+  registerProcessSafetyNet,
+} from "./lib/prisma.js";
 import { withDbRetry } from "./lib/dbRetry.js";
 import { setTickerAllowlist } from "./services/social/tickerExtractor.service.js";
 import { refreshMarketQuotes } from "./jobs/refreshMarketQuotes.job.js";
@@ -55,14 +64,27 @@ import type { ArcticShiftWorkerHandle } from "./workers/reddit/arcticShiftWorker
  * belong to this service only.
  *
  * Reliability contract:
- *   - each job runs on its own interval and is skipped (not queued) if the
- *     previous run is still in flight;
+ *   - each job runs on its own interval (config/workerSchedule.ts) and is
+ *     skipped (not queued) if the previous run is still in flight;
+ *   - jobs marked `exclusive` (they call a paid or rate-limited provider, or
+ *     advance a shared checkpoint) also hold a job_leases row while running, so
+ *     the old and new instance of this service never run them twice during a
+ *     deploy;
  *   - every execution writes a worker_runs row — success or failure;
  *   - a failing job is logged and retried on its next tick; it never takes the
  *     process down;
  *   - SIGTERM/SIGINT stop scheduling, wait briefly for in-flight work, then
- *     disconnect Prisma.
+ *     disconnect Prisma — all inside WORKER_SHUTDOWN_TIMEOUT_MS.
  */
+
+/**
+ * Shutdown budget. Render (and compose's stop_grace_period for jobs-worker)
+ * allows 30s before SIGKILL: in-flight jobs get 15s to finish their writes,
+ * the whole sequence 25s. A job still running at the deadline is abandoned —
+ * its writes are idempotent and its lease expires on its own.
+ */
+const WORKER_DRAIN_MS = 15_000;
+const WORKER_SHUTDOWN_TIMEOUT_MS = 25_000;
 
 const loops: JobLoopHandle[] = [];
 /** Holds the event loop open while every job timer is unref'd. */
@@ -131,6 +153,7 @@ function banner(): void {
     `${BRANDING.productName} ingestion worker (${WORKER_NAME}) starting — role=${SERVICE_ROLE}, env=${env.NODE_ENV}`,
   );
   console.log(`[worker] Version: ${describeBuildInfo()}`);
+  console.log(describePrismaPool(SERVICE_ROLE, prismaPool.effective));
   // THE COST-RELEVANT LINE. Printed once per boot so that, after any surprise on
   // the invoice, the log says exactly what this process believed it was allowed
   // to spend and on which communities. Seeing it TWICE in one startup means the
@@ -220,7 +243,8 @@ export function startSchedulers(): void {
   loops.push(
     startJobLoop({
       name: "refreshMarketQuotes",
-      intervalSeconds: env.MARKET_DATA_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketQuotes,
+      exclusive: true,
       run: refreshMarketQuotes,
       initialDelayMs: 0,
     }),
@@ -237,9 +261,13 @@ export function startSchedulers(): void {
     // fails whenever the provider does. Neither one can stall the Reddit jobs
     // in this same process — a job loop that throws is logged and retried on
     // its next tick, never propagated.
+    //
+    // Neither needs a lease: enqueue de-duplicates its rows, and the queue
+    // claims work with FOR UPDATE SKIP LOCKED, so two instances split the
+    // queue instead of fetching the same symbols twice.
     startJobLoop({
       name: "enqueueMarketDataJobs",
-      intervalSeconds: env.MARKET_DATA_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.enqueueMarketDataJobs,
       run: enqueueMarketDataWork,
       // After the first quote refresh, so a cold start does not queue work for
       // symbols the legacy job is about to fetch anyway.
@@ -247,13 +275,14 @@ export function startSchedulers(): void {
     }),
     startJobLoop({
       name: "marketDataQueue",
-      intervalSeconds: env.MARKET_QUEUE_POLL_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.marketDataQueue,
       run: runMarketDataQueue,
       initialDelayMs: 45_000,
     }),
     startJobLoop({
       name: "refreshMarketMovers",
-      intervalSeconds: env.MARKET_MOVERS_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketMovers,
+      exclusive: true,
       run: refreshMarketMovers,
       initialDelayMs: 5_000,
     }),
@@ -276,7 +305,8 @@ export function startSchedulers(): void {
     // two identical lines in one boot is the symptom.
     startJobLoop({
       name: "syncRedditPosts",
-      intervalSeconds: env.REDDIT_POSTS_INTERVAL_MINUTES * 60,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncRedditPosts,
+      exclusive: true,
       run: syncRedditPosts,
       initialDelayMs: 15_000,
     }),
@@ -289,7 +319,8 @@ export function startSchedulers(): void {
     // rather than in memory, a restart does not reset it.
     startJobLoop({
       name: "syncRedditComments",
-      intervalSeconds: 60,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncRedditComments,
+      exclusive: true,
       run: syncRedditComments,
       initialDelayMs: 45_000,
     }),
@@ -297,13 +328,13 @@ export function startSchedulers(): void {
     // It calls no provider, so its interval is a freshness choice, not a cost.
     startJobLoop({
       name: "refreshSocialPulse",
-      intervalSeconds: env.SOCIAL_DATA_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshSocialPulse,
       run: refreshSocialPulse,
       initialDelayMs: 10_000,
     }),
     startJobLoop({
       name: "refreshTickerStrip",
-      intervalSeconds: env.TICKER_STRIP_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshTickerStrip,
       run: refreshTickerStrip,
       // Runs on DB data only — give the first social/market runs a head start.
       initialDelayMs: 60_000,
@@ -312,7 +343,7 @@ export function startSchedulers(): void {
     // Pure database derivation, so the gauge never costs an upstream request.
     startJobLoop({
       name: "refreshMarketPulse",
-      intervalSeconds: env.MARKET_PULSE_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketPulse,
       run: refreshMarketPulse,
       initialDelayMs: 65_000,
     }),
@@ -321,7 +352,7 @@ export function startSchedulers(): void {
     // provider. Runs after the social ingestion that feeds it.
     startJobLoop({
       name: "refreshTickerSocialMetrics",
-      intervalSeconds: env.TICKER_STRIP_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshTickerSocialMetrics,
       run: refreshTickerSocialMetrics,
       initialDelayMs: 75_000,
     }),
@@ -329,13 +360,13 @@ export function startSchedulers(): void {
     // the public page never costs an upstream request.
     startJobLoop({
       name: "refreshArenaTickerPerformance",
-      intervalSeconds: env.ARENA_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshArenaTickerPerformance,
       run: refreshArenaTickerPerformance,
       initialDelayMs: 100_000,
     }),
     startJobLoop({
       name: "recalculateArenaUserPerformance",
-      intervalSeconds: env.ARENA_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.recalculateArenaUserPerformance,
       run: recalculateArenaUserPerformance,
       initialDelayMs: 130_000,
     }),
@@ -344,7 +375,7 @@ export function startSchedulers(): void {
     // days, so polling faster would spend provider budget for nothing.
     startJobLoop({
       name: "refreshEarningsCalendar",
-      intervalSeconds: env.EARNINGS_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshEarningsCalendar,
       run: refreshEarningsCalendar,
       // Last in the cold-start order: it picks its symbols from the social
       // aggregates the jobs above have just written.
@@ -356,13 +387,13 @@ export function startSchedulers(): void {
     // social and market jobs above have just written.
     startJobLoop({
       name: "refreshWsbPortfolio",
-      intervalSeconds: env.WSB_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshWsbPortfolio,
       run: refreshWsbPortfolio,
       initialDelayMs: 90_000,
     }),
     startJobLoop({
       name: "refreshWsbBanbets",
-      intervalSeconds: env.WSB_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshWsbBanbets,
       run: refreshWsbBanbets,
       initialDelayMs: 120_000,
     }),
@@ -377,13 +408,14 @@ export function startSchedulers(): void {
     // interval is a freshness choice rather than a budget one.
     startJobLoop({
       name: "syncWsbBanbets",
-      intervalSeconds: env.WSB_BANBET_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncWsbBanbets,
+      exclusive: true,
       run: syncWsbBanbets,
       initialDelayMs: 135_000,
     }),
     startJobLoop({
       name: "resolveYoloBets",
-      intervalSeconds: env.WSB_REFRESH_SECONDS,
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.resolveYoloBets,
       run: resolveYoloBetsJob,
       initialDelayMs: 150_000,
     }),
@@ -396,7 +428,7 @@ export function startSchedulers(): void {
     loops.push(
       startJobLoop({
         name: "refreshTickerCatalog",
-        intervalSeconds: Math.round(env.TICKER_CATALOG_REFRESH_INTERVAL_MS / 1000),
+        intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshTickerCatalog,
         run: refreshTickerCatalog,
         // Last of the staggered starts: the catalog changes daily, so nothing
         // is lost by letting the market and social jobs claim the pool first.
@@ -458,7 +490,8 @@ export function startSchedulers(): void {
     loops.push(
       startJobLoop({
         name: "runRedditIngestion",
-        intervalSeconds: env.REDDIT_INGESTION_REFRESH_SECONDS,
+        intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.runRedditIngestion,
+        exclusive: true,
         run: runRedditIngestion,
         // Last of the staggered starts: it is the heaviest provider job.
         initialDelayMs: 20_000,
@@ -518,20 +551,24 @@ async function main(): Promise<void> {
   // Stop scheduling, let in-flight jobs finish their writes, then disconnect
   // Prisma (registerPrismaShutdown runs this callback first, so the grace period
   // below still has a live connection pool).
-  registerPrismaShutdown("worker", async (signal) => {
-    console.log(`[worker] ${signal} received — stopping schedulers…`);
-    stopSchedulers();
+  registerPrismaShutdown(
+    "worker",
+    async (signal) => {
+      console.log(`[worker] ${signal} received — stopping schedulers…`);
+      stopSchedulers();
 
-    // Give in-flight jobs a bounded grace period to finish their DB writes.
-    const deadline = Date.now() + 15_000;
-    while (activeJobNames().length > 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    const stillRunning = activeJobNames();
-    if (stillRunning.length > 0) {
-      console.warn(`[worker] still running at shutdown: ${stillRunning.join(", ")}`);
-    }
-  });
+      // Give in-flight jobs a bounded grace period to finish their DB writes.
+      const deadline = Date.now() + WORKER_DRAIN_MS;
+      while (activeJobNames().length > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const stillRunning = activeJobNames();
+      if (stillRunning.length > 0) {
+        console.warn(`[worker] still running at shutdown: ${stillRunning.join(", ")}`);
+      }
+    },
+    { timeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS },
+  );
 
   startSchedulers();
   console.log("[worker] ready.");

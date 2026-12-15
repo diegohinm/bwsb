@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
-import { isProduction } from "../config/env.js";
+import { env, isProduction } from "../config/env.js";
+import { resolvePrismaPool } from "../config/databasePool.js";
 
 /**
  * The one Prisma client for this project.
@@ -10,6 +11,11 @@ import { isProduction } from "../config/env.js";
  * PrismaClient in a route, repository or job: each one opens its own connection
  * pool, and Supabase's connection limit is quickly exhausted.
  *
+ * Pool size and timeouts come from config/databasePool.ts (per SERVICE_ROLE,
+ * overridable by parameters already in DATABASE_URL). Read from process.env,
+ * not `env.DATABASE_URL`: that getter throws when the variable is missing, and
+ * importing this module must stay possible in tests without a database.
+ *
  * Cached on globalThis in development so tsx's watch-mode reloads reuse a single
  * pool instead of leaking one per restart.
  */
@@ -17,10 +23,14 @@ const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
 };
 
+/** Effective pool settings of this process — logged at boot, never the URL. */
+export const prismaPool = resolvePrismaPool(process.env.DATABASE_URL, env.SERVICE_ROLE);
+
 export const prisma =
   globalForPrisma.prisma ??
   new PrismaClient({
     log: isProduction ? ["error"] : ["error", "warn"],
+    ...(prismaPool.url ? { datasourceUrl: prismaPool.url } : {}),
   });
 
 if (!isProduction) {
@@ -62,36 +72,64 @@ export function resetDisconnectLatchForTests(): void {
 }
 
 /**
- * Register SIGTERM/SIGINT handlers that disconnect Prisma and then exit.
- *
- * `beforeExit` is deliberately not used: it does not fire on signals, and Prisma
- * removed its own `beforeExit` hook in v5.
- *
- * @param label     Process name used in shutdown logs ("api", "worker").
- * @param onSignal  Optional process-specific cleanup, awaited BEFORE Prisma is
- *                  disconnected so in-flight work can still write to the
- *                  database.
+ * Default hard deadline for a graceful shutdown. Render sends SIGKILL 30s after
+ * SIGTERM (its default grace period); exiting on our own first means the log
+ * says WHAT was still running instead of ending mid-line.
  */
-let shutdownRegistered = false;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 25_000;
 
-export function registerPrismaShutdown(
-  label: string,
-  onSignal?: (signal: string) => Promise<void> | void,
-): void {
-  // ONE registration per process. A second call — from a stray import, a test
-  // that loads the entrypoint twice — would add a second pair of handlers and
-  // run the whole teardown twice.
-  if (shutdownRegistered) {
-    console.warn(`[${label}] shutdown handlers already registered — ignoring duplicate call`);
-    return;
-  }
-  shutdownRegistered = true;
+export interface ShutdownHandlerOptions {
+  /** Process name used in shutdown logs ("api", "worker"). */
+  label: string;
+  /** Process-specific cleanup, awaited BEFORE the pool is closed. */
+  onSignal?: (signal: string) => Promise<void> | void;
+  /** Exit with code 1 if the graceful path has not finished by then. */
+  timeoutMs: number;
+  /** Injectable for tests; defaults to disconnectPrisma. */
+  disconnect?: () => Promise<void>;
+  /** Injectable for tests; defaults to process.exit. */
+  exit?: (code: number) => void;
+}
 
+/**
+ * The shutdown sequence, separated from signal wiring so it can be tested:
+ *
+ *   1. onSignal — stop taking work (close the HTTP server, stop schedulers) and
+ *      let in-flight work finish while the pool is still open;
+ *   2. disconnect Prisma;
+ *   3. exit 0.
+ *
+ * A hard deadline runs beside it: if any step hangs (a request that never ends,
+ * a job stuck on an upstream), the process exits 1 at `timeoutMs` — inside the
+ * platform's grace period — instead of being SIGKILLed with no explanation.
+ * Work abandoned that way is safe to abandon: job writes are idempotent and job
+ * leases expire on their own (see lib/jobRunner.ts).
+ */
+export function createShutdownHandler(
+  options: ShutdownHandlerOptions,
+): (signal: string) => Promise<void> {
+  const { label, onSignal, timeoutMs, disconnect = disconnectPrisma } = options;
+  const exitProcess = options.exit ?? ((code: number) => process.exit(code));
   let shuttingDown = false;
+  let exited = false;
+  const exitOnce = (code: number): void => {
+    if (exited) return;
+    exited = true;
+    exitProcess(code);
+  };
 
-  const shutdown = async (signal: string): Promise<void> => {
+  return async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+
+    const deadline = setTimeout(() => {
+      console.error(
+        `[${label}] shutdown did not finish within ${timeoutMs}ms after ${signal} — forcing exit`,
+      );
+      exitOnce(1);
+    }, timeoutMs);
+    // Never the reason the process stays alive.
+    deadline.unref?.();
 
     try {
       // Schedulers and servers stop FIRST, while the pool is still open, so
@@ -104,10 +142,56 @@ export function registerPrismaShutdown(
       );
     }
 
-    await disconnectPrisma();
+    try {
+      await disconnect();
+    } catch (err) {
+      console.error(
+        `[${label}] error closing the database pool:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+    clearTimeout(deadline);
+    if (exited) return;
     console.log(`[${label}] stopped (${signal}).`);
-    process.exit(0);
+    exitOnce(0);
   };
+}
+
+/**
+ * Register SIGTERM/SIGINT handlers that disconnect Prisma and then exit.
+ *
+ * `beforeExit` is deliberately not used: it does not fire on signals, and Prisma
+ * removed its own `beforeExit` hook in v5.
+ *
+ * @param label     Process name used in shutdown logs ("api", "worker").
+ * @param onSignal  Optional process-specific cleanup, awaited BEFORE Prisma is
+ *                  disconnected so in-flight work can still write to the
+ *                  database.
+ * @param options   `timeoutMs`: hard deadline for the whole sequence; must be
+ *                  shorter than the platform's grace period (Render 30s, the
+ *                  compose stop_grace_period of each service).
+ */
+let shutdownRegistered = false;
+
+export function registerPrismaShutdown(
+  label: string,
+  onSignal?: (signal: string) => Promise<void> | void,
+  options: { timeoutMs?: number } = {},
+): void {
+  // ONE registration per process. A second call — from a stray import, a test
+  // that loads the entrypoint twice — would add a second pair of handlers and
+  // run the whole teardown twice.
+  if (shutdownRegistered) {
+    console.warn(`[${label}] shutdown handlers already registered — ignoring duplicate call`);
+    return;
+  }
+  shutdownRegistered = true;
+
+  const shutdown = createShutdownHandler({
+    label,
+    onSignal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  });
 
   // `once`, not `on`: a second Ctrl-C should reach the default handler and kill
   // a wedged process rather than being swallowed by the in-progress shutdown.

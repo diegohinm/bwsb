@@ -48,6 +48,9 @@ services:
         sync: false
       - key: BACKEND_URL
         sync: false
+      # Supabase SESSION pooler (:5432) WITHOUT connection_limit / pool_timeout /
+      # socket_timeout: the code sizes the pool per SERVICE_ROLE so an overlapping
+      # deploy fits the pooler (docs/RELIABILITY.md).
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL
@@ -83,6 +86,9 @@ services:
         value: production
       - key: SERVICE_ROLE
         value: worker
+      # Supabase SESSION pooler (:5432) WITHOUT connection_limit / pool_timeout /
+      # socket_timeout: the code sizes the pool per SERVICE_ROLE so an overlapping
+      # deploy fits the pooler (docs/RELIABILITY.md).
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL

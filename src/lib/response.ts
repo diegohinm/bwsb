@@ -1,5 +1,7 @@
 import type { Response } from "express";
 
+import { logRequestError } from "../middleware/requestLogging.js";
+
 /**
  * Standard API envelopes.
  *   success -> { "data": ... }
@@ -23,7 +25,7 @@ export function asyncHandler(
 ) {
   return (req: import("express").Request, res: Response) => {
     handler(req, res).catch((err: unknown) => {
-      console.error("Route error:", err);
+      logRequestError(err, req);
       if (!res.headersSent) {
         res.status(500).json({ error: "Internal server error" });
       }

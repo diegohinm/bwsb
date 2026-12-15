@@ -1,5 +1,6 @@
 import { env } from "../../../config/env.js";
 import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
+import { backoffDelayMs } from "../../../lib/backoff.js";
 import type { MarketDataProvider } from "../marketData.provider.js";
 import { DATABENTO_CONFIG } from "./databento.config.js";
 import { currentSession, round2 } from "../marketData.util.js";
@@ -55,6 +56,19 @@ export class DatabentoNotConfiguredError extends Error {
  */
 const REQUEST_TIMEOUT_MS = 45_000;
 const RETRY_DELAY_MS = 800;
+
+/** Delay before retry `attempt` (0-based): exponential from RETRY_DELAY_MS, with jitter. */
+function retryDelayMs(attempt: number): number {
+  return backoffDelayMs(attempt, { baseMs: RETRY_DELAY_MS, maxMs: 8_000 });
+}
+
+/** A non-2xx answer whose retry decision was already made. */
+class DatabentoHttpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabentoHttpError";
+  }
+}
 
 /** Narrow window tried first for delayed bars (covers an open session). */
 const DELAYED_LOOKBACK_MINUTES = 90;
@@ -610,6 +624,10 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       encoding: "json",
     });
 
+    // ONE retry, with jitter. timeseries.get_range is a read sent as a form
+    // POST, so repeating it is idempotent; only transient failures (429, 5xx,
+    // timeout, network) qualify — a 4xx describes our request and would fail
+    // identically while costing another round trip.
     let lastErr: unknown;
     for (let attempt = 0; attempt <= 1; attempt += 1) {
       const controller = new AbortController();
@@ -627,13 +645,13 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         if (!res.ok) {
           if ((res.status === 429 || res.status >= 500) && attempt === 0) {
             lastErr = new Error(`Databento ${res.status}`);
-            await sleep(RETRY_DELAY_MS);
+            await sleep(retryDelayMs(attempt));
             continue;
           }
           // Include the upstream explanation: a 422 usually means the requested
           // range/schema is outside what the dataset offers, and without the body
           // that is undiagnosable. The body never contains the API key.
-          throw new Error(
+          throw new DatabentoHttpError(
             `Databento request failed: ${res.status} ${sanitizeBody(await safeText(res))} ` +
               `[dataset=${query.dataset} schema=${query.schema} start=${query.start} end=${query.end}]`,
           );
@@ -641,9 +659,11 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         const text = await res.text();
         return parseJsonLines(text);
       } catch (err) {
+        // Classified above: never retried here.
+        if (err instanceof DatabentoHttpError) throw err;
         lastErr = err;
         if (attempt === 0) {
-          await sleep(RETRY_DELAY_MS);
+          await sleep(retryDelayMs(attempt));
           continue;
         }
       } finally {

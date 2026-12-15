@@ -1,3 +1,4 @@
+import { backoffDelayMs, isRetryableAfterAmbiguousFailure } from "../../lib/backoff.js";
 import { RedditProviderError } from "./providerErrors.js";
 import type { RedditProviderName } from "./types.js";
 
@@ -6,14 +7,22 @@ import type { RedditProviderName } from "./types.js";
  *
  * Everything a metered upstream needs is here so neither provider has to
  * re-invent it: a per-attempt abort timeout, `Retry-After`-aware 429 handling,
- * exponential backoff on 5xx/network errors, and classification of the result
- * into a typed `RedditProviderError`.
+ * exponential backoff with jitter on 5xx/network errors, and classification of
+ * the result into a typed `RedditProviderError`.
+ *
+ * IDEMPOTENCY: a 5xx, a timeout or a network error after a POST is ambiguous —
+ * Mindcase may already have created (and will bill) the job — so those are
+ * retried only for idempotent requests (GET, or `idempotent: true`). A 429 is
+ * retried for every method: the upstream refused it, nothing was done.
  *
  * LOGGING RULE: only the method, the redacted URL and the status are ever
  * logged. Authorization headers and query-string credentials never are.
  */
 
-/** Never sleep longer than this on a single backoff, whatever the server says. */
+/**
+ * Cap on the exponential part of one backoff, and on a `Retry-After` wait. The
+ * jitter on top of a backoff adds at most a quarter more.
+ */
 const MAX_BACKOFF_MS = 30_000;
 /** Upper bound on how much of an error body is kept for diagnosis. */
 const MAX_ERROR_BODY_CHARS = 4_000;
@@ -32,6 +41,12 @@ export interface RequestJsonOptions {
   retryDelayMs: number;
   /** Human label used in log lines, e.g. "posts search". */
   label?: string;
+  /**
+   * Safe to repeat after an ambiguous failure (timeout/network/5xx)? Defaults
+   * to true for GET and false for POST — a POST that starts a billable job must
+   * not be sent twice because an answer got lost.
+   */
+  idempotent?: boolean;
 }
 
 export function sleep(ms: number): Promise<void> {
@@ -75,9 +90,12 @@ async function readErrorBody(response: Response): Promise<unknown> {
   }
 }
 
-/** 2s → 4s → 8s … capped, based on the caller's configured base delay. */
+/**
+ * 2s → 4s → 8s … (capped), based on the caller's configured base delay, plus up
+ * to 25% jitter so jobs that failed together do not retry together.
+ */
 function backoffMs(base: number, attempt: number): number {
-  return Math.min(MAX_BACKOFF_MS, base * 2 ** attempt);
+  return backoffDelayMs(attempt, { baseMs: base, maxMs: MAX_BACKOFF_MS });
 }
 
 /**
@@ -113,9 +131,9 @@ function retryAfterMs(header: string | null, base: number, attempt: number): num
  *
  * Throws `RedditProviderError` with the kind that matches what went wrong:
  *   429                        → rate_limit  (retried, then thrown)
- *   5xx                        → server      (retried, then thrown)
- *   abort                      → timeout     (retried, then thrown)
- *   fetch rejection            → network     (retried, then thrown)
+ *   5xx                        → server      (retried if idempotent, then thrown)
+ *   abort                      → timeout     (retried if idempotent, then thrown)
+ *   fetch rejection            → network     (retried if idempotent, then thrown)
  *   422                        → upstream_validation (NOT retried; body attached)
  *   other 4xx                  → client      (NOT retried — our request is wrong)
  *   unparseable body           → invalid_response
@@ -132,6 +150,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
     retryDelayMs,
     label,
   } = options;
+  const retryAmbiguous = isRetryableAfterAmbiguousFailure(method, options.idempotent);
 
   const where = label ? `${label} ` : "";
   const safeUrl = redactUrl(url);
@@ -180,7 +199,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
           `${method} ${safeUrl} -> ${response.status}`,
           response.status,
         );
-        if (isLastAttempt) throw lastError;
+        if (isLastAttempt || !retryAmbiguous) throw lastError;
         await sleep(backoffMs(retryDelayMs, attempt));
         continue;
       }
@@ -220,8 +239,10 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
         ) {
           throw error;
         }
+        // Only a `server` error thrown above for a non-idempotent request, or
+        // the final attempt of a retryable kind, reaches this point.
         lastError = error;
-        if (isLastAttempt) throw error;
+        if (isLastAttempt || !retryAmbiguous) throw error;
         continue;
       }
 
@@ -235,7 +256,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
           ? `${method} ${safeUrl} timed out after ${timeoutMs}ms`
           : `${method} ${safeUrl} failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      if (isLastAttempt) throw lastError;
+      if (isLastAttempt || !retryAmbiguous) throw lastError;
       await sleep(backoffMs(retryDelayMs, attempt));
     } finally {
       clearTimeout(timer);

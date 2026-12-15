@@ -17,6 +17,13 @@ const REDDIT_AUTHORIZE_URL = "https://www.reddit.com/api/v1/authorize";
 const REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token";
 const REDDIT_IDENTITY_URL = "https://oauth.reddit.com/api/v1/me";
 
+/**
+ * Upper bound on each call to the identity provider. These run inside a user's
+ * OAuth callback request: an upstream that never answers must fail the sign-in
+ * with an error, not hold the request (and its socket) open indefinitely.
+ */
+const OAUTH_HTTP_TIMEOUT_MS = 10_000;
+
 interface RedditConfig {
   clientId: string;
   clientSecret: string;
@@ -96,6 +103,7 @@ export async function exchangeCodeForToken(code: string): Promise<string> {
   });
 
   const response = await fetch(REDDIT_TOKEN_URL, {
+    signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     method: "POST",
     headers: {
       Authorization: `Basic ${basicAuth}`,
@@ -133,6 +141,7 @@ export async function fetchRedditIdentity(
   accessToken: string,
 ): Promise<RedditIdentity> {
   const response = await fetch(REDDIT_IDENTITY_URL, {
+    signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "User-Agent": getRedditConfig().userAgent,

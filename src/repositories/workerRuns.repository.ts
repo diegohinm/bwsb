@@ -146,6 +146,29 @@ export async function readLastSuccess(jobName: string): Promise<WorkerRunRow | n
   return row ? toRow(row) : null;
 }
 
+/**
+ * jobName → finishedAt of its newest HEALTHY run, for every job at once (one
+ * grouped query, not one per job). The freshness check on the status endpoint
+ * compares it with each job's cadence.
+ *
+ * Bounded to the last `lookbackDays` (served by worker_runs_status_idx), so the
+ * cost does not grow with the table; a job with no healthy run in that window
+ * is absent from the map, which reads as stale — as it should.
+ */
+export async function readLastSuccessPerJob(lookbackDays = 7): Promise<Map<string, string>> {
+  const since = new Date(Date.now() - lookbackDays * 86_400_000);
+  const groups = await prisma.workerRuns.groupBy({
+    by: ["jobName"],
+    where: { status: { in: HEALTHY_RUN_STATUSES }, createdAt: { gte: since } },
+    _max: { finishedAt: true },
+  });
+  const out = new Map<string, string>();
+  for (const g of groups) {
+    if (g._max.finishedAt) out.set(g.jobName, g._max.finishedAt.toISOString());
+  }
+  return out;
+}
+
 /** Most recent failures across all jobs (newest first). */
 export async function readRecentErrors(limit = 5): Promise<WorkerRunRow[]> {
   const rows = await prisma.workerRuns.findMany({

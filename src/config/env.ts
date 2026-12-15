@@ -1,6 +1,8 @@
 import "dotenv/config";
 import { z } from "zod";
 
+import { defaultLogLevel, logLevelSchema } from "./logLevel.js";
+
 /**
  * Schema for all environment variables the backend depends on.
  * Server-side only — never expose these values to the frontend.
@@ -117,6 +119,15 @@ const envSchema = z.object({
    *            provider calls, so `npm run dev` alone still works.
    */
   SERVICE_ROLE: z.enum(["api", "worker", "all"]).default("all"),
+
+  /**
+   * Minimum level for the JSON logs (lib/logger.ts): fatal | error | warn |
+   * info | debug | trace | silent. Unset/blank → the NODE_ENV default (info in
+   * production, debug in development, warn in test; resolved into
+   * env.LOG_LEVEL below). An unknown value stops the process at startup — see
+   * config/logLevel.ts.
+   */
+  LOG_LEVEL: logLevelSchema,
 
   // Public origin of the frontend, and the ONLY allowed CORS origin.
   //
@@ -824,6 +835,8 @@ export const env = {
   get SUPABASE_SERVICE_ROLE_KEY(): string {
     return requireConnection("SUPABASE_SERVICE_ROLE_KEY");
   },
+  // Explicit value wins; otherwise the safe default for this NODE_ENV.
+  LOG_LEVEL: data.LOG_LEVEL ?? defaultLogLevel(data.NODE_ENV),
   FRONTEND_ORIGIN,
   // One resolved value under both names, so no consumer has to know which
   // variable the operator happened to set.

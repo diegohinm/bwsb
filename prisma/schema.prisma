@@ -1637,6 +1637,19 @@ model WorkerRuns {
   @@map("worker_runs")
 }
 
+/// Distributed lease per exclusive worker job, so two overlapping worker
+/// instances (a deploy) never run the same provider-calling job at once.
+/// Written with raw SQL by repositories/jobLeases.repository.ts.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model JobLeases {
+  jobName     String    @id @map("job_name")
+  lockedBy    String?   @map("locked_by")
+  lockedUntil DateTime? @map("locked_until") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("job_leases")
+}
+
 /// Round-robin + pacing state for a Reddit ingestion worker.
 ///
 /// ONE ROW PER WORKER (`worker_name`), holding everything that must survive a

@@ -17,6 +17,13 @@ const GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 
+/**
+ * Upper bound on each call to the identity provider. These run inside a user's
+ * OAuth callback request: an upstream that never answers must fail the sign-in
+ * with an error, not hold the request (and its socket) open indefinitely.
+ */
+const OAUTH_HTTP_TIMEOUT_MS = 10_000;
+
 interface GoogleConfig {
   clientId: string;
   clientSecret: string;
@@ -94,6 +101,7 @@ export async function exchangeCodeForToken(code: string): Promise<string> {
   });
 
   const response = await fetch(GOOGLE_TOKEN_URL, {
+    signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -128,6 +136,7 @@ export async function fetchGoogleIdentity(
   accessToken: string,
 ): Promise<GoogleIdentity> {
   const response = await fetch(GOOGLE_USERINFO_URL, {
+    signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 

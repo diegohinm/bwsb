@@ -1,13 +1,21 @@
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { pathToFileURL } from "node:url";
 import { increment } from "./metrics.js";
 
 import { assertConnectionEnv } from "../config/env.js";
 import { WORKER_NAME } from "../config/ingestion.js";
+import { installConsoleBridge, logger, redactText, withLogContext } from "./logger.js";
 import { disconnectPrisma } from "./prisma.js";
 import {
   recordWorkerRun,
   type WorkerRunStatus,
 } from "../repositories/workerRuns.repository.js";
+import {
+  acquireJobLease,
+  releaseJobLease,
+  renewJobLease,
+} from "../repositories/jobLeases.repository.js";
 
 /**
  * Scheduling primitives for the ingestion worker.
@@ -20,6 +28,12 @@ import {
  *     sweep must not stack up behind itself.
  *   - A failing job never crashes the process: errors are caught, recorded and
  *     the loop continues on the next tick.
+ *   - Every execution gets a `jobRunId`; it and the `jobName` are stamped on
+ *     every log line the job writes (see lib/logger.ts), so one run's lines can
+ *     be pulled out of an interleaved worker log.
+ *   - EXCLUSIVE jobs (provider-calling ones, opted in by the caller) also hold a
+ *     database lease while they run, so two worker INSTANCES — the old and the
+ *     new one during a deploy — never run the same job at once.
  */
 
 /**
@@ -59,12 +73,13 @@ function splitOutcome(raw: JobMetadata | undefined): {
   };
 }
 
-/** Strip anything secret-looking before a message reaches the log or the DB. */
+/**
+ * Strip anything secret-looking before a message reaches the DB. Same rules as
+ * the log (lib/logger.ts#redactText), so worker_runs never holds what the log
+ * would have censored.
+ */
 function sanitize(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg
-    .replace(/Bearer\s+[A-Za-z0-9_\-.]+/gi, "Bearer ***")
-    .replace(/(api[_-]?key|token|secret|password)=[^\s&]+/gi, "$1=***");
+  return redactText(err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -79,15 +94,28 @@ export async function runJobOnce(
   /** Injectable so the loop's timing behaviour can be tested without a database. */
   record: RunRecorder = safeRecord,
 ): Promise<boolean> {
+  const jobRunId = randomUUID();
+  // Everything the job logs — directly, through services, or via console.* —
+  // inherits jobName/jobRunId from this context.
+  return withLogContext({ jobName: name, jobRunId }, () =>
+    executeJob(name, jobRunId, fn, record),
+  );
+}
+
+async function executeJob(
+  name: string,
+  jobRunId: string,
+  fn: JobFn,
+  record: RunRecorder,
+): Promise<boolean> {
   const startedAt = new Date();
   try {
     const { status, metadata } = splitOutcome((await fn()) ?? undefined);
     const finishedAt = new Date();
     const durationMs = finishedAt.getTime() - startedAt.getTime();
-    console.log(
-      `[worker] ${name}: ${status} in ${durationMs}ms${
-        metadata ? ` ${JSON.stringify(metadata)}` : ""
-      }`,
+    logger.info(
+      { jobName: name, jobRunId, status, durationMs, ...(metadata ? { metadata } : {}) },
+      "job completed",
     );
     await record({
       workerName: WORKER_NAME,
@@ -103,7 +131,10 @@ export async function runJobOnce(
     const finishedAt = new Date();
     const durationMs = finishedAt.getTime() - startedAt.getTime();
     const message = sanitize(err);
-    console.error(`[worker] ${name}: FAILED after ${durationMs}ms — ${message}`);
+    logger.error(
+      { jobName: name, jobRunId, status: "error", durationMs, err },
+      "job failed",
+    );
     await record({
       workerName: WORKER_NAME,
       jobName: name,
@@ -125,7 +156,9 @@ export async function runJobOnce(
  * every loop and stays open until shutdown.
  */
 export async function runJobAsScript(name: string, fn: JobFn): Promise<never> {
-  // A standalone job is an entrypoint: no credentials, no start.
+  // A standalone job is an entrypoint: its output is JSON like the worker's.
+  installConsoleBridge();
+  // No credentials, no start.
   assertConnectionEnv(name);
   const ok = await runJobOnce(name, fn);
   await disconnectPrisma();
@@ -140,9 +173,7 @@ async function safeRecord(run: Parameters<typeof recordWorkerRun>[0]): Promise<v
   try {
     await recordWorkerRun(run);
   } catch (err) {
-    console.error(
-      `[worker] could not write worker_runs for ${run.jobName}: ${sanitize(err)}`,
-    );
+    logger.error({ jobName: run.jobName, err }, "could not write worker_runs row");
   }
 }
 
@@ -159,6 +190,108 @@ export interface JobLoopHandle {
   isRunning: () => boolean;
 }
 
+/** Where exclusive jobs keep their lease. Injectable so tests need no database. */
+export interface JobLeaseStore {
+  acquire(jobName: string, owner: string, ttlMs: number): Promise<boolean>;
+  renew(jobName: string, owner: string, ttlMs: number): Promise<boolean>;
+  release(jobName: string, owner: string): Promise<void>;
+}
+
+const databaseLeaseStore: JobLeaseStore = {
+  acquire: acquireJobLease,
+  renew: renewJobLease,
+  release: releaseJobLease,
+};
+
+/** This process as a lease holder: unique per process, readable in the table. */
+export const LEASE_OWNER = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+
+/**
+ * Lease lifetime. Renewed every third of it while the job runs, so a long job
+ * keeps it; a holder that crashed (or was killed by the shutdown deadline)
+ * frees the job on its own within this long.
+ */
+export const DEFAULT_LEASE_TTL_MS = 120_000;
+
+/**
+ * Run `name` only if this process can take its lease; otherwise record why the
+ * tick did nothing. The lease is released when the run ends, whatever its
+ * outcome.
+ *
+ * FAILS CLOSED: if the lease cannot be read (database down, migration missing),
+ * the job does NOT run. Running it would risk paying a provider twice; skipping
+ * costs one interval of freshness, and the error row makes the cause visible on
+ * /api/ingestion/status.
+ */
+async function runWithLease(
+  name: string,
+  run: JobFn,
+  record: RunRecorder,
+  leases: JobLeaseStore,
+  ttlMs: number,
+  owner: string,
+): Promise<void> {
+  let acquired: boolean;
+  try {
+    acquired = await leases.acquire(name, owner, ttlMs);
+  } catch (err) {
+    logger.error({ jobName: name, status: "error", err }, "job not run: could not acquire its lease");
+    const now = new Date().toISOString();
+    await record({
+      workerName: WORKER_NAME,
+      jobName: name,
+      status: "error",
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      errorMessage: `Could not acquire job lease: ${sanitize(err)}`,
+    });
+    return;
+  }
+
+  if (!acquired) {
+    logger.info(
+      { jobName: name, status: "skipped" },
+      "job skipped: another worker instance holds its lease",
+    );
+    const now = new Date().toISOString();
+    await record({
+      workerName: WORKER_NAME,
+      jobName: name,
+      status: "skipped",
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      errorMessage: "Another worker instance is running this job",
+    });
+    return;
+  }
+
+  const renewal = setInterval(() => {
+    leases.renew(name, owner, ttlMs).then(
+      (held) => {
+        if (!held) {
+          logger.warn({ jobName: name }, "job lease lost while running (expired and taken over)");
+        }
+      },
+      (err: unknown) => logger.warn({ jobName: name, err }, "could not renew job lease"),
+    );
+  }, Math.max(1_000, Math.floor(ttlMs / 3)));
+  renewal.unref?.();
+
+  try {
+    await runJobOnce(name, run, record);
+  } finally {
+    clearInterval(renewal);
+    try {
+      await leases.release(name, owner);
+    } catch (err) {
+      // Not fatal: the lease expires on its own after ttlMs.
+      logger.warn({ jobName: name, err }, "could not release job lease; it will expire");
+    }
+  }
+}
+
 /**
  * Start a job on a fixed interval. The first run fires immediately (after an
  * optional stagger) so a fresh deploy fills the tables without waiting a full
@@ -172,8 +305,30 @@ export function startJobLoop(options: {
   initialDelayMs?: number;
   /** Injectable run recorder — tests supply a no-op instead of a database. */
   record?: RunRecorder;
+  /**
+   * Hold a database lease while running, so overlapping worker instances never
+   * run this job concurrently. For jobs that call a paid/rate-limited provider
+   * or advance a shared checkpoint; pure DB derivations do not need it.
+   */
+  exclusive?: boolean;
+  /** Injectable lease store (tests); defaults to the job_leases table. */
+  leases?: JobLeaseStore;
+  /** Lease lifetime; see DEFAULT_LEASE_TTL_MS. */
+  leaseTtlMs?: number;
+  /** Lease holder identity; tests use two to stand for two worker instances. */
+  leaseOwner?: string;
 }): JobLoopHandle {
-  const { name, intervalSeconds, run, initialDelayMs = 0, record = safeRecord } = options;
+  const {
+    name,
+    intervalSeconds,
+    run,
+    initialDelayMs = 0,
+    record = safeRecord,
+    exclusive = false,
+    leases = databaseLeaseStore,
+    leaseTtlMs = DEFAULT_LEASE_TTL_MS,
+    leaseOwner = LEASE_OWNER,
+  } = options;
   let running = false;
   let stopped = false;
 
@@ -187,13 +342,15 @@ export function startJobLoop(options: {
       // both buying the same rows from the same threads — the overlap would be
       // billed twice and neither run's checkpoint would reflect the other's.
       //
-      // IN-PROCESS ONLY. It protects one worker against itself, which is exactly
-      // what today's single-worker deployment needs. Two worker instances would
-      // each keep their own `running` flag and could overlap; the persisted
-      // `next_sync_at` narrows that window but does not close it. A real fix is
-      // a database lease, as reddit_worker_state already does for Arctic Shift.
+      // IN-PROCESS ONLY. It protects one worker against itself. Two worker
+      // instances each keep their own `running` flag; for the jobs where that
+      // matters (`exclusive`), the database lease in runWithLease closes the
+      // gap across processes.
       countOverlapSkip();
-      console.warn(`[worker] ${name}: previous run still active, skipping tick`);
+      logger.warn(
+        { jobName: name, status: "skipped" },
+        "job skipped: previous run still active",
+      );
       await record({
         workerName: WORKER_NAME,
         jobName: name,
@@ -207,7 +364,11 @@ export function startJobLoop(options: {
     }
     running = true;
     try {
-      await runJobOnce(name, run, record);
+      if (exclusive) {
+        await runWithLease(name, run, record, leases, leaseTtlMs, leaseOwner);
+      } else {
+        await runJobOnce(name, run, record);
+      }
     } finally {
       running = false;
     }
@@ -219,7 +380,7 @@ export function startJobLoop(options: {
   const firstRun = setTimeout(() => void tick(), initialDelayMs);
   firstRun.unref?.();
 
-  console.log(`[worker] scheduled ${name} every ${intervalSeconds}s`);
+  logger.info({ jobName: name, intervalSeconds }, "job scheduled");
 
   return {
     name,
