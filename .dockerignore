@@ -10,7 +10,16 @@ dist
 Dockerfile
 .dockerignore
 docker-compose*.yml
+docker-compose*.yaml
+compose*.yml
+compose*.yaml
 .env.docker
+
+# Documentation and deploy descriptors: not needed by the build, and leaving
+# them out keeps an edit to them from invalidating the `COPY . /app` layer.
+docs/
+readme.md
+render.yaml
 
 # Playwright browser-validation output (screenshots, traces)
 e2e/.artifacts/

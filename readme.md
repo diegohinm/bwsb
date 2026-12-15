@@ -205,6 +205,10 @@ Pass the metadata as build arguments instead (the Dockerfile's `ARG`s reach
 docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" --build-arg APP_VERSION=1.0.15 .
 ```
 
+With Docker Compose the same args are read from the shell
+(`GIT_COMMIT="$(git rev-parse HEAD)" docker compose build`); see
+[`docs/DOCKER.md`](docs/DOCKER.md) for running the API and workers locally.
+
 `GIT_COMMIT` replaces `git rev-parse HEAD` (the version is still read from that
 commit's tag unless `APP_VERSION` is given too); `APP_VERSION` is used as-is,
 with no tag lookup, and needs a commit. The Dockerfile defaults `unknown` and

@@ -2,3 +2,8 @@ node_modules
 dist
 .env
 .env.docker
+# Any other local env file (.env.local, .env.docker.local, …); only the
+# credential-free templates are committed.
+.env.*
+!.env.example
+!.env.docker.example

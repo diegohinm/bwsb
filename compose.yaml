@@ -1,0 +1,140 @@
+# YOLOPulse backend (bwsb) — local Docker Compose. Usage: docs/DOCKER.md
+#
+# ONE image, three processes — the same split as render.yaml:
+#
+#   api            node dist/server.js               127.0.0.1:8081 → 3000
+#   jobs-worker    node dist/worker.js               no ports   profile "workers"
+#   reddit-worker  node dist/workers/redditWorker.js no ports   profile "workers"
+#
+# Only `api` has a `build:` section. The workers run the image it builds, so a
+# build produces exactly one image, whatever is started.
+#
+# `docker compose up` starts the API ONLY. The workers start only when named
+# (`docker compose up -d jobs-worker`) or with `--profile workers`.
+#
+# Configuration: .env.docker (ignored by git AND by the build context, so it
+# reaches containers at runtime only, never the image). Template:
+# .env.docker.example. The `environment:` entries below are the non-secret,
+# per-process values; they override the file.
+#
+# Build metadata: GIT_COMMIT and APP_VERSION are read from the SHELL when
+# building (not from .env.docker) and passed as build args to
+# scripts/generate-version.mjs, which writes dist/build-info.json (GET /version).
+# Nothing is incremented or tagged by a build.
+
+name: bwsb
+
+x-bwsb-service: &bwsb-service
+  image: ${BWSB_IMAGE:-bwsb:local}
+  env_file:
+    - path: .env.docker
+      required: true
+      # Values are passed literally, exactly like `docker run --env-file`. The
+      # default format would interpolate `$` inside values, silently corrupting
+      # any secret that contains one (database passwords often do).
+      format: raw
+  # tini as PID 1: forwards SIGTERM to node (whose handlers close the HTTP
+  # server / stop the schedulers and release the Prisma pool) and reaps zombies.
+  init: true
+  networks:
+    - backend
+  # The image runs as the unprivileged `node` user (Dockerfile `USER node`).
+  # Nothing writes to the filesystem at runtime, so it is mounted read-only;
+  # /tmp is the only writable path, in memory.
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  api:
+    <<: *bwsb-service
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        APP_VERSION: ${APP_VERSION:-dev}
+      labels:
+        org.opencontainers.image.title: bwsb
+        org.opencontainers.image.revision: ${GIT_COMMIT:-unknown}
+        org.opencontainers.image.version: ${APP_VERSION:-dev}
+    command: ["node", "dist/server.js"]
+    environment:
+      # Reads DB snapshots only; provider calls are refused in this process.
+      SERVICE_ROLE: api
+      # Pinned so the port mapping and the health check cannot drift from it.
+      PORT: "3000"
+    ports:
+      # Loopback only: reachable from this machine, not from the network.
+      - "127.0.0.1:8081:3000"
+    # HTTP availability = GET /health, which touches nothing (no DB, no
+    # provider). Database connectivity is GET /health/ready, deliberately NOT
+    # used here. node:22-slim has no curl/wget, so node's own fetch is the client.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    # Restarts a crash, but gives up after 5 attempts: a misconfiguration (e.g.
+    # a missing DATABASE_URL exits 1 at boot) ends as "Exited (1)" with its log,
+    # not as an endless loop. A clean stop (exit 0) is never restarted.
+    restart: on-failure:5
+    # Lets in-flight requests finish and the pools close (Docker's default is 10s).
+    stop_grace_period: 20s
+
+  jobs-worker:
+    <<: *bwsb-service
+    profiles: ["workers"]
+    # Built by `api`, never pulled from a registry.
+    pull_policy: never
+    command: ["node", "dist/worker.js"]
+    environment:
+      # Required: with the default role (all) the worker would adopt a local
+      # Reddit scope instead of asking the API for it.
+      SERVICE_ROLE: worker
+      # Runtime config and realtime events go to the API by service name.
+      API_INTERNAL_URL: http://api:3000
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: on-failure:3
+    # The worker waits up to 15s for in-flight jobs before disconnecting.
+    stop_grace_period: 30s
+
+  reddit-worker:
+    <<: *bwsb-service
+    profiles: ["workers"]
+    pull_policy: never
+    command: ["node", "dist/workers/redditWorker.js"]
+    environment:
+      SERVICE_ROLE: worker
+      API_INTERNAL_URL: http://api:3000
+    depends_on:
+      api:
+        condition: service_healthy
+    # Never restarted: with ARCTIC_SHIFT_ENABLED other than "true" (the safe
+    # default) this worker refuses to start and exits 1 on purpose — restarting
+    # it would only repeat the refusal.
+    restart: "no"
+    # Waits for the request in flight (ARCTIC_SHIFT_REQUEST_TIMEOUT_MS, 30s).
+    stop_grace_period: 45s
+
+networks:
+  backend:
+    driver: bridge
