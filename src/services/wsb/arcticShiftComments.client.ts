@@ -1,5 +1,6 @@
 import { env } from "../../config/env.js";
 import { getRedditDataConfig } from "../../config/redditDataConfig.js";
+import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../lib/leaseFence.js";
 
 /**
  * LOW-LEVEL ARCTIC SHIFT COMMENT CLIENT.
@@ -86,11 +87,14 @@ async function getJson(
   const baseDelay = Math.max(1_000, getRedditDataConfig().arcticShift.requestDelayMs);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    // syncWsbBanbets is exclusive: once its lease is lost, stop paging.
+    assertJobLeaseHeld();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), env.WSB_BANBET_REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(url, {
-        signal: controller.signal,
+        // Losing the lease cancels the request in flight, too.
+        signal: leaseAwareSignal(controller.signal),
         headers: { "User-Agent": env.REDDIT_USER_AGENT ?? "yolopulse/1.0" },
       });
       stats.requests += 1;
@@ -105,8 +109,9 @@ async function getJson(
         // Linear growth rather than doubling: the archive recovers in a couple
         // of seconds, and an exponential backoff would idle for minutes in the
         // middle of a long paged walk. Up to 25% jitter on top, so two callers
-        // throttled together do not come back together.
-        await sleep(Math.round(baseDelay * (attempt + 1) * (1 + 0.25 * Math.random())));
+        // throttled together do not come back together. The wait ends as soon
+        // as the lease is lost.
+        await sleepUnderLease(Math.round(baseDelay * (attempt + 1) * (1 + 0.25 * Math.random())));
         continue;
       }
 
@@ -114,6 +119,9 @@ async function getJson(
 
       const body = JSON.parse(text) as { data?: unknown };
       return Array.isArray(body.data) ? (body.data as ArcticShiftComment[]) : [];
+    } catch (err) {
+      assertJobLeaseHeld();
+      throw err;
     } finally {
       clearTimeout(timer);
     }

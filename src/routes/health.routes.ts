@@ -6,7 +6,31 @@ import { snapshot } from "../lib/metrics.js";
 import { prisma } from "../lib/prisma.js";
 import { requireInternalOrAdmin } from "../middleware/requireInternalOrAdmin.js";
 
+/**
+ * The two public probes, /health and /health/ready, as their own router.
+ *
+ * server.ts mounts it BEFORE the session store and optionalAuth: a probe that
+ * carries a `yt_session` cookie (a browser hitting /health) would otherwise pay
+ * a session lookup in Postgres before the answer, and a slow or saturated
+ * database would make LIVENESS slow or fail. Neither probe reads `req.user`.
+ */
+export function createHealthProbeRouter(readiness: ReadinessOptions = {}): Router {
+  const router = Router();
+  router.get("/health", liveness);
+  router.get("/health/ready", createReadinessHandler(readiness));
+  return router;
+}
+
+/** The probes with the real database check; mounted first in server.ts. */
+export const healthProbeRouter = createHealthProbeRouter();
+
+/**
+ * Every health route: the probes plus /health/metrics. server.ts mounts this
+ * after optionalAuth for /health/metrics; the probes in it are the same router
+ * (one readiness cache), already answered by the earlier healthProbeRouter.
+ */
 export const healthRouter = Router();
+healthRouter.use(healthProbeRouter);
 
 /**
  * GET /health — the platform's liveness probe.
@@ -19,7 +43,7 @@ export const healthRouter = Router();
  *
  * `ok` is kept alongside `status` so existing callers do not break.
  */
-healthRouter.get("/health", (_req: Request, res: Response) => {
+function liveness(_req: Request, res: Response): void {
   res.json({
     status: "ok",
     ok: true,
@@ -28,7 +52,7 @@ healthRouter.get("/health", (_req: Request, res: Response) => {
     internalProjectName: BRANDING.internalProjectName,
     timestamp: new Date().toISOString(),
   });
-});
+}
 
 /**
  * GET /health/metrics — this process's counters.
@@ -51,6 +75,9 @@ healthRouter.get("/health", (_req: Request, res: Response) => {
  * ADMIN_EMAILS session; 403 otherwise, and closed when neither is configured).
  * Open in development and tests. /health and /health/ready stay public — the
  * platform probes them unauthenticated.
+ *
+ * Unlike the probes it runs AFTER optionalAuth (the ADMIN_EMAILS path reads
+ * `req.user`), which is why it is not part of healthProbeRouter.
  */
 healthRouter.get("/health/metrics", requireInternalOrAdmin, (_req: Request, res: Response) => {
   res.json({
@@ -203,5 +230,3 @@ export function createReadinessHandler(options: ReadinessOptions = {}): RequestH
     });
   };
 }
-
-healthRouter.get("/health/ready", createReadinessHandler());

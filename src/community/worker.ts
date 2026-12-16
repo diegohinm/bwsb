@@ -3,7 +3,9 @@ import { prisma, disconnectPrisma } from "../lib/prisma.js";
 import { isMainModule } from "../lib/jobRunner.js";
 import { evaluate, level, rules, type Bet, type Finish } from "./rules.js";
 
-type Tx = Prisma.TransactionClient;
+// Only the raw-query surface: satisfied by the base client's and by the shared
+// (lease-fenced, see lib/prisma.ts) client's transaction alike.
+type Tx = Pick<Prisma.TransactionClient, "$queryRaw" | "$executeRaw">;
 export async function reconcile(tx: Tx, id: string, mode: "normal" | "dry" | "apply") {
   const [p] = await tx.$queryRaw<
     { blocked: boolean; enrolled: Date; xp: number }[]

@@ -1,7 +1,10 @@
 # Docker Compose (local)
 
-`compose.yaml` runs the backend as the same three processes Render runs, from
-**one** image built by the existing multi-stage `Dockerfile`:
+`compose.yaml` runs the backend's processes from **one** image built by the
+multi-stage `Dockerfile`: `api` and `jobs-worker` are Render's `bwsb-api` and
+`bwsb-worker`; `reddit-worker` is the standalone Arctic Shift loop, which has no
+Render service. Production does not run this image; how releases and rollbacks
+work on Render, Vercel and Supabase is in [RELEASE.md](RELEASE.md).
 
 | Service | Command | Ports | Starts with `docker compose up`? |
 |---|---|---|---|
@@ -175,7 +178,7 @@ Three separate questions, answered separately:
 | Question | How to check | Used by |
 |---|---|---|
 | Is the process alive? | `docker compose ps` (state, exit code) | restart policy |
-| Does it serve HTTP? | `GET /health` (no DB, no provider) | `api` healthcheck |
+| Does it serve HTTP? | `GET /health` (no DB, no provider) | image `HEALTHCHECK` and the `api` healthcheck (disabled for the workers, which serve no HTTP) |
 | Can it reach the database? | `GET /health/ready` (`SELECT 1`, 3 s timeout, cached 5 s) | humans, smoke tests |
 
 `/health/ready` answers `200 {"status":"ready"}` or `503 {"status":"unavailable"}`.
@@ -187,7 +190,8 @@ Workers listen on no port, and none is published to check them:
 - **Process**: `docker compose --profile workers ps -a` — `running`, or
   `exited (N)` with its logs.
 - **Work done**: every job execution writes a `worker_runs` row;
-  `GET http://127.0.0.1:8081/api/ingestion/status` reports them through the API.
+  `GET http://127.0.0.1:8081/api/ingestion/status` reports them through the API
+  (the image runs with `NODE_ENV=production`, so send `x-admin-secret`).
 - **Startup**: `docker compose logs jobs-worker` shows `[worker] database
   reachable`, the version line and `[worker] ready.`
 
@@ -204,22 +208,30 @@ misconfiguration ends as `Exited (1)` instead of looping; a clean stop
 - **Volumes**: none. The API and workers are stateless: sessions, worker state
   (including the Arctic Shift lease) and uploads (avatars, via Supabase
   Storage) live in Supabase, and logs go to stdout. There is no local Postgres.
+- **Image**: Node 22 on Debian 13 slim, with Debian security updates applied at
+  build time. Builder and runtime share that base, so the Prisma engine
+  generated in the builder (`debian-openssl-3.0.x`) is the one the runtime
+  loads. The runtime holds `dist/`, `package.json` and the runtime packages
+  only: devDependencies, the Prisma CLI and TypeScript are pruned, and npm,
+  npx, yarn and corepack are removed (about 560 MB unpacked, 136 MB
+  compressed). Scan it with
+  `trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed bwsb:local`.
 - **Hardening**: user `node` (UID 1000), read-only root filesystem with an
   in-memory `/tmp`, all Linux capabilities dropped, `no-new-privileges`, and
   `init: true` so SIGTERM reaches node's shutdown handlers.
 - **Secrets**: never in the image. `.env*` is excluded from the build context,
   no secret is passed as `ARG`/`ENV`, and `.env.docker` is read at runtime. To
-  check an image: `docker history --no-trunc bwsb:local` lists only the runtime
-  stage (the builder stage and its build args are discarded), and
-  `docker image inspect bwsb:local` shows `NODE_ENV=production` as the only
-  application variable, plus the commit/version labels.
+  check an image: `docker history --no-trunc bwsb:local` lists only the base
+  and runtime stages (the builder stage and its build args are discarded), and
+  `docker image inspect bwsb:local` shows `NODE_ENV=production` and `PORT=3000`
+  as the only application variables, plus the commit/version labels.
 - **Cost safety**: `SERVICE_ROLE=api` blocks provider calls in the API process.
   The workers only run when started by hand, and even then, with the template:
   providers are `mock`/`none`, no provider key is present, every ingestion flag
   is off, and without `WORKER_INTERNAL_SECRET` the Reddit sync jobs cannot
   verify their scope and stay paused.
 - **Registry later**: `BWSB_IMAGE=<registry>/bwsb:<version> docker compose build`
-  names the image for a registry (e.g. ECR) without editing `compose.yaml`.
+  names the image for a registry without editing `compose.yaml`.
 
 ## Troubleshooting
 

@@ -69,15 +69,28 @@ test("lounge checks every request, protects profile data and audits moderation",
       headers: { cookie: "yt_session=" + (sessions.get(id) ?? ""), "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+  // Response.json() is typed `unknown`; each caller states the envelope payload it asserts on.
+  const data = async <T>(response: Promise<Response>) =>
+    ((await (await response).json()) as { data: T }).data;
+  type Identity = { identity: { id: string } };
+  type PublicProfile = {
+    level: { number: number };
+    state?: string;
+    cosmetic?: string;
+    previewState?: string;
+    access?: unknown;
+    prizes?: unknown;
+  };
+  type Message = { id: string; reply?: string };
   try {
     for (const id of [user, mod])
       await prisma.$executeRaw`insert into app_users(id,email,email_normalized,email_verified_at,created_at,last_login_at) values(${id}::uuid,${id},${id},now(),now()-interval '40 days',now())`;
     for (const id of [user, mod]) sessions.set(id, await createSession(id));
     const p = await profile(user, true);
     assert.ok(p);
-    const data = (await (await call("/profiles/" + p.id)).json()).data;
-    assert.equal(data.level.number, 1);
-    assert.ok(!JSON.stringify(data).includes(user));
+    const initialProfile = await data<PublicProfile>(call("/profiles/" + p.id));
+    assert.equal(initialProfile.level.number, 1);
+    assert.ok(!JSON.stringify(initialProfile).includes(user));
     assert.equal(
       (await call("/preferences", user, { cosmetic: "monthly", dynamic: true, featured: [] })).status,
       400,
@@ -88,9 +101,11 @@ test("lounge checks every request, protects profile data and audits moderation",
     await prisma.$executeRaw`insert into championship_entries(championship_id,user_id,country,accepted_at) values(${event.id}::uuid,${user}::uuid,'CO',now()-interval '5 hours')`;
     await prisma.$executeRaw`insert into yolo_bets(user_id,ticker,created_at,entry_timestamp,market_data_timestamp,entry_price,target_price,direction,status,expires_at,resolved_at,result_price,score_delta,scoring_version,difficulty)
  values(${user}::uuid,'FIX',now()-interval '4 hours',now()-interval '4 hours',now()-interval '4 hours',100,110,'up','won',now()-interval '3 hours',now()-interval '3 hours',111,100,'v1',2)`;
-    const [standing] = (await (await call("/tournaments/" + event.id + "/standings")).json()).data;
+    const [standing] = await data<Identity[]>(call("/tournaments/" + event.id + "/standings"));
     assert.equal(standing.identity.id, p.id);
-    const [feed] = (await (await call("/arena/bets?feed=1&type=yolopulse")).json()).data;
+    const [feed] = await data<(Identity & { owner?: unknown })[]>(
+      call("/arena/bets?feed=1&type=yolopulse"),
+    );
     assert.equal(feed.identity.id, p.id);
     assert.equal(feed.owner, undefined);
     await prisma.$executeRaw`update championships set finalized=true where id=${event.id}::uuid`;
@@ -108,9 +123,9 @@ test("lounge checks every request, protects profile data and audits moderation",
       200,
     );
     assert.equal((await profile(user, true))?.state, "NEUTRAL");
-    const privateProfile = (await (await call("/me", user)).json()).data;
+    const privateProfile = await data<{ previewState?: string }>(call("/me", user));
     assert.equal(privateProfile.previewState, "CHAMPION");
-    const publicProfile = (await (await call("/profiles/" + p.id)).json()).data;
+    const publicProfile = await data<PublicProfile>(call("/profiles/" + p.id));
     assert.equal(publicProfile.state, "NEUTRAL");
     assert.equal(publicProfile.cosmetic, "weekly");
     assert.equal(publicProfile.previewState, undefined);
@@ -146,13 +161,13 @@ test("lounge checks every request, protects profile data and audits moderation",
     assert.match(new TextDecoder().decode((await reader.read()).value), /revoked/);
     assert.equal((await call("/lounge/messages", user)).status, 401);
     sessions.set(user, await createSession(user));
-    const [message] = (await (await call("/lounge/messages", mod)).json()).data;
+    const [message] = await data<Message[]>(call("/lounge/messages", mod));
     const action = { message: message.id, reason: "test" };
     assert.equal((await call("/lounge/reports", user)).status, 403);
     assert.equal((await call("/lounge/messages", mod, { body: "reply", reply: message.id })).status, 201);
-    const history = (await (await call("/lounge/messages", user)).json()).data;
+    const history = await data<Message[]>(call("/lounge/messages", user));
     assert.equal(history[0].reply, message.id);
-    const older = (await (await call("/lounge/messages?before=" + history[0].id, user)).json()).data;
+    const older = await data<Message[]>(call("/lounge/messages?before=" + history[0].id, user));
     assert.equal(older[0].id, message.id);
     assert.equal((await call("/lounge/actions", mod, { ...action, action: "silence" })).status, 200);
     assert.equal((await call("/lounge/messages", user, { body: "muted" })).status, 403);

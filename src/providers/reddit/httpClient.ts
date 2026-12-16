@@ -1,4 +1,5 @@
 import { backoffDelayMs, isRetryableAfterAmbiguousFailure } from "../../lib/backoff.js";
+import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../lib/leaseFence.js";
 import { RedditProviderError } from "./providerErrors.js";
 import type { RedditProviderName } from "./types.js";
 
@@ -9,6 +10,12 @@ import type { RedditProviderName } from "./types.js";
  * re-invent it: a per-attempt abort timeout, `Retry-After`-aware 429 handling,
  * exponential backoff with jitter on 5xx/network errors, and classification of
  * the result into a typed `RedditProviderError`.
+ *
+ * LEASE FENCE: inside an exclusive worker job every attempt — the first and
+ * each retry — first checks the job still holds its lease, the request carries
+ * the lease signal (so losing it cancels the request in flight), and backoff
+ * waits end the moment it is lost. A run that lost its lease never sends
+ * another request the new holder will send too (lib/leaseFence.ts).
  *
  * IDEMPOTENCY: a 5xx, a timeout or a network error after a POST is ambiguous —
  * Mindcase may already have created (and will bill) the job — so those are
@@ -157,6 +164,9 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
   let lastError: RedditProviderError | undefined;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    // Every attempt, not just the first: the lease may have been lost during
+    // the previous attempt or its backoff.
+    assertJobLeaseHeld();
     const isLastAttempt = attempt === maxRetries;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -164,7 +174,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
     try {
       const response = await fetch(url, {
         method,
-        signal: controller.signal,
+        signal: leaseAwareSignal(controller.signal),
         headers: {
           Accept: "application/json",
           ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -188,7 +198,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
           retryAfterSeconds !== undefined ? { retryAfterSeconds } : {},
         );
         if (isLastAttempt) throw lastError;
-        await sleep(retryAfterMs(response.headers.get("retry-after"), retryDelayMs, attempt));
+        await sleepUnderLease(retryAfterMs(response.headers.get("retry-after"), retryDelayMs, attempt));
         continue;
       }
 
@@ -200,7 +210,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
           response.status,
         );
         if (isLastAttempt || !retryAmbiguous) throw lastError;
-        await sleep(backoffMs(retryDelayMs, attempt));
+        await sleepUnderLease(backoffMs(retryDelayMs, attempt));
         continue;
       }
 
@@ -229,6 +239,9 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
         );
       }
     } catch (error) {
+      // Lost lease first: a request it cancelled is not a "timeout" to retry,
+      // and a backoff it cut short is not a failure to classify.
+      assertJobLeaseHeld();
       if (error instanceof RedditProviderError) {
         // `client`, `upstream_validation` and `invalid_response` are final; the
         // retryable kinds were already re-thrown above on the last attempt.
@@ -257,7 +270,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
           : `${method} ${safeUrl} failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       if (isLastAttempt || !retryAmbiguous) throw lastError;
-      await sleep(backoffMs(retryDelayMs, attempt));
+      await sleepUnderLease(backoffMs(retryDelayMs, attempt));
     } finally {
       clearTimeout(timer);
     }

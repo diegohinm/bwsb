@@ -11,7 +11,12 @@ Supabase Postgres, Docker Compose locally.
 | `GET /health` | is the process serving HTTP? | nothing | liveness / Render `healthCheckPath` / compose healthcheck |
 | `GET /health/ready` | can the API reach its database? | one `SELECT 1`, **3s timeout** enforced in Postgres too (`SET LOCAL statement_timeout`, Prisma `maxWait`/`timeout`), result cached 5s, concurrent probes share one query, and **no new query while a timed-out one has not settled** (at most one pool connection, ever) | deploy smoke test, routing — never a restart probe |
 | `GET /health/metrics` | this process's counters | memory | diagnostics — admin-only in production (`x-admin-secret` or an `ADMIN_EMAILS` session), see SECURITY.md |
-| `GET /api/ingestion/status` | is the worker alive, is each feed fresh? | `worker_runs` and snapshot timestamps (about a dozen small indexed reads), **result shared for 10s**, concurrent callers share one read | worker health — the worker has no port |
+| `GET /api/ingestion/status` | is the worker alive, is each feed fresh? | `worker_runs` and snapshot timestamps (about a dozen small indexed reads), **result shared for 10s**, concurrent callers share one read | worker health — the worker has no port; admin-only in production like `/health/metrics` |
+
+`/health` and `/health/ready` are mounted **before** the session store and
+`optionalAuth` (`healthProbeRouter` in `server.ts`), so a probe carrying a
+session cookie never waits on a session lookup in Postgres. `/health/metrics`
+stays after them (its `ADMIN_EMAILS` path needs `req.user`).
 
 `/api/ingestion/status` → `worker`:
 
@@ -117,6 +122,20 @@ leases expire on their own.
 - **Fails closed**: if the lease cannot be read (database down, migration not
   applied) an exclusive job does not run and records an `error`. Apply the
   migration (`npm run db:setup`) **before** deploying this release.
+- **Losing the lease stops the run** (`src/lib/leaseFence.ts`): a run whose
+  renewal is refused (expired and taken over), or whose renewals keep failing
+  until 20s before the last confirmed expiry, is aborted. From then on its
+  provider calls (`assertProviderCallsAllowed`, the Arctic Shift comment client)
+  and every Prisma query throw `JobLeaseLostError`, so it can neither pay for a
+  request twice nor write rows or move a checkpoint behind the new holder. The
+  run is recorded as `error` ("Job lease for … lost"), even if the job caught
+  the error itself. The fence holds inside provider retry loops too: every
+  provider HTTP client (Reddit `httpClient`, Mindcase social, Databento, Arctic
+  Shift comments) re-checks the lease before **each** attempt, passes the lease
+  signal to `fetch` (`leaseAwareSignal`, so losing it cancels the request in
+  flight) and waits out backoff with `sleepUnderLease`, which ends the moment
+  the lease is lost. A retry is never sent after the lease is gone
+  (`src/services/__tests__/providerLeaseRetry.test.ts`).
 - Not leased, on purpose: `marketDataQueue` claims rows with
   `FOR UPDATE SKIP LOCKED`, `enqueueMarketDataJobs` de-duplicates in SQL, and the
   remaining jobs are database-only derivations writing snapshots or keyed

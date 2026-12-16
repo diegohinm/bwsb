@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { env, isProduction } from "../config/env.js";
 import { resolvePrismaPool } from "../config/databasePool.js";
+import { assertJobLeaseHeld } from "./leaseFence.js";
 
 /**
  * The one Prisma client for this project.
@@ -18,20 +19,35 @@ import { resolvePrismaPool } from "../config/databasePool.js";
  *
  * Cached on globalThis in development so tsx's watch-mode reloads reuse a single
  * pool instead of leaking one per restart.
+ *
+ * LEASE FENCE: every query first checks lib/leaseFence.ts, so an exclusive job
+ * that lost its lease cannot write (or move a checkpoint) after another worker
+ * instance took the job over. Outside a leased job the check is a no-op; the
+ * extension adds no connection and no query.
  */
-const globalForPrisma = globalThis as unknown as {
-  prisma: PrismaClient | undefined;
-};
-
 /** Effective pool settings of this process — logged at boot, never the URL. */
 export const prismaPool = resolvePrismaPool(process.env.DATABASE_URL, env.SERVICE_ROLE);
 
-export const prisma =
-  globalForPrisma.prisma ??
-  new PrismaClient({
+function createPrismaClient() {
+  return new PrismaClient({
     log: isProduction ? ["error"] : ["error", "warn"],
     ...(prismaPool.url ? { datasourceUrl: prismaPool.url } : {}),
+  }).$extends({
+    name: "jobLeaseFence",
+    query: {
+      $allOperations({ args, query }) {
+        assertJobLeaseHeld();
+        return query(args);
+      },
+    },
   });
+}
+
+const globalForPrisma = globalThis as unknown as {
+  prisma: ReturnType<typeof createPrismaClient> | undefined;
+};
+
+export const prisma = globalForPrisma.prisma ?? createPrismaClient();
 
 if (!isProduction) {
   globalForPrisma.prisma = prisma;

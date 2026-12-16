@@ -7,6 +7,7 @@ import { assertConnectionEnv } from "../config/env.js";
 import { WORKER_NAME } from "../config/ingestion.js";
 import { installConsoleBridge, logger, redactText, withLogContext } from "./logger.js";
 import { disconnectPrisma } from "./prisma.js";
+import { JobLeaseLostError, runUnderLease } from "./leaseFence.js";
 import {
   recordWorkerRun,
   type WorkerRunStatus,
@@ -33,7 +34,8 @@ import {
  *     be pulled out of an interleaved worker log.
  *   - EXCLUSIVE jobs (provider-calling ones, opted in by the caller) also hold a
  *     database lease while they run, so two worker INSTANCES — the old and the
- *     new one during a deploy — never run the same job at once.
+ *     new one during a deploy — never run the same job at once. A run that loses
+ *     its lease is stopped at its next provider call or database query.
  */
 
 /**
@@ -222,6 +224,10 @@ export const DEFAULT_LEASE_TTL_MS = 120_000;
  * the job does NOT run. Running it would risk paying a provider twice; skipping
  * costs one interval of freshness, and the error row makes the cause visible on
  * /api/ingestion/status.
+ *
+ * Also fails closed WHILE RUNNING: a run whose lease is lost, or can no longer
+ * be renewed in time, is fenced off from providers and the database and is
+ * recorded as an error (see below and lib/leaseFence.ts).
  */
 async function runWithLease(
   name: string,
@@ -232,6 +238,7 @@ async function runWithLease(
   owner: string,
 ): Promise<void> {
   let acquired: boolean;
+  const acquiredAt = Date.now();
   try {
     acquired = await leases.acquire(name, owner, ttlMs);
   } catch (err) {
@@ -267,22 +274,63 @@ async function runWithLease(
     return;
   }
 
+  // LOSING THE LEASE STOPS THE RUN. Once the lease is gone another instance may
+  // take the job, so this run is aborted: the fence (lib/leaseFence.ts) then
+  // refuses its next provider call and database query, and the run ends as an
+  // error. Two ways to lose it:
+  //   - a renewal is refused: the lease expired and someone else holds it;
+  //   - renewals keep failing (database blip): the watchdog aborts at
+  //     `marginMs` before the last confirmed expiry, i.e. while the lease is
+  //     still ours, so no other instance can have started yet.
+  // Expiry is measured from BEFORE each confirming call, so the local estimate
+  // is never later than the database's own `expires_at`.
+  const lease = new AbortController();
+  const lose = (reason: string): void => {
+    if (lease.signal.aborted) return;
+    logger.error({ jobName: name, reason }, "job lease lost — stopping the run");
+    lease.abort(new JobLeaseLostError(name, reason));
+  };
+  const renewEveryMs = Math.max(1_000, Math.floor(ttlMs / 3));
+  const marginMs = Math.floor(renewEveryMs / 2);
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const confirmedUntil = (expiresAt: number): void => {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(
+      () => lose("could not be renewed before it expires"),
+      Math.max(0, expiresAt - marginMs - Date.now()),
+    );
+    watchdog.unref?.();
+  };
+  confirmedUntil(acquiredAt + ttlMs);
+
   const renewal = setInterval(() => {
+    const attemptedAt = Date.now();
     leases.renew(name, owner, ttlMs).then(
       (held) => {
-        if (!held) {
-          logger.warn({ jobName: name }, "job lease lost while running (expired and taken over)");
-        }
+        if (lease.signal.aborted) return;
+        if (held) confirmedUntil(attemptedAt + ttlMs);
+        else lose("expired and taken over by another instance");
       },
       (err: unknown) => logger.warn({ jobName: name, err }, "could not renew job lease"),
     );
-  }, Math.max(1_000, Math.floor(ttlMs / 3)));
+  }, renewEveryMs);
   renewal.unref?.();
 
   try {
-    await runJobOnce(name, run, record);
+    await runJobOnce(
+      name,
+      async () => {
+        const outcome = await runUnderLease(lease.signal, run);
+        // A job that caught the fence's error and "finished" anyway did not
+        // finish: whatever it skipped after the loss is not done.
+        lease.signal.throwIfAborted();
+        return outcome;
+      },
+      record,
+    );
   } finally {
     clearInterval(renewal);
+    clearTimeout(watchdog);
     try {
       await leases.release(name, owner);
     } catch (err) {

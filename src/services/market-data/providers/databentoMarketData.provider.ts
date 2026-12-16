@@ -1,6 +1,7 @@
 import { env } from "../../../config/env.js";
 import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
 import { backoffDelayMs } from "../../../lib/backoff.js";
+import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../../lib/leaseFence.js";
 import type { MarketDataProvider } from "../marketData.provider.js";
 import { DATABENTO_CONFIG } from "./databento.config.js";
 import { currentSession, round2 } from "../marketData.util.js";
@@ -553,7 +554,8 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(url, {
-        signal: controller.signal,
+        // Losing the job's lease cancels the request in flight.
+        signal: leaseAwareSignal(controller.signal),
         headers: { Authorization: this.authHeader() },
       });
       if (!res.ok) {
@@ -562,6 +564,9 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         );
       }
       return (await res.json()) as T;
+    } catch (err) {
+      assertJobLeaseHeld();
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -575,7 +580,8 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     try {
       const res = await fetch(`${this.baseUrl}/${path}`, {
         method: "POST",
-        signal: controller.signal,
+        // Losing the job's lease cancels the request in flight.
+        signal: leaseAwareSignal(controller.signal),
         headers: {
           Authorization: this.authHeader(),
           "Content-Type": "application/x-www-form-urlencoded",
@@ -588,6 +594,9 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         );
       }
       return (await res.json()) as T;
+    } catch (err) {
+      assertJobLeaseHeld();
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -628,14 +637,20 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     // POST, so repeating it is idempotent; only transient failures (429, 5xx,
     // timeout, network) qualify — a 4xx describes our request and would fail
     // identically while costing another round trip.
+    //
+    // LEASE FENCE: the retry re-checks the job's lease, the request carries the
+    // lease signal (losing it cancels the request in flight) and the backoff
+    // ends as soon as it is lost — a run that lost its lease never retries into
+    // a request the new holder makes too (lib/leaseFence.ts).
     let lastErr: unknown;
     for (let attempt = 0; attempt <= 1; attempt += 1) {
+      assertJobLeaseHeld();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       try {
         const res = await fetch(url, {
           method: "POST",
-          signal: controller.signal,
+          signal: leaseAwareSignal(controller.signal),
           headers: {
             Authorization: this.authHeader(),
             "Content-Type": "application/x-www-form-urlencoded",
@@ -645,7 +660,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         if (!res.ok) {
           if ((res.status === 429 || res.status >= 500) && attempt === 0) {
             lastErr = new Error(`Databento ${res.status}`);
-            await sleep(retryDelayMs(attempt));
+            await sleepUnderLease(retryDelayMs(attempt));
             continue;
           }
           // Include the upstream explanation: a 422 usually means the requested
@@ -659,11 +674,14 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         const text = await res.text();
         return parseJsonLines(text);
       } catch (err) {
+        // A lost lease is final: a request it cancelled is not a timeout to
+        // retry, and a backoff it cut short is not a failure.
+        assertJobLeaseHeld();
         // Classified above: never retried here.
         if (err instanceof DatabentoHttpError) throw err;
         lastErr = err;
         if (attempt === 0) {
-          await sleep(retryDelayMs(attempt));
+          await sleepUnderLease(retryDelayMs(attempt));
           continue;
         }
       } finally {
@@ -761,10 +779,6 @@ function parseJsonLines(text: string): DbRecord[] {
     }
   }
   return out;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 export const databentoMarketDataProvider = new DatabentoMarketDataProvider();

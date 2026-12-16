@@ -16,8 +16,21 @@ import {
 } from "../../routes/redditVerification.routes.js";
 import { yoloArenaRouter } from "../../routes/yoloArena.routes.js";
 import { healthRouter } from "../../routes/health.routes.js";
+import { pulseRouter } from "../../routes/pulse.routes.js";
+import type { AuthUser } from "../../services/auth/session.service.js";
 import { requireAdmin } from "../requireAdmin.js";
-import { isInternalAccessAllowed } from "../requireInternalOrAdmin.js";
+import {
+  __setInternalAccessConfigForTests,
+  isInternalAccessAllowed,
+} from "../requireInternalOrAdmin.js";
+
+type RouteLayer = {
+  route?: {
+    path: string;
+    methods: Record<string, boolean>;
+    stack: Array<{ name: string; handle: express.RequestHandler }>;
+  };
+};
 
 /**
  * Who may call what — over real HTTP, through the REAL routers, mounted the
@@ -203,6 +216,17 @@ describe("internal endpoints in production", () => {
     assert.equal(isInternalAccessAllowed({ ...production, userEmail: "user@example.com" }), false);
   });
 
+  it("guards /api/ingestion/status with requireInternalOrAdmin", () => {
+    const layer = (pulseRouter.stack as unknown as RouteLayer[]).find(
+      (l) => l.route?.path === "/ingestion/status",
+    );
+    assert.ok(layer?.route, "/ingestion/status route not found");
+    assert.ok(
+      layer.route.stack.some((s) => s.name === "requireInternalOrAdmin"),
+      "/ingestion/status must be behind requireInternalOrAdmin",
+    );
+  });
+
   it("guards /health/metrics with requireInternalOrAdmin; /health stays public", async () => {
     const layer = (healthRouter.stack as Array<{ route?: { path: string; stack: Array<{ name: string }> } }>)
       .find((l) => l.route?.path === "/health/metrics");
@@ -212,6 +236,101 @@ describe("internal endpoints in production", () => {
       "/health/metrics must be behind requireInternalOrAdmin",
     );
     const { status } = await call("GET", "/health");
+    assert.equal(status, 200);
+  });
+});
+
+describe("GET /api/ingestion/status over HTTP, production rules", () => {
+  // The REAL pulseRouter, with requireInternalOrAdmin switched to production
+  // rules (closed environment, a configured secret, a one-entry allowlist).
+  // A stand-in for optionalAuth attaches the signed-in user named by a test
+  // header, so the ADMIN_EMAILS path is exercised without a session store.
+  //
+  // A refused call stops at the guard, so it needs no database. An admitted
+  // call is observed on a probe that runs the route's own middleware chain
+  // (everything except the database-reading handler) and then answers 200.
+  const ADMIN_EMAIL = "ops@example.com";
+  let statusServer: Server;
+  let statusUrl: string;
+
+  before(async () => {
+    __setInternalAccessConfigForTests({
+      openByEnvironment: false,
+      adminSecret: ADMIN,
+      isAdmin: (email) => email === ADMIN_EMAIL,
+    });
+
+    const layer = (pulseRouter.stack as unknown as RouteLayer[]).find(
+      (l) => l.route?.path === "/ingestion/status" && l.route.methods.get,
+    );
+    assert.ok(layer?.route, "/ingestion/status route not found");
+    const guards = layer.route.stack.slice(0, -1).map((s) => s.handle);
+    assert.ok(guards.length > 0, "/ingestion/status has no guard in front of its handler");
+
+    const app = express();
+    app.use((req, _res, next) => {
+      const email = req.header("x-test-user-email");
+      if (email) req.user = { id: "test-user", email } as unknown as AuthUser;
+      next();
+    });
+    app.use("/api", pulseRouter);
+    app.get("/ingestion-status-probe", ...guards, (_req, res) => {
+      res.json({ ok: true });
+    });
+    await new Promise<void>((resolve) => {
+      statusServer = app.listen(0, "127.0.0.1", resolve);
+    });
+    statusUrl = `http://127.0.0.1:${(statusServer.address() as AddressInfo).port}`;
+  });
+
+  after(async () => {
+    __setInternalAccessConfigForTests(undefined);
+    await new Promise<void>((resolve) => statusServer.close(() => resolve()));
+  });
+
+  async function get(path: string, headers: Record<string, string> = {}) {
+    const response = await fetch(`${statusUrl}${path}`, { headers });
+    const text = await response.text();
+    return { status: response.status, text };
+  }
+
+  const refused: Array<[string, Record<string, string>]> = [
+    ["an anonymous caller", {}],
+    ["a wrong admin secret", { "x-admin-secret": `${ADMIN}x` }],
+    ["a prefix of the admin secret", { "x-admin-secret": ADMIN.slice(0, -1) }],
+    ["a signed-in non-admin user", { "x-test-user-email": "trader@example.com" }],
+  ];
+
+  for (const [who, headers] of refused) {
+    it(`refuses ${who} with 403 and no diagnostics`, async () => {
+      const { status, text } = await get("/api/ingestion/status", headers);
+      assert.equal(status, 403);
+      assert.deepEqual(JSON.parse(text), { error: "Forbidden" });
+      for (const leak of ["worker", "jobs", "errorMessage", "configuredSocialProvider"]) {
+        assert.ok(!text.includes(leak), `403 body must not carry "${leak}"`);
+      }
+    });
+  }
+
+  it("admits the exact admin secret", async () => {
+    const { status, text } = await get("/ingestion-status-probe", { "x-admin-secret": ADMIN });
+    assert.equal(status, 200);
+    assert.deepEqual(JSON.parse(text), { ok: true });
+  });
+
+  it("admits a signed-in ADMIN_EMAILS user", async () => {
+    const { status } = await get("/ingestion-status-probe", { "x-test-user-email": ADMIN_EMAIL });
+    assert.equal(status, 200);
+  });
+
+  it("refuses the same callers on the probe, so the probe really runs the guard", async () => {
+    for (const [, headers] of refused) {
+      assert.equal((await get("/ingestion-status-probe", headers)).status, 403);
+    }
+  });
+
+  it("leaves the public pulse metadata open", async () => {
+    const { status } = await get("/api/pulse/meta");
     assert.equal(status, 200);
   });
 });

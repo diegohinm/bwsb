@@ -25,7 +25,7 @@ import { prismaPool, registerPrismaShutdown, registerProcessSafetyNet } from "./
 import { describePrismaPool } from "./config/databasePool.js";
 import { closeHttpServer } from "./lib/httpShutdown.js";
 import { optionalAuth } from "./middleware/optionalAuth.js";
-import { healthRouter } from "./routes/health.routes.js";
+import { healthProbeRouter, healthRouter } from "./routes/health.routes.js";
 import { versionRouter } from "./routes/version.routes.js";
 import {
   internalRuntimeConfigRouter,
@@ -97,6 +97,11 @@ app.use(express.json());
 // Cookie parsing — required before optionalAuth reads the yt_session cookie.
 app.use(cookieParser());
 
+// Liveness (/health) and readiness (/health/ready) BEFORE the session store and
+// optionalAuth: a probe carrying a session cookie must not wait on a session
+// lookup in Postgres, or a slow database would make liveness slow or fail.
+app.use(healthProbeRouter);
+
 // Legacy express-session (PostgreSQL-backed) — retained only for the optional/
 // future Reddit OAuth handshake (req.session.oauthState / userId).
 app.use(sessionMiddleware);
@@ -105,7 +110,8 @@ app.use(sessionMiddleware);
 // blocks anonymous/public requests.
 app.use(optionalAuth);
 
-// Routes.
+// Routes. healthRouter here serves /health/metrics (its ADMIN_EMAILS path needs
+// req.user); its probes were already answered by healthProbeRouter above.
 app.use(healthRouter);
 // Public build metadata (GET /version, no auth, never cached).
 app.use(versionRouter);

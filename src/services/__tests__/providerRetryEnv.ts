@@ -1,5 +1,6 @@
 /**
- * Environment for providerRetry.test.ts — imported FIRST, so it is in place
+ * Environment for providerRetry.test.ts and providerLeaseRetry.test.ts —
+ * imported FIRST, so it is in place
  * before config/env.ts parses process.env (ESM evaluates this module before the
  * test file's remaining imports, and dotenv never overrides a set variable).
  *
@@ -15,5 +16,8 @@ Object.assign(process.env, {
   MINDCASE_API_KEY: "mc-test-key",
   MINDCASE_BASE_URL: "https://api.mindcase.test/api/v1",
   MINDCASE_MAX_RETRIES: "2",
+  // Pinned so a developer .env cannot shorten the poll wait the lease test cuts short.
+  MINDCASE_POLL_INTERVAL_MS: "3000",
+  MINDCASE_MAX_POLLS: "10",
   DATABENTO_API_KEY: "db-test-key",
 });

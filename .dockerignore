@@ -39,7 +39,11 @@ test-results/
 # Various files
 .env*
 
-# Tests
+# Tests: never compiled into dist/ (tsconfig.json excludes them), so editing
+# one must not invalidate the image's build layers.
 coverage/
+src/**/__tests__/
+src/**/__integration__/
+scripts/__tests__/
 
 

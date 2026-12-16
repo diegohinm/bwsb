@@ -5,6 +5,7 @@ import { canonicalRedditUrl, normalizeFlair } from "../redditPermalink.js";
 import { env } from "../../../config/env.js";
 import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
 import { backoffDelayMs, isRetryableAfterAmbiguousFailure } from "../../../lib/backoff.js";
+import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../../lib/leaseFence.js";
 import { assertCommunityIsActive } from "../../reddit/redditRuntimeConfig.js";
 import { resolveEffectiveRedditCommunities } from "../../../config/redditCommunities.js";
 import { classifySocialItem } from "../socialClassifier.service.js";
@@ -383,7 +384,8 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
       }
       if (status === "failed" || status === "error") return [];
       // Don't sleep after the final attempt — there is nothing left to wait for.
-      if (attempt < maxPolls) await sleep(env.MINDCASE_POLL_INTERVAL_MS);
+      // The wait ends early if the job's lease is lost (lib/leaseFence.ts).
+      if (attempt < maxPolls) await sleepUnderLease(env.MINDCASE_POLL_INTERVAL_MS);
     }
     throw new MindcaseJobTimeoutError(maxPolls);
   }
@@ -467,6 +469,11 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
    *
    * The Authorization header is never logged: only method, redacted path and
    * status appear in messages, and sanitizeErr strips any stray Bearer token.
+   *
+   * Inside an exclusive worker job, EVERY attempt re-checks the job's lease, the
+   * request carries the lease signal (losing it cancels the request in flight)
+   * and backoff waits end as soon as it is lost — a run that lost its lease
+   * never retries into a request the new holder makes too (lib/leaseFence.ts).
    */
   private async request<T = MindcaseRecord>(
     method: "GET" | "POST",
@@ -482,13 +489,16 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
     let lastErr: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      // Before every attempt: the lease may have gone during the last one or
+      // its backoff.
+      assertJobLeaseHeld();
       const isLastAttempt = attempt === maxRetries;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       try {
         const res = await fetch(url, {
           method,
-          signal: controller.signal,
+          signal: leaseAwareSignal(controller.signal),
           headers: {
             Authorization: `Bearer ${this.apiKey}`,
             "Content-Type": "application/json",
@@ -501,7 +511,7 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
           // Log the path only — never the key, never the full URL.
           console.warn(`Mindcase rate limit reached for path ${redactPath(path)}`);
           if (isLastAttempt) throw new MindcaseRateLimitError(path);
-          await sleep(retryAfterMs(res.headers.get("retry-after"), attempt));
+          await sleepUnderLease(retryAfterMs(res.headers.get("retry-after"), attempt));
           continue;
         }
 
@@ -509,7 +519,7 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
           // 5xx is transient and worth the same backoff; other 4xx are not.
           if (res.status >= 500 && !isLastAttempt && retryAmbiguous) {
             lastErr = new Error(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
-            await sleep(backoffMs(attempt));
+            await sleepUnderLease(backoffMs(attempt));
             continue;
           }
           throw new MindcaseHttpError(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
@@ -517,13 +527,16 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
 
         return (await res.json()) as T;
       } catch (err) {
+        // A lost lease ends the request for good: a fetch it cancelled is not a
+        // timeout to retry, and a backoff it cut short is not a failure.
+        assertJobLeaseHeld();
         // Final: a rate-limit error already exhausted its own retries, and an
         // HTTP error was classified above.
         if (err instanceof MindcaseRateLimitError || err instanceof MindcaseHttpError) throw err;
         // Timeout / network error.
         lastErr = err;
         if (!isLastAttempt && retryAmbiguous) {
-          await sleep(backoffMs(attempt));
+          await sleepUnderLease(backoffMs(attempt));
           continue;
         }
         throw err instanceof Error ? err : new Error("Mindcase request failed");
@@ -622,10 +635,6 @@ function extractRecords(payload: MindcaseRecord | undefined): MindcaseRecord[] {
   }
   if (Array.isArray(payload)) return payload as unknown as MindcaseRecord[];
   return [];
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 /** Strip anything secret-looking before logging an error. */

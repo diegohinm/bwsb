@@ -8,7 +8,8 @@ import {
 } from "../config/adminAccess.js";
 
 /**
- * Gate for INTERNAL tooling endpoints (the Reddit provider diagnostics).
+ * Gate for INTERNAL tooling endpoints (the Reddit provider diagnostics,
+ * /health/metrics, /api/ingestion/status).
  *
  * Access is granted when ANY of these holds:
  *   1. this is not a production environment — local dev and tests are open;
@@ -55,6 +56,24 @@ export function isInternalAccessAllowed(input: InternalAccessInput): boolean {
   return adminCheck(input.userEmail);
 }
 
+type InternalAccessConfig = Pick<
+  InternalAccessInput,
+  "openByEnvironment" | "adminSecret" | "isAdmin"
+>;
+
+let configOverrideForTests: Partial<InternalAccessConfig> | undefined;
+
+/**
+ * Test seam: run the real middleware with a production-like configuration
+ * (closed environment, a known secret, a known allowlist), so a route's guard
+ * can be exercised over HTTP. Pass `undefined` to restore the real settings.
+ */
+export function __setInternalAccessConfigForTests(
+  config: Partial<InternalAccessConfig> | undefined,
+): void {
+  configOverrideForTests = config;
+}
+
 export function requireInternalOrAdmin(
   req: Request,
   res: Response,
@@ -63,6 +82,7 @@ export function requireInternalOrAdmin(
   const allowed = isInternalAccessAllowed({
     openByEnvironment: internalAccessOpenByEnvironment,
     adminSecret: env.ADMIN_SECRET,
+    ...configOverrideForTests,
     providedSecret: req.header("x-admin-secret") ?? undefined,
     userEmail: req.user?.email,
   });

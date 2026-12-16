@@ -15,7 +15,7 @@ without an account). Everything else has an explicit guard:
 | Expensive writes: `POST /api/backtests/run`, `POST /api/alerts/generate` | `requireAuth` + per-IP rate limit | 401 / 429 |
 | Demo-account writes: `POST /api/alert-rules`, `/api/webhooks` (all methods) | `requireAdmin` (`x-admin-secret`) | 403 |
 | Admin review: `/admin/reddit-verifications*`, Reddit diagnostics config | `requireAdmin` | 403 |
-| Operator diagnostics: `GET /health/metrics`, Reddit provider diagnostics | `requireInternalOrAdmin` (open outside production; in production `x-admin-secret` or an `ADMIN_EMAILS` session) | 403 |
+| Operator diagnostics: `GET /health/metrics`, `GET /api/ingestion/status`, Reddit provider diagnostics | `requireInternalOrAdmin` (open outside production; in production `x-admin-secret` or an `ADMIN_EMAILS` session) | 403 |
 | Worker → API: `/internal/runtime-config`, `/api/internal/reddit/events` | `requireWorkerSecret` (Bearer `WORKER_INTERNAL_SECRET`) | 401; 503 when unset |
 | Liveness / readiness: `/health`, `/health/ready`, `/version` | none (platform probes) | — |
 
@@ -69,8 +69,8 @@ logged.
 | `GET /api/arena/bets` (incl. the raw-SQL `feed=1` query) | 120 / min |
 | `GET /api/arena/tournaments` · `/api/arena/tournaments/:id/standings` | 120 · 120 / min |
 
-The endpoints the frontend polls (pulse, ticker strip, quotes, discussion,
-ingestion status) have **no** limiter, so polling cannot be throttled. The
+The endpoints the frontend polls (pulse, ticker strip, quotes, discussion)
+have **no** limiter, so polling cannot be throttled. The
 championship list is polled every 30 s (standings refetch with it), a few
 requests per tab per minute, so its 120 / min budget covers many tabs behind
 one address while still bounding the raw aggregate queries. 429
@@ -119,7 +119,7 @@ the static bundle Vercel serves and are not part of the production audit.
 
 | Rule | Test |
 |---|---|
-| 401 on personal / expensive routes, 403 on admin routes (unset, missing, wrong, prefix secret) | `src/middleware/__tests__/accessControl.test.ts` |
+| 401 on personal / expensive routes, 403 on admin routes (unset, missing, wrong, prefix secret); `/api/ingestion/status` over HTTP under production rules (403 anonymous / non-admin, admitted by secret or `ADMIN_EMAILS`) | `src/middleware/__tests__/accessControl.test.ts` |
 | Ownership (A cannot read or change B's rows; body user ids ignored) | `src/routes/__tests__/ownership.test.ts` |
 | CORS allow + rejection (simple and preflight) | `src/config/__tests__/cors.test.ts` |
 | Cookie flags; logout expires both cookies and destroys the legacy session | `src/config/__tests__/sessionCookie.test.ts` |

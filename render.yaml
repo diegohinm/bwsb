@@ -21,10 +21,13 @@
 # against the database BEFORE deploying a release that adds or changes a
 # migration. It is not run automatically here so a deploy can never alter the
 # schema on its own. `npm run prisma:status` reports whether the database is up
-# to date.
+# to date. Migration rules, deploy order and rollback: docs/RELEASE.md.
 #
-# BUILD DEPENDENCIES: `npm run build` (prisma generate && tsc) runs HERE, on the
-# deploy host, with NODE_ENV=production set above. npm omits devDependencies in
+# NODE VERSION: 22, from .node-version (the same major as CI and the Dockerfile).
+#
+# BUILD DEPENDENCIES: the buildCommand (npm ci, prisma generate, then
+# `npm run build` = version metadata + tsc) runs HERE, on the deploy host, with
+# the NODE_ENV=production set below. npm omits devDependencies in
 # that case, so everything the build needs -- typescript, prisma and every
 # @types/* package -- lives in "dependencies", not "devDependencies". Moving
 # them back breaks the build with a few hundred "Cannot find name 'console'" /

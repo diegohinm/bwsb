@@ -1,4 +1,5 @@
 import { env } from "./env.js";
+import { assertJobLeaseHeld } from "../lib/leaseFence.js";
 
 /**
  * Process role guard — the hard boundary between the API and the ingestion
@@ -35,7 +36,13 @@ export class ProviderRoleError extends Error {
   }
 }
 
-/** Throw unless this process may call external data providers. */
+/**
+ * Throw unless this process may call external data providers — and, inside an
+ * exclusive worker job, unless that job still holds its lease (a run that lost
+ * it must not pay for a request the new lease holder will make too; see
+ * lib/leaseFence.ts).
+ */
 export function assertProviderCallsAllowed(provider: string): void {
   if (!providerCallsAllowed) throw new ProviderRoleError(provider);
+  assertJobLeaseHeld();
 }

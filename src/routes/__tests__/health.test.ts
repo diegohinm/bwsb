@@ -3,10 +3,14 @@ import { after, before, describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 
+import { readFile } from "node:fs/promises";
+
+import cookieParser from "cookie-parser";
 import express from "express";
 
 import {
   createDatabaseCheck,
+  createHealthProbeRouter,
   createReadinessHandler,
   healthRouter,
   type ReadinessDatabase,
@@ -55,6 +59,51 @@ describe("GET /health", () => {
     const body = (await response.json()) as Record<string, unknown>;
     assert.equal(body.status, "ok");
     assert.equal(body.ok, true);
+  });
+});
+
+describe("probes run before the session store and optionalAuth", () => {
+  it("answers /health and /health/ready for a request with a session cookie without any session or auth lookup", async () => {
+    let lookups = 0;
+    const app = express();
+    app.use(cookieParser());
+    // Mounted the way server.ts mounts it: probes first...
+    app.use(createHealthProbeRouter({ checkDatabase: async () => undefined }));
+    // ...then stand-ins for sessionMiddleware and optionalAuth, each of which
+    // would look the session up in Postgres.
+    app.use((_req, _res, next) => {
+      lookups += 1;
+      next();
+    });
+    app.get("/api/other", (_req, res) => {
+      res.json({ ok: true });
+    });
+    const { server, baseUrl } = await listen(app);
+    const headers = { Cookie: "yt_session=some-session-token" };
+    try {
+      const live = await fetch(`${baseUrl}/health`, { headers });
+      assert.equal(live.status, 200);
+      assert.equal(((await live.json()) as { status: string }).status, "ok");
+      const ready = await fetch(`${baseUrl}/health/ready`, { headers });
+      assert.equal(ready.status, 200);
+      assert.equal(lookups, 0, "a probe must not reach session/auth middleware");
+
+      // Control: any other route does go through them.
+      await fetch(`${baseUrl}/api/other`, { headers });
+      assert.equal(lookups, 1);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("server.ts mounts healthProbeRouter before sessionMiddleware and optionalAuth", async () => {
+    const source = await readFile(new URL("../../server.ts", import.meta.url), "utf8");
+    const probes = source.indexOf("app.use(healthProbeRouter)");
+    const session = source.indexOf("app.use(sessionMiddleware)");
+    const auth = source.indexOf("app.use(optionalAuth)");
+    assert.ok(probes > 0 && session > 0 && auth > 0, "expected mounts not found in server.ts");
+    assert.ok(probes < session, "probes must be mounted before the session store");
+    assert.ok(probes < auth, "probes must be mounted before optionalAuth");
   });
 });
 

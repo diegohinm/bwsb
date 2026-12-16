@@ -1,6 +1,8 @@
 # YOLOPulse backend (bwsb) — local Docker Compose. Usage: docs/DOCKER.md
 #
-# ONE image, three processes — the same split as render.yaml:
+# ONE image, three processes. api and jobs-worker are render.yaml's bwsb-api
+# and bwsb-worker; reddit-worker is the standalone Arctic Shift loop
+# (`npm run start:worker:reddit`), which has no Render service:
 #
 #   api            node dist/server.js               127.0.0.1:8081 → 3000
 #   jobs-worker    node dist/worker.js               no ports   profile "workers"
@@ -79,7 +81,8 @@ services:
       - "127.0.0.1:8081:3000"
     # HTTP availability = GET /health, which touches nothing (no DB, no
     # provider). Database connectivity is GET /health/ready, deliberately NOT
-    # used here. node:22-slim has no curl/wget, so node's own fetch is the client.
+    # used here. Same probe as the Dockerfile HEALTHCHECK, restated to add
+    # start_interval; the image has no curl/wget, so node's own fetch is the client.
     healthcheck:
       test:
         - CMD
@@ -110,6 +113,9 @@ services:
       SERVICE_ROLE: worker
       # Runtime config and realtime events go to the API by service name.
       API_INTERNAL_URL: http://api:3000
+    # The image's HEALTHCHECK probes the API's /health; a worker serves no HTTP.
+    healthcheck:
+      disable: true
     depends_on:
       api:
         condition: service_healthy
@@ -125,6 +131,8 @@ services:
     environment:
       SERVICE_ROLE: worker
       API_INTERNAL_URL: http://api:3000
+    healthcheck:
+      disable: true
     depends_on:
       api:
         condition: service_healthy

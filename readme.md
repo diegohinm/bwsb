@@ -159,6 +159,10 @@ and the Worker build exactly the commit that passed CI.
 
 A tag records the version *assigned* to a commit — not a successful deployment.
 
+Deploy order, database migrations (backups, expand/contract, irreversible
+changes) and rollback of the API, worker, frontend and database:
+[`docs/RELEASE.md`](docs/RELEASE.md).
+
 ### Changing MAJOR or MINOR
 
 Edit `version.json` and push to `main`:
