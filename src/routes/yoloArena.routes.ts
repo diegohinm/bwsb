@@ -1,6 +1,10 @@
+import { predictions } from '../services/arena/predictions.js';
+import { optionalAuth } from '../middleware/optionalAuth.js';
+import { championships } from './championships.js';
 import { Router } from "express";
 
 import { asyncHandler, ok } from "../lib/response.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { prisma } from "../lib/prisma.js";
 import { readArenaSeason } from "../services/arena/arenaSeason.service.js";
@@ -34,6 +38,15 @@ import { YOLO_SCORE_CONFIG, YOLO_SCORING_VERSION } from "../services/arena/yoloS
  */
 
 export const yoloArenaRouter = Router();
+yoloArenaRouter.use("/arena/tournaments", championships);
+
+/**
+ * GET /arena/bets is public and, with feed=1, runs a raw multi-filter UNION
+ * query. The frontend never polls it: it fetches on a filter, page or
+ * keystroke change, so 120 / min per client is far above real use and still
+ * caps what one address can make the database do.
+ */
+const betsFeedLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, key: "arena-bets-feed" });
 
 function firstString(value: unknown): string | undefined {
   if (Array.isArray(value)) return typeof value[0] === "string" ? value[0] : undefined;
@@ -176,7 +189,13 @@ yoloArenaRouter.get(
  */
 yoloArenaRouter.get(
   "/arena/bets",
-  asyncHandler(async (req, res) => {
+  betsFeedLimiter,
+  optionalAuth, asyncHandler(async (req, res) => {
+    if(req.query.feed==="1"){
+      if(req.query.mine==="1" && !req.user) return res.status(401).json({error:"Sign in required"});
+      res.set("Cache-Control","private, no-store");
+      return ok(res,await predictions(req));
+    }
     const type = readType(req.query.type);
     const status = readStatus(req.query.status);
     const search = firstString(req.query.search)?.trim().toUpperCase();

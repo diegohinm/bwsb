@@ -27,8 +27,12 @@ import {
   clearSession,
   verifySessionToken,
   SESSION_COOKIE_NAME,
-  SESSION_MAX_AGE_MS,
 } from "../services/auth/session.service.js";
+import {
+  LEGACY_SESSION_COOKIE_NAME,
+  clearSessionCookieOptions,
+  sessionCookieOptions,
+} from "../config/sessionCookie.js";
 import { logAuthEvent } from "../services/auth/authEvents.service.js";
 import {
   isDevOutboxEnabled,
@@ -66,18 +70,43 @@ function safeReturnTo(value: unknown, fallback = "/dashboard"): string {
 }
 
 // ── Cookie helpers ────────────────────────────────────────────────────────────
+// Flags (httpOnly, SameSite=Lax, Secure in production, 30 days, path /) live in
+// config/sessionCookie.ts, shared with the legacy OAuth session cookie.
 function setSessionCookie(res: Response, token: string): void {
-  res.cookie(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isProduction, // false locally, true in production
-    maxAge: SESSION_MAX_AGE_MS,
-    path: "/",
-  });
+  res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(isProduction));
 }
 
 function clearSessionCookie(res: Response): void {
-  res.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
+  res.clearCookie(SESSION_COOKIE_NAME, clearSessionCookieOptions(isProduction));
+}
+
+/**
+ * Logout for the legacy express-session (yp_oauth.sid, lib/sessionStore.ts):
+ * delete its server-side row so the id is dead even if the browser keeps the
+ * cookie. Only when the browser presented that cookie — otherwise req.session
+ * is a fresh, unsaved one with no row, and destroying it would only spend a
+ * session-store connection.
+ */
+function destroyLegacySession(req: Request): Promise<void> {
+  const presented: unknown = req.cookies?.[LEGACY_SESSION_COOKIE_NAME];
+  // req.session is absent when the session middleware is not mounted.
+  if (presented === undefined || !req.session) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    req.session.destroy((err: unknown) => (err ? reject(err) : resolve()));
+  });
+}
+
+/**
+ * Session rotation on login: a successful sign-in always gets a NEW random
+ * token (createSession), and the token the browser presented — a previous
+ * login, possibly another account's — is revoked server-side here, so it can
+ * never be replayed after the identity on this browser has changed.
+ */
+async function revokePresentedSession(req: Request): Promise<void> {
+  const previous: unknown = req.cookies?.[SESSION_COOKIE_NAME];
+  if (typeof previous === "string" && previous) {
+    await clearSession(previous);
+  }
 }
 
 function ipOf(req: Request): string | null {
@@ -92,6 +121,15 @@ function uaOf(req: Request): string | null {
 const startLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, key: "email-start" });
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, key: "email-login" });
 const resetLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, key: "pw-reset" });
+// The endpoints that CONSUME a one-time link token (set-password, reset
+// complete). Tokens are unguessable, but each attempt hashes a password with
+// bcrypt, so unthrottled they are a cheap way to burn the API's CPU.
+const tokenLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, key: "auth-token" });
+// The OAuth login surface: starts write server-side session state, callbacks
+// do a provider token exchange and a user lookup. One budget for all four
+// routes; a real sign-in is two requests (start + callback), so 30 / 15 min
+// allows many retries per client.
+const oauthLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30, key: "oauth" });
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Email + password auth (PRIMARY)
@@ -218,6 +256,7 @@ authRouter.post(
  */
 authRouter.post(
   "/email/set-password",
+  tokenLimiter,
   asyncHandler(async (req, res) => {
     const token = typeof req.body?.token === "string" ? req.body.token : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -225,6 +264,7 @@ authRouter.post(
 
     try {
       const { userId } = await setPasswordAfterVerification(token, password);
+      await revokePresentedSession(req);
       const sessionToken = await createSession(userId);
       setSessionCookie(res, sessionToken);
       await logAuthEvent({
@@ -264,6 +304,7 @@ authRouter.post(
 
     try {
       const sessionToken = await loginWithEmail(email, password);
+      await revokePresentedSession(req);
       setSessionCookie(res, sessionToken);
       // Re-read the user for the response (login returns only a token).
       const user = await verifySessionToken(sessionToken);
@@ -291,7 +332,8 @@ authRouter.post(
 
 /**
  * POST /auth/logout
- * Destroys the session server-side and clears the cookie.
+ * Destroys both sessions server-side — the yt_session row and the legacy
+ * express-session (yp_oauth.sid) — and clears both cookies.
  */
 authRouter.post(
   "/logout",
@@ -300,7 +342,9 @@ authRouter.post(
     if (typeof token === "string" && token) {
       await clearSession(token);
     }
+    await destroyLegacySession(req);
     clearSessionCookie(res);
+    res.clearCookie(LEGACY_SESSION_COOKIE_NAME, clearSessionCookieOptions(isProduction));
     return ok(res, { ok: true });
   }),
 );
@@ -354,6 +398,7 @@ authRouter.post(
  */
 authRouter.post(
   "/password-reset/complete",
+  tokenLimiter,
   asyncHandler(async (req, res) => {
     const token = typeof req.body?.token === "string" ? req.body.token : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -430,7 +475,7 @@ authRouter.get("/reddit/config-check", (_req: Request, res: Response) => {
  * GET /auth/reddit
  * Starts the OAuth handshake. Returns 503 when Reddit OAuth is not configured.
  */
-authRouter.get("/reddit", (req: Request, res: Response) => {
+authRouter.get("/reddit", oauthLimiter, (req: Request, res: Response) => {
   if (!isRedditOAuthConfigured) {
     res.status(503).json({ error: "Reddit OAuth is not configured yet" });
     return;
@@ -454,7 +499,7 @@ authRouter.get("/reddit", (req: Request, res: Response) => {
  * GET /auth/reddit/callback
  * Reddit redirects here. Preserved for future use. Also 503 when unconfigured.
  */
-authRouter.get("/reddit/callback", async (req: Request, res: Response) => {
+authRouter.get("/reddit/callback", oauthLimiter, async (req: Request, res: Response) => {
   if (!isRedditOAuthConfigured) {
     res.status(503).json({ error: "Reddit OAuth is not configured yet" });
     return;
@@ -524,7 +569,7 @@ authRouter.get("/google/config-check", (_req: Request, res: Response) => {
  * Starts the OAuth handshake. Returns 503 when Google OAuth is not configured.
  * Preserves an internal `returnTo` for after login.
  */
-authRouter.get("/google", (req: Request, res: Response) => {
+authRouter.get("/google", oauthLimiter, (req: Request, res: Response) => {
   if (!isGoogleOAuthConfigured) {
     res.status(503).json({ error: "Google OAuth is not configured yet" });
     return;
@@ -550,7 +595,7 @@ authRouter.get("/google", (req: Request, res: Response) => {
  * app_user by email, issues a normal yt_session, and redirects to the frontend.
  * Also 503 when unconfigured.
  */
-authRouter.get("/google/callback", async (req: Request, res: Response) => {
+authRouter.get("/google/callback", oauthLimiter, async (req: Request, res: Response) => {
   if (!isGoogleOAuthConfigured) {
     res.status(503).json({ error: "Google OAuth is not configured yet" });
     return;
@@ -580,7 +625,9 @@ authRouter.get("/google/callback", async (req: Request, res: Response) => {
     const identity = await fetchGoogleIdentity(accessToken);
     const { userId } = await findOrCreateUserFromGoogle(identity);
 
-    // Issue the SAME session type as email login (yt_session httpOnly cookie).
+    // Issue the SAME session type as email login (yt_session httpOnly cookie),
+    // rotating out whatever session this browser held before.
+    await revokePresentedSession(req);
     const sessionToken = await createSession(userId);
     setSessionCookie(res, sessionToken);
 

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 
 import { env } from "../config/env.js";
+import { safeEqual } from "../lib/safeEqual.js";
 import {
   internalAccessOpenByEnvironment,
   isAdminEmail,
@@ -45,7 +46,7 @@ export function isInternalAccessAllowed(input: InternalAccessInput): boolean {
   if (
     input.adminSecret &&
     input.providedSecret &&
-    input.providedSecret === input.adminSecret
+    safeEqual(input.providedSecret, input.adminSecret)
   ) {
     return true;
   }

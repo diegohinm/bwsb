@@ -38,6 +38,14 @@ export type PoolRole = "api" | "worker" | "all";
 export const SUPABASE_POOL_SIZE = 15;
 /** The API's pg pool for connect-pg-simple (lib/sessionStore.ts). */
 export const SESSION_STORE_POOL_MAX = 1;
+
+/**
+ * Client-side limit on one session-store query. `socket_timeout` in
+ * DATABASE_URL is a Prisma parameter the pg driver ignores, so without this a
+ * hung session lookup would hold the request — and the pool's only connection —
+ * open indefinitely. Kept under the API's Prisma socket_timeout.
+ */
+export const SESSION_STORE_QUERY_TIMEOUT_MS = 10_000;
 /** Slots kept free for `prisma migrate deploy` and one-off scripts. */
 export const CONNECTION_RESERVE = 3;
 

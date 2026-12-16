@@ -2,6 +2,7 @@ import { Router } from "express";
 import multer from "multer";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { noStore } from "../middleware/noStore.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 import { logAuthEvent } from "../services/auth/authEvents.service.js";
@@ -35,7 +36,7 @@ import {
 
 export const meAccountRouter = Router();
 
-meAccountRouter.use(requireAuth);
+meAccountRouter.use(requireAuth, noStore);
 
 // Account mutations are security-sensitive; both are throttled per IP. The
 // password endpoint is tighter because it is the one worth guessing against.

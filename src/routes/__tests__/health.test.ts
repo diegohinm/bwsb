@@ -5,7 +5,13 @@ import type { Server } from "node:http";
 
 import express from "express";
 
-import { createReadinessHandler, healthRouter, type ReadinessOptions } from "../health.routes.js";
+import {
+  createDatabaseCheck,
+  createReadinessHandler,
+  healthRouter,
+  type ReadinessDatabase,
+  type ReadinessOptions,
+} from "../health.routes.js";
 
 /**
  * The three health questions over a real HTTP server: /health (liveness, touches
@@ -132,6 +138,97 @@ describe("GET /health/ready", () => {
       await fetch(`${baseUrl}/health/ready`);
       assert.equal(calls, 2, "a request after the window must query again");
     } finally {
+      await close(server);
+    }
+  });
+
+  it("never starts a second query while a timed-out one still holds its connection", async () => {
+    const originalError = console.error;
+    console.error = () => {};
+    let clock = 1_000;
+    let calls = 0;
+    let release: () => void = () => {};
+    const { server, baseUrl } = await readinessApp({
+      checkDatabase: () => {
+        calls += 1;
+        // The first query stalls (a hung pool connection) until released.
+        return calls === 1 ? new Promise<void>((resolve) => (release = resolve)) : Promise.resolve();
+      },
+      timeoutMs: 25,
+      cacheMs: 5_000,
+      now: () => clock,
+    });
+    try {
+      const first = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(first.status, 503, "the response is bounded by timeoutMs");
+
+      // Probes keep arriving after every cache window while the query is stuck.
+      for (let i = 0; i < 5; i += 1) {
+        clock += 5_000;
+        const probe = await fetch(`${baseUrl}/health/ready`);
+        assert.equal(probe.status, 503);
+      }
+      assert.equal(calls, 1, "no probe may take another pool connection while the first query is unsettled");
+
+      // The stalled query ends (statement_timeout / socket_timeout) and releases its connection.
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      clock += 5_000;
+      const recovered = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(recovered.status, 200);
+      assert.equal(calls, 2, "once released, the next probe checks again");
+    } finally {
+      console.error = originalError;
+      await close(server);
+    }
+  });
+
+  it("bounds the default query in the database: SET LOCAL statement_timeout, pool wait and transaction timeout", async () => {
+    const statements: { sql: string; values: unknown[] }[] = [];
+    let options: { maxWait: number; timeout: number } | undefined;
+    const db: ReadinessDatabase = {
+      async $transaction(fn, opts) {
+        options = opts;
+        return fn({
+          async $queryRaw(query: TemplateStringsArray, ...values: unknown[]) {
+            statements.push({ sql: query.join("?"), values });
+            return [];
+          },
+        });
+      },
+    };
+
+    await createDatabaseCheck(db, 3_000)();
+
+    assert.deepEqual(options, { maxWait: 3_000, timeout: 3_000 });
+    assert.equal(statements.length, 2);
+    // Set first, inside the SAME transaction, and LOCAL (third argument true),
+    // so Postgres cancels the SELECT itself and the setting dies with the transaction.
+    assert.match(statements[0].sql, /set_config\('statement_timeout', \?, true\)/);
+    assert.deepEqual(statements[0].values, ["3000"]);
+    assert.match(statements[1].sql, /SELECT 1/);
+  });
+
+  it("a database-side cancellation is reported as not ready and frees the next check", async () => {
+    const originalError = console.error;
+    console.error = () => {};
+    let clock = 1_000;
+    let calls = 0;
+    const { server, baseUrl } = await readinessApp({
+      checkDatabase: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("canceling statement due to statement timeout");
+      },
+      cacheMs: 5_000,
+      now: () => clock,
+    });
+    try {
+      assert.equal((await fetch(`${baseUrl}/health/ready`)).status, 503);
+      clock += 5_000;
+      assert.equal((await fetch(`${baseUrl}/health/ready`)).status, 200);
+      assert.equal(calls, 2);
+    } finally {
+      console.error = originalError;
       await close(server);
     }
   });

@@ -1,3 +1,4 @@
+import {processCommunity} from '../community/worker.js';
 import { isMainModule, runJobAsScript } from "../lib/jobRunner.js";
 import { resolveDueYoloBets } from "../services/arena/betResolution.service.js";
 
@@ -32,6 +33,7 @@ export async function resolveYoloBetsJob() {
   // bug this split removes.
   const resolved = await resolveDueYoloBets();
 
+  await processCommunity();
   return {
     yoloBets: resolved,
     // Surfaced rather than swallowed: bets whose window has passed but whose

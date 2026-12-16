@@ -20,6 +20,12 @@ import { defaultLogLevel, logLevelSchema } from "./logLevel.js";
  *  - SUPABASE_URL is the Supabase REST endpoint used by the tickers feature.
  */
 
+/**
+ * The non-production session-secret fallback. It is in the source code, so it
+ * is public: production refuses it (see productionEnvSchema).
+ */
+const DEV_SESSION_SECRET = "dev-only-insecure-session-secret-change-me";
+
 /** Placeholder values that must be treated as "not configured". */
 const REDDIT_ID_PLACEHOLDER = "your_reddit_client_id";
 const REDDIT_SECRET_PLACEHOLDER = "your_reddit_client_secret";
@@ -137,6 +143,18 @@ const envSchema = z.object({
   // misconfiguration that surfaces as a CORS failure in production.
   FRONTEND_ORIGIN: optionalNonEmpty,
   FRONTEND_URL: optionalNonEmpty,
+
+  /**
+   * How many reverse proxies sit in front of the API (Express `trust proxy`).
+   * Unset → 1 in production (Render's proxy), 0 elsewhere. It decides `req.ip`,
+   * which keys the rate limiters, and lets Secure cookies work behind TLS
+   * termination. Too high and a client can spoof its IP through
+   * X-Forwarded-For; see config/trustProxy.ts.
+   */
+  TRUST_PROXY_HOPS: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.coerce.number().int().min(0).max(10).optional(),
+  ),
   BACKEND_URL: z.string().url().default("http://localhost:4000"),
 
   // Connection settings — see CONNECTION_ENV_KEYS above. In production the
@@ -151,7 +169,7 @@ const envSchema = z.object({
   APP_SESSION_SECRET: z
     .string()
     .min(16, { message: "APP_SESSION_SECRET must be at least 16 characters" })
-    .default("dev-only-insecure-session-secret-change-me"),
+    .default(DEV_SESSION_SECRET),
 
   // ── Email (verification + password reset) ──────────────────────────────────
   //
@@ -725,8 +743,24 @@ const envSchema = z.object({
 /**
  * Production validates the connection settings up front, with exactly the rules
  * (and messages) every variable gets: missing or malformed, the process exits.
+ *
+ * It also FAILS CLOSED on the session secret for every process that serves
+ * HTTP (SERVICE_ROLE api/all): unset falls back to the public dev value, and
+ * that value is refused, so a deployment that forgot to set it does not sign
+ * session cookies with a string anyone can read in this file. The worker serves
+ * no sessions and does not need it (render.yaml does not give it one).
  */
-const productionEnvSchema = envSchema.extend(connectionSchema);
+const productionEnvSchema = envSchema
+  .extend(connectionSchema)
+  .superRefine((data, ctx) => {
+    if (data.SERVICE_ROLE !== "worker" && data.APP_SESSION_SECRET === DEV_SESSION_SECRET) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["APP_SESSION_SECRET"],
+        message: "APP_SESSION_SECRET must be set to a unique secret in production",
+      });
+    }
+  });
 
 const parsed = (
   process.env.NODE_ENV === "production" ? productionEnvSchema : envSchema

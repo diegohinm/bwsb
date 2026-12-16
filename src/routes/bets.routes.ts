@@ -2,6 +2,7 @@ import { effectiveCommunitiesFromQuery } from "../config/redditCommunities.js";
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import { betsRepository, type BetFilters } from "../repositories/bets.repository.js";
 import { metricsRepository } from "../repositories/metrics.repository.js";
 import { tickersRepository } from "../repositories/tickers.repository.js";
@@ -13,6 +14,10 @@ import {
 } from "../services/social/socialData.types.js";
 
 export const betsRouter = Router();
+
+// Public, but each call loads the ticker list and runs the extractor over up to
+// 100 KB of caller-supplied text: throttled per IP.
+const extractLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, key: "bets-extract" });
 
 /**
  * GET /api/bets — filtered feed of structured bets.
@@ -80,6 +85,7 @@ betsRouter.get(
  */
 betsRouter.post(
   "/bets/extract-text",
+  extractLimiter,
   asyncHandler(async (req, res) => {
     const text = typeof req.body?.text === "string" ? req.body.text : "";
     if (!text.trim()) return fail(res, "Body must include a non-empty 'text' string");

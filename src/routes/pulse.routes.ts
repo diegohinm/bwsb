@@ -2,6 +2,7 @@ import { effectiveCommunitiesFromQuery } from "../config/redditCommunities.js";
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { sharedResult } from "../lib/sharedResult.js";
 import {
   getSubredditPulse,
   getTickerSocialFeed,
@@ -129,12 +130,21 @@ pulseRouter.get(
 );
 
 /**
+ * Public and about a dozen worker_runs/snapshot reads per call, so one result
+ * is shared for 10s and concurrent callers wait on the read in flight — polling
+ * it can never take the API's three pool connections away from user requests.
+ * Jobs tick every 20s at the fastest, so the answer is never meaningfully old.
+ */
+const INGESTION_STATUS_TTL_MS = 10_000;
+const ingestionStatus = sharedResult(getIngestionStatus, INGESTION_STATUS_TTL_MS);
+
+/**
  * GET /api/ingestion/status — provider health + diagnostics for admin/status
  * surfaces. Never exposes API keys.
  */
 pulseRouter.get(
   "/ingestion/status",
-  asyncHandler(async (_req, res) => ok(res, await getIngestionStatus())),
+  asyncHandler(async (_req, res) => ok(res, await ingestionStatus())),
 );
 
 /** GET /api/pulse/meta — tracked subreddits + supported timeframes. */

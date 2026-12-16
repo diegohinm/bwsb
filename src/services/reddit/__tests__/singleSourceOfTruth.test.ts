@@ -158,10 +158,19 @@ describe("the scheduler registers each ingestion loop exactly once", () => {
   });
 
   it("still drives the posts cadence from the configured interval", () => {
+    // The cadence is defined once in config/workerSchedule.ts (the API's
+    // freshness check reads the same table); worker.ts schedules from it.
+    // `.code`, so a comment cannot satisfy either hop.
     const worker = byPath.get("worker.ts");
     assert.match(
-      worker?.text ?? "",
-      /intervalSeconds:\s*env\.REDDIT_POSTS_INTERVAL_MINUTES\s*\*\s*60/,
+      worker?.code ?? "",
+      /name:\s*"syncRedditPosts",\s*intervalSeconds:\s*WORKER_JOB_INTERVAL_SECONDS\.syncRedditPosts\b/,
+      "the posts loop must take its cadence from the shared worker schedule table",
+    );
+    const schedule = byPath.get("config/workerSchedule.ts");
+    assert.match(
+      schedule?.code ?? "",
+      /syncRedditPosts:\s*env\.REDDIT_POSTS_INTERVAL_MINUTES\s*\*\s*60\b/,
       "the posts loop must read its cadence from REDDIT_POSTS_INTERVAL_MINUTES",
     );
   });

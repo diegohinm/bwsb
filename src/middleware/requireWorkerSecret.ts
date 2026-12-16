@@ -1,5 +1,6 @@
-import { timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
+
+import { safeEqual } from "../lib/safeEqual.js";
 
 /**
  * Guard for the service-to-service endpoints the ingestion worker calls.
@@ -15,18 +16,6 @@ import type { NextFunction, Request, Response } from "express";
  * Nothing here is ever logged: not the header, not the expected value, not a
  * prefix of either.
  */
-
-function safeEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a, "utf8");
-  const right = Buffer.from(b, "utf8");
-  // timingSafeEqual throws on a length mismatch, which would itself be a
-  // timing signal — compare lengths first and still run the check.
-  if (left.length !== right.length) {
-    timingSafeEqual(left, left);
-    return false;
-  }
-  return timingSafeEqual(left, right);
-}
 
 export function requireWorkerSecret(
   req: Request,

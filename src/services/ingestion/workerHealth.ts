@@ -16,6 +16,8 @@ import {
  *            market closed) is older than jobStaleAfterSeconds(interval) — its
  *            snapshot is out of date whatever the reason (errors, skips, hang)
  *   failing  the job's most recent run is an error
+ *   missing  an expected (scheduled) job with no run recorded at all, while the
+ *            worker itself is reporting — it never published, so it is also stale
  *   down     no run of ANY job within WORKER_SILENT_AFTER_SECONDS: the process
  *            is gone or wedged, not just one feed
  */
@@ -44,6 +46,8 @@ export interface WorkerHealthSummary {
   silentForSeconds: number | null;
   staleJobs: string[];
   failingJobs: string[];
+  /** Expected jobs with no recorded run; each is also in `staleJobs` and `jobs`. */
+  missingJobs: string[];
   jobs: JobFreshness[];
 }
 
@@ -62,8 +66,13 @@ export function assessWorkerHealth(input: {
   /** jobName → finishedAt of its newest healthy run. */
   lastSuccessByJob: ReadonlyMap<string, string>;
   now: Date;
+  /**
+   * Jobs the worker is supposed to run (config/workerSchedule.ts#scheduledWorkerJobs).
+   * One without any row is reported as missing instead of being invisible.
+   */
+  expectedJobs?: readonly string[];
 }): WorkerHealthSummary {
-  const { latestRuns, lastSuccessByJob, now } = input;
+  const { latestRuns, lastSuccessByJob, now, expectedJobs = [] } = input;
 
   const jobs: JobFreshness[] = latestRuns.map((run) => {
     const lastSuccessAt = lastSuccessByJob.get(run.jobName) ?? null;
@@ -89,6 +98,26 @@ export function assessWorkerHealth(input: {
     .at(-1) ?? null;
   const silentForSeconds = secondsSince(newestRun, now);
 
+  // A scheduled job that never wrote a row has never published its snapshot.
+  // Only judged while the worker reports at all: a worker that never ran is
+  // `unknown`, not a list of every job.
+  const reported = new Set(latestRuns.map((r) => r.jobName));
+  const missingJobs =
+    latestRuns.length === 0
+      ? []
+      : [...new Set(expectedJobs)].filter(
+          (name) => !reported.has(name) && isKnownJob(name) && isWorkerJobScheduled(name),
+        );
+  for (const name of missingJobs) {
+    jobs.push({
+      jobName: name,
+      lastSuccessAt: null,
+      staleAfterSeconds: jobStaleAfterSeconds(WORKER_JOB_INTERVAL_SECONDS[name as WorkerJobName]),
+      stale: true,
+      failing: false,
+    });
+  }
+
   // Only judged jobs count: a disabled or unknown job never degrades health.
   const staleJobs = jobs.filter((j) => j.stale === true).map((j) => j.jobName);
   const failingJobs = jobs
@@ -101,5 +130,5 @@ export function assessWorkerHealth(input: {
   else if (staleJobs.length > 0 || failingJobs.length > 0) status = "degraded";
   else status = "ok";
 
-  return { status, silentForSeconds, staleJobs, failingJobs, jobs };
+  return { status, silentForSeconds, staleJobs, failingJobs, missingJobs, jobs };
 }

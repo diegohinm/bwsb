@@ -39,7 +39,15 @@ describe("worker job registration", () => {
   }
 
   it("schedules posts on the configured interval, not a hardcoded one", () => {
-    assert.match(worker, /intervalSeconds:\s*env\.REDDIT_POSTS_INTERVAL_MINUTES\s*\*\s*60/);
+    // Two hops, both pinned: the syncRedditPosts registration reads the shared
+    // schedule table (config/workerSchedule.ts, also used by the API's freshness
+    // check), and that table derives the cadence from REDDIT_POSTS_INTERVAL_MINUTES.
+    assert.match(
+      worker,
+      /name:\s*"syncRedditPosts",\s*intervalSeconds:\s*WORKER_JOB_INTERVAL_SECONDS\.syncRedditPosts\b/,
+    );
+    const schedule = readFileSync(resolve(SRC, "config/workerSchedule.ts"), "utf8");
+    assert.match(schedule, /syncRedditPosts:\s*env\.REDDIT_POSTS_INTERVAL_MINUTES\s*\*\s*60\b/);
   });
 
   it("no longer registers the old multi-subreddit Mindcase sweep as a fetcher", () => {

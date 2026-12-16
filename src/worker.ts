@@ -91,6 +91,8 @@ const loops: JobLoopHandle[] = [];
 let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
 /** The paced Arctic Shift loop, when ARCTIC_SHIFT_ENABLED=true. */
 let arcticShiftWorker: ArcticShiftWorkerHandle | undefined;
+/** Periodic refresh of the Reddit runtime config (a call to the API). */
+let runtimeConfigTimer: ReturnType<typeof setInterval> | undefined;
 
 /**
  * Widen the provisional extractor's allowlist to the real catalog.
@@ -237,8 +239,8 @@ export function startSchedulers(): void {
   // are staggered behind it and refuse to run until it has succeeded, so the
   // ordering is enforced by the guard rather than by the await.
   void refreshRedditRuntimeConfig();
-  const configTimer = setInterval(() => void refreshRedditRuntimeConfig(), CONFIG_REFRESH_MS);
-  configTimer.unref?.();
+  runtimeConfigTimer = setInterval(() => void refreshRedditRuntimeConfig(), CONFIG_REFRESH_MS);
+  runtimeConfigTimer.unref?.();
 
   loops.push(
     startJobLoop({
@@ -504,9 +506,7 @@ export function startSchedulers(): void {
   }
 
   // Keep the process alive even when every timer is unref'd.
-  const keepAlive = setInterval(() => {}, 1 << 30);
-
-  keepAliveTimer = keepAlive;
+  keepAliveTimer = setInterval(() => {}, 1 << 30);
 }
 
 /**
@@ -523,6 +523,10 @@ export function stopSchedulers(): void {
   // the grace period believe nothing was running and disconnect the pool out
   // from under a job mid-write.
   arcticShiftWorker?.stop();
+  if (runtimeConfigTimer) {
+    clearInterval(runtimeConfigTimer);
+    runtimeConfigTimer = undefined;
+  }
   if (keepAliveTimer) {
     clearInterval(keepAliveTimer);
     keepAliveTimer = undefined;

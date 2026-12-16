@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   PRISMA_POOL_DEFAULTS,
+  SESSION_STORE_QUERY_TIMEOUT_MS,
   connectionBudget,
   describePrismaPool,
   resolvePrismaPool,
@@ -71,6 +72,16 @@ describe("connection budget", () => {
     assert.ok(
       b.withReserve <= b.poolSize,
       `old+new api and worker need ${b.overlappingDeploy} + reserve = ${b.withReserve} > ${b.poolSize}`,
+    );
+  });
+});
+
+describe("session store query timeout", () => {
+  it("is finite and no longer than the API's own query bound", () => {
+    assert.ok(SESSION_STORE_QUERY_TIMEOUT_MS > 0);
+    assert.ok(
+      SESSION_STORE_QUERY_TIMEOUT_MS <= PRISMA_POOL_DEFAULTS.api.socket_timeout * 1000,
+      "a session lookup must not outwait the request's other queries",
     );
   });
 });

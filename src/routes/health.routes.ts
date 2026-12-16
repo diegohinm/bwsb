@@ -4,6 +4,7 @@ import { BRANDING } from "../config/branding.js";
 import { env } from "../config/env.js";
 import { snapshot } from "../lib/metrics.js";
 import { prisma } from "../lib/prisma.js";
+import { requireInternalOrAdmin } from "../middleware/requireInternalOrAdmin.js";
 
 export const healthRouter = Router();
 
@@ -45,8 +46,13 @@ healthRouter.get("/health", (_req: Request, res: Response) => {
  *
  * Separate from /health on purpose: the liveness probe must keep touching
  * nothing, and must not start failing because a counter serializer threw.
+ *
+ * OPERATOR-ONLY in production (requireInternalOrAdmin: `x-admin-secret` or an
+ * ADMIN_EMAILS session; 403 otherwise, and closed when neither is configured).
+ * Open in development and tests. /health and /health/ready stay public — the
+ * platform probes them unauthenticated.
  */
-healthRouter.get("/health/metrics", (_req: Request, res: Response) => {
+healthRouter.get("/health/metrics", requireInternalOrAdmin, (_req: Request, res: Response) => {
   res.json({
     service: BRANDING.serviceName,
     role: env.SERVICE_ROLE,
@@ -59,6 +65,42 @@ export interface DatabaseCheck {
   status: "ok" | "error";
   latencyMs: number;
   checkedAt: string;
+}
+
+/** The slice of the Prisma client the readiness query needs (a fake in tests). */
+export interface ReadinessDatabase {
+  $transaction<T>(
+    fn: (tx: { $queryRaw(query: TemplateStringsArray, ...values: unknown[]): Promise<unknown> }) => Promise<T>,
+    options: { maxWait: number; timeout: number },
+  ): Promise<T>;
+}
+
+/**
+ * The default readiness query, bounded on the DATABASE side as well as here.
+ *
+ * Racing a plain `SELECT 1` against a timer only stops the HTTP response from
+ * waiting: the query keeps running and keeps its pool connection. So the query
+ * cancels itself instead:
+ *   - `SET LOCAL statement_timeout` (via set_config, which takes a bind
+ *     parameter) — Postgres aborts the SELECT at `timeoutMs` and the connection
+ *     goes back to the pool healthy. LOCAL: it dies with the transaction, so the
+ *     pooled connection never keeps it;
+ *   - `maxWait` — gives up waiting for a pool slot at `timeoutMs` instead of the
+ *     API's 10s pool_timeout, so a busy pool is not queued on further;
+ *   - `timeout` — Prisma rolls the transaction back at `timeoutMs`.
+ * A dead socket is the one case none of these reach; Prisma's socket_timeout
+ * (config/databasePool.ts) ends it, and the handler below never starts another
+ * query until this one has settled.
+ */
+export function createDatabaseCheck(db: ReadinessDatabase, timeoutMs: number): () => Promise<unknown> {
+  return () =>
+    db.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(timeoutMs)}, true)`;
+        await tx.$queryRaw`SELECT 1`;
+      },
+      { maxWait: timeoutMs, timeout: timeoutMs },
+    );
 }
 
 export interface ReadinessOptions {
@@ -88,26 +130,47 @@ export interface ReadinessOptions {
  * concurrent callers share the check already in flight — a burst of requests
  * costs one query, never one per request. The response says only "ok"/"error";
  * the driver's message (which names the database host) goes to the log only.
+ *
+ * AT MOST ONE readiness query exists at a time, including after a timeout: the
+ * response is bounded by `timeoutMs`, but the query it gave up on is tracked
+ * until it actually settles, and until then every probe answers 503 without
+ * touching the pool. Repeated probes during a database stall therefore hold one
+ * of the API's three connections at most — never all of them.
  */
 export function createReadinessHandler(options: ReadinessOptions = {}): RequestHandler {
-  const checkDatabase = options.checkDatabase ?? (() => prisma.$queryRaw`SELECT 1`);
   const timeoutMs = options.timeoutMs ?? 3_000;
+  const checkDatabase = options.checkDatabase ?? createDatabaseCheck(prisma, timeoutMs);
   const cacheMs = options.cacheMs ?? 5_000;
   const now = options.now ?? Date.now;
 
   let last: { at: number; result: DatabaseCheck } | undefined;
   let inFlight: Promise<DatabaseCheck> | undefined;
+  /** The database query itself, until it SETTLES — outlives a timed-out check. */
+  let query: Promise<unknown> | undefined;
 
   async function runCheck(): Promise<DatabaseCheck> {
+    if (query) {
+      console.error(
+        "[health] database readiness check failed: previous query has not finished — not starting another",
+      );
+      return { status: "error", latencyMs: 0, checkedAt: new Date().toISOString() };
+    }
     const started = now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
       timer.unref?.();
     });
+    const current = Promise.resolve().then(checkDatabase);
+    query = current;
+    void current
+      .catch(() => undefined)
+      .finally(() => {
+        query = undefined;
+      });
     let status: DatabaseCheck["status"] = "ok";
     try {
-      await Promise.race([checkDatabase(), timeout]);
+      await Promise.race([current, timeout]);
     } catch (err) {
       status = "error";
       console.error(

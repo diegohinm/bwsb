@@ -39,6 +39,13 @@ model ApiUsageEvents {
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
 model AppUsers {
+  linkCommunityProfilesuserId CommunityProfiles? @relation("CommunityProfilesuserId")
+  linkExperienceEventsuserId ExperienceEvents[] @relation("ExperienceEventsuserId")
+  linkAchievementUnlocksuserId AchievementUnlocks[] @relation("AchievementUnlocksuserId")
+  linkLoungeActionsactor LoungeActions[] @relation("LoungeActionsactor")
+  linkLoungeActionstarget LoungeActions[] @relation("LoungeActionstarget")
+  linkLoungeMessagesauthor LoungeMessages[] @relation("LoungeMessagesauthor")
+  championshipEntries ChampionshipEntries[]
   id                              String                            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   email                           String                            @unique
   emailNormalized                 String                            @unique @map("email_normalized")
@@ -2406,6 +2413,7 @@ model MarketCandle {
 /// written once; nothing in the API updates them. The only fields that change
 /// after creation are the resolution ones, written by the worker.
 model YoloBets {
+  linkExperienceEventsbetId ExperienceEvents[] @relation("ExperienceEventsbetId")
   id     String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId String @map("user_id") @db.Uuid
   ticker String
@@ -2442,5 +2450,125 @@ model YoloBets {
   @@index([userId, resolvedAt(sort: Desc)], map: "yolo_bets_user_resolved_idx")
   @@index([resolvedAt(sort: Desc)], map: "yolo_bets_resolved_idx")
   @@index([ticker, createdAt(sort: Desc)], map: "yolo_bets_ticker_idx")
+  @@index([ticker,targetPrice,createdAt],map:"community_cohorts")
+  @@index([userId,entryTimestamp],map:"community_history")
   @@map("yolo_bets")
+}
+
+model Championships {
+  linkExperienceEventschampionshipId ExperienceEvents[] @relation("ExperienceEventschampionshipId")
+  approvedAt DateTime? @map("approved_at") @db.Timestamptz(6)
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind String
+  startsAt DateTime @map("starts_at") @db.Timestamptz(6)
+  endsAt DateTime @map("ends_at") @db.Timestamptz(6)
+  cutoff DateTime @db.Timestamptz(6)
+  minSeconds Int @map("min_seconds")
+  maxSeconds Int @map("max_seconds")
+  minimumAge Int @map("minimum_age")
+  countries String[]
+  tickers String[]
+  rules String
+  pool Int
+  firstPrize Int @map("first_prize")
+  secondPrize Int @map("second_prize")
+  thirdPrize Int @map("third_prize")
+  approved Boolean @default(false)
+  funded Boolean @default(false)
+  published Boolean @default(false)
+  finalized Boolean @default(false)
+  entries ChampionshipEntries[]
+  @@unique([kind,startsAt])
+  @@map("championships")
+}
+
+model ChampionshipEntries {
+  championshipId String @map("championship_id") @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  acceptedAt DateTime @default(dbgenerated("clock_timestamp()")) @map("accepted_at") @db.Timestamptz(6)
+  country String
+  championship Championships @relation(fields:[championshipId], references:[id], onUpdate:NoAction, onDelete:NoAction)
+  user AppUsers @relation(fields:[userId], references:[id], onUpdate:NoAction, onDelete:NoAction)
+  @@id([championshipId,userId])
+  @@map("championship_entries")
+}
+
+model CommunityProfiles {
+  userId String @id @map("user_id") @db.Uuid
+  userIdRecord AppUsers @relation("CommunityProfilesuserId", fields:[userId],references:[id],onUpdate:NoAction,onDelete:Cascade)
+  publicId String @unique @map("public_id") @db.Uuid @default(dbgenerated("gen_random_uuid()"))
+  enrolled DateTime   @db.Timestamptz(6) @default(now())
+  dirty Boolean   @default(false)
+  blocked Boolean   @default(false)
+  xp Int    @default(0)
+  stats Json   @default("{}")
+  dynamic Boolean   @default(true)
+  cosmetic String?
+  featured String[]   @default([])
+
+  @@map("community_profiles")
+}
+
+model ExperienceEvents {
+  id String @id  @db.Uuid @default(dbgenerated("gen_random_uuid()"))
+  userId String  @map("user_id") @db.Uuid
+  userIdRecord AppUsers @relation("ExperienceEventsuserId", fields:[userId],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  source String
+  revision Int
+  kind String
+  amount Int
+  reason String
+  betId String?  @map("bet_id") @db.Uuid
+  betIdRecord YoloBets? @relation("ExperienceEventsbetId", fields:[betId],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  championshipId String?  @map("championship_id") @db.Uuid
+  championshipIdRecord Championships? @relation("ExperienceEventschampionshipId", fields:[championshipId],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  version String
+  createdAt DateTime  @map("created_at") @db.Timestamptz(6) @default(now())
+  @@unique([userId,source,revision])
+  @@index([userId,createdAt(sort: Desc)],map:"experience_history")
+  @@map("experience_events")
+}
+
+model AchievementUnlocks {
+  userId String  @map("user_id") @db.Uuid
+  userIdRecord AppUsers @relation("AchievementUnlocksuserId", fields:[userId],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  badge String
+  source String
+  version String
+  unlockedAt DateTime  @map("unlocked_at") @db.Timestamptz(6) @default(now())
+  @@id([userId,badge])
+  @@map("achievement_unlocks")
+}
+
+model LoungeActions {
+  id String @id  @db.Uuid @default(dbgenerated("gen_random_uuid()"))
+  actor String   @db.Uuid
+  actorRecord AppUsers @relation("LoungeActionsactor", fields:[actor],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  target String   @db.Uuid
+  targetRecord AppUsers @relation("LoungeActionstarget", fields:[target],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  message String?   @db.Uuid
+  messageRecord LoungeMessages? @relation("LoungeActionsmessage", fields:[message],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  action String
+  reason String
+  createdAt DateTime  @map("created_at") @db.Timestamptz(6) @default(now())
+  untilAt DateTime?  @map("until_at") @db.Timestamptz(6)
+  @@index([target,action,untilAt],map:"lounge_restrictions")
+  @@index([actor,action,target],map:"lounge_preferences")
+  @@map("lounge_actions")
+}
+
+model LoungeMessages {
+  linkLoungeActionsmessage LoungeActions[] @relation("LoungeActionsmessage")
+  linkLoungeMessagesreply LoungeMessages[] @relation("LoungeMessagesreply")
+  id String @id  @db.Uuid @default(dbgenerated("gen_random_uuid()"))
+  author String   @db.Uuid
+  authorRecord AppUsers @relation("LoungeMessagesauthor", fields:[author],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  body String
+  reply String?   @db.Uuid
+  replyRecord LoungeMessages? @relation("LoungeMessagesreply", fields:[reply],references:[id],onUpdate:NoAction,onDelete:NoAction)
+  sent DateTime   @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  removed Boolean   @default(false)
+  @@index([sent(sort: Desc),id(sort: Desc)],map:"lounge_timeline")
+  @@index([author,sent(sort: Desc)],map:"lounge_sender")
+  @@map("lounge_messages")
 }

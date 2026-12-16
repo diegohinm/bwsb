@@ -1,6 +1,7 @@
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { noStore } from "../middleware/noStore.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { personalRepository } from "../repositories/personal.repository.js";
 import { virtualRepository } from "../repositories/virtual.repository.js";
@@ -21,7 +22,9 @@ import {
  */
 export const personalRouter = Router();
 
-personalRouter.use(requireAuth);
+// Every row below belongs to req.user (the session's user — never an id from
+// the request), and none of it may be cached.
+personalRouter.use(requireAuth, noStore);
 
 // Helper: the authenticated user id (requireAuth guarantees req.user).
 function userId(req: { user?: { id: string } }): string {

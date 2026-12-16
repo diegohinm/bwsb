@@ -129,6 +129,7 @@ describe("LOG_LEVEL at process startup", () => {
       DATABASE_URL: "postgresql://127.0.0.1:1/none",
       SUPABASE_URL: "http://127.0.0.1:1",
       SUPABASE_SERVICE_ROLE_KEY: "not-a-real-key",
+      APP_SESSION_SECRET: "not-a-real-session-secret-for-tests",
     });
     assert.deepEqual(levels, ["info", "warn"]);
   });
@@ -145,6 +146,7 @@ describe("LOG_LEVEL at process startup", () => {
       DATABASE_URL: "postgresql://127.0.0.1:1/none",
       SUPABASE_URL: "http://127.0.0.1:1",
       SUPABASE_SERVICE_ROLE_KEY: "not-a-real-key",
+      APP_SESSION_SECRET: "not-a-real-session-secret-for-tests",
     });
     assert.deepEqual(levels, ["trace", "debug", "info", "warn"]);
   });

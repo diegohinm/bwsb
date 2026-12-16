@@ -1,6 +1,7 @@
 import { prisma } from "../../lib/prisma.js";
 import { createRandomToken, hashToken } from "./token.service.js";
 import { DEFAULT_AVATAR_URL } from "../../config/branding.js";
+import { SESSION_TTL_MS } from "../../config/sessionCookie.js";
 
 /**
  * Session lifecycle for email-auth users.
@@ -10,7 +11,7 @@ import { DEFAULT_AVATAR_URL } from "../../config/branding.js";
  * `user_sessions`; the raw token never touches the database or the logs.
  */
 
-const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const THIRTY_DAYS_MS = SESSION_TTL_MS;
 
 /** The signed-in user shape attached to req.user and returned by /auth/me. */
 export interface AuthUser {

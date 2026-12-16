@@ -52,6 +52,11 @@ export function isWorkerJobScheduled(name: WorkerJobName): boolean {
   }
 }
 
+/** Every job the worker schedules under the current configuration. */
+export function scheduledWorkerJobs(): WorkerJobName[] {
+  return (Object.keys(WORKER_JOB_INTERVAL_SECONDS) as WorkerJobName[]).filter(isWorkerJobScheduled);
+}
+
 /**
  * How long after its last healthy run a job's output counts as stale: three
  * missed runs, never under fifteen minutes — the rule the ticker strip and

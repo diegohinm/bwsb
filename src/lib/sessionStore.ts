@@ -3,8 +3,15 @@ import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
 import pkg from "pg";
 
-import { env, isProduction } from "../config/env.js";
-import { SESSION_STORE_POOL_MAX } from "../config/databasePool.js";
+import { env } from "../config/env.js";
+import {
+  SESSION_STORE_POOL_MAX,
+  SESSION_STORE_QUERY_TIMEOUT_MS,
+} from "../config/databasePool.js";
+import {
+  LEGACY_SESSION_COOKIE_NAME,
+  sessionCookieOptions,
+} from "../config/sessionCookie.js";
 
 const { Pool } = pkg;
 
@@ -19,8 +26,6 @@ const { Pool } = pkg;
  * The cookie is HttpOnly (never readable by JS), SameSite=Lax, Secure in
  * production, and lasts 30 days. It carries only an opaque session id.
  */
-
-const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * Dedicated pool for the session store.
@@ -52,6 +57,9 @@ const sessionPool = new Pool({
   idleTimeoutMillis: 30_000,
   // Fail fast rather than queueing forever when the pooler is saturated.
   connectionTimeoutMillis: 10_000,
+  // And never wait forever on one query: the pg driver ignores Prisma's
+  // socket_timeout in DATABASE_URL.
+  query_timeout: SESSION_STORE_QUERY_TIMEOUT_MS,
 });
 
 // A pool error outside a query (the pooler dropping an idle connection) is
@@ -80,7 +88,7 @@ export async function closeSessionPool(): Promise<void> {
 const PgStore = connectPgSimple(session);
 
 export const sessionMiddleware: RequestHandler = session({
-  name: "yp_oauth.sid",
+  name: LEGACY_SESSION_COOKIE_NAME,
   secret: env.APP_SESSION_SECRET,
   store: new PgStore({
     pool: sessionPool,
@@ -90,10 +98,7 @@ export const sessionMiddleware: RequestHandler = session({
   resave: false,
   saveUninitialized: false,
   rolling: true, // refresh the 30-day window on each authenticated request
-  cookie: {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: "lax",
-    maxAge: THIRTY_DAYS_MS,
-  },
+  // httpOnly, SameSite=Lax, Secure in production, 30 days — shared with the
+  // yt_session cookie (config/sessionCookie.ts).
+  cookie: sessionCookieOptions(),
 });

@@ -1,3 +1,4 @@
+import {community} from './community/routes.js';
 // FIRST: refuse to start without DATABASE_URL / SUPABASE_* — before any import
 // below reads them while loading.
 import "./config/requireConnectionEnv.js";
@@ -9,8 +10,11 @@ import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 
-import { env, isProduction, isRedditOAuthConfigured } from "./config/env.js";
+import { env, isRedditOAuthConfigured } from "./config/env.js";
 import { corsOptions } from "./config/cors.js";
+import { helmetOptions } from "./config/securityHeaders.js";
+import { trustProxy } from "./config/trustProxy.js";
+import { noStore } from "./middleware/noStore.js";
 import { BRANDING } from "./config/branding.js";
 import { describeBuildInfo } from "./lib/buildInfo.js";
 import { SERVICE_ROLE, providerCallsAllowed } from "./config/serviceRole.js";
@@ -71,21 +75,20 @@ import { requestLogging } from "./middleware/requestLogging.js";
  */
 const app = express();
 
-// Behind a proxy/load balancer in production so that Secure cookies work and
-// the client IP is trusted.
-if (isProduction) {
-  app.set("trust proxy", 1);
-}
+// Behind Render's proxy in production: trust exactly that hop (never `true`) so
+// Secure cookies work and req.ip — the rate-limit key — is the real client.
+// See config/trustProxy.ts.
+app.set("trust proxy", trustProxy);
 
 // Request ID + JSON access log, FIRST so that every request is logged and
 // correlated — including those rejected by CORS, session or auth middleware.
 // Never logs headers, cookies, query strings or bodies (see the module).
 app.use(requestLogging());
 
-// Security headers.
-app.use(helmet());
+// Security headers (helmet defaults + a CSP for a JSON API).
+app.use(helmet(helmetOptions));
 
-// Allow the frontend origin only, and permit cookies to be sent with requests.
+// Allow the frontend origin only, and permit cookies for that origin only.
 app.use(cors(corsOptions));
 
 // Body parsing.
@@ -109,7 +112,7 @@ app.use(versionRouter);
 // Root-mounted: the worker asks for /internal/runtime-config, authenticated by
 // the shared worker secret. Public config is mounted under /api below.
 app.use(internalRuntimeConfigRouter);
-app.use("/auth", authRouter);
+app.use("/auth", noStore, authRouter);
 app.use("/api", runtimeConfigRouter);
 app.use("/api", tickersRouter);
 app.use("/api", trendsRouter);
@@ -129,6 +132,7 @@ app.use("/api", wsbRouter);
 // inside the router.
 // Mounted BEFORE arenaRouter: the Arena leaderboard is the prediction
 // contest now, and the ticker tables it kept are the only thing left behind.
+app.use("/api/community",noStore,community);
 app.use("/api", yoloArenaRouter);
 app.use("/api", arenaRouter);
 // Public earnings calendar (read-only, no auth). /calendar/me/earnings and the

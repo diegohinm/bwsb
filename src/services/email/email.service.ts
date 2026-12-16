@@ -6,6 +6,7 @@ import {
   getSmtpConfig,
   isSmtpConfigured,
   useConsoleEmailMode,
+  type SmtpConfig,
 } from "../../config/smtp.js";
 import { recordDevEmail } from "./devOutbox.js";
 import { EmailDeliveryError, smtpErrorDetails } from "./EmailDeliveryError.js";
@@ -29,16 +30,36 @@ import { EmailDeliveryError, smtpErrorDetails } from "./EmailDeliveryError.js";
 
 let transporter: Transporter | null = null;
 
+/**
+ * Bounds for one SMTP exchange. A send runs on the user's sign-up / reset
+ * request, and nodemailer's own defaults (2 min to connect, 10 min of socket
+ * inactivity) would hold that request open far past any client's patience.
+ * Not retried: a send is not idempotent — the user can ask for another link.
+ */
+export const SMTP_TIMEOUTS = {
+  connectionTimeout: 10_000,
+  greetingTimeout: 10_000,
+  socketTimeout: 20_000,
+} as const;
+
+/** Transport options for a configuration — the password stays in `auth`. */
+export function smtpTransportOptions(
+  config: SmtpConfig,
+  timeouts: { connectionTimeout: number; greetingTimeout: number; socketTimeout: number } = SMTP_TIMEOUTS,
+) {
+  return {
+    host: config.host,
+    port: config.port,
+    secure: config.secure,
+    auth: { user: config.user, pass: config.password },
+    ...timeouts,
+  };
+}
+
 /** The process-wide transporter. Throws a configuration error if unusable. */
 export function getTransporter(): Transporter {
   if (!transporter) {
-    const config = getSmtpConfig();
-    transporter = nodemailer.createTransport({
-      host: config.host,
-      port: config.port,
-      secure: config.secure,
-      auth: { user: config.user, pass: config.password },
-    });
+    transporter = nodemailer.createTransport(smtpTransportOptions(getSmtpConfig()));
   }
   return transporter;
 }

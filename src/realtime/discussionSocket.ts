@@ -82,7 +82,10 @@ function attachTicker(socket: Live, raw: string | null, globalScope = false): vo
 }
 
 export function attachDiscussionSocket(server: Server): WebSocketServer {
-  const wss = new WebSocketServer({ server, path: PATH });
+  // The only client message is a small `subscribe` frame; ws's default 100 MiB
+  // per-message ceiling would let any anonymous client make the API buffer
+  // (and JSON.parse) arbitrarily large payloads.
+  const wss = new WebSocketServer({ server, path: PATH, maxPayload: 4 * 1024 });
 
   wss.on("connection", (raw, request) => {
     const socket = raw as Live;

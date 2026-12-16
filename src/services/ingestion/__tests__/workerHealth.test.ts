@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   WORKER_JOB_INTERVAL_SECONDS,
   jobStaleAfterSeconds,
+  scheduledWorkerJobs,
 } from "../../../config/workerSchedule.js";
 import { WORKER_SILENT_AFTER_SECONDS, assessWorkerHealth } from "../workerHealth.js";
 
@@ -98,6 +99,77 @@ describe("assessWorkerHealth", () => {
     assert.equal(retired?.stale, null);
     assert.equal(retired?.staleAfterSeconds, null);
     assert.equal(health.status, "ok", "an unknown job must not degrade the verdict");
+  });
+});
+
+describe("assessWorkerHealth with the expected job list", () => {
+  it("reports a scheduled job that never recorded a run as missing and stale", () => {
+    const health = assessWorkerHealth({
+      now: NOW,
+      latestRuns: [{ jobName: "refreshMarketPulse", status: "success", finishedAt: ago(30) }],
+      lastSuccessByJob: new Map([["refreshMarketPulse", ago(30)]]),
+      expectedJobs: ["refreshMarketPulse", "refreshTickerStrip"],
+    });
+    assert.deepEqual(health.missingJobs, ["refreshTickerStrip"]);
+    assert.deepEqual(health.staleJobs, ["refreshTickerStrip"]);
+    assert.equal(health.status, "degraded");
+    const strip = health.jobs.find((j) => j.jobName === "refreshTickerStrip");
+    assert.equal(strip?.stale, true);
+    assert.equal(strip?.lastSuccessAt, null);
+    assert.equal(
+      strip?.staleAfterSeconds,
+      jobStaleAfterSeconds(WORKER_JOB_INTERVAL_SECONDS.refreshTickerStrip),
+    );
+  });
+
+  it("is ok when every expected job has reported fresh output", () => {
+    const health = assessWorkerHealth({
+      now: NOW,
+      latestRuns: [
+        { jobName: "refreshMarketPulse", status: "success", finishedAt: ago(30) },
+        { jobName: "refreshTickerStrip", status: "success", finishedAt: ago(40) },
+      ],
+      lastSuccessByJob: new Map([
+        ["refreshMarketPulse", ago(30)],
+        ["refreshTickerStrip", ago(40)],
+      ]),
+      expectedJobs: ["refreshMarketPulse", "refreshTickerStrip"],
+    });
+    assert.deepEqual(health.missingJobs, []);
+    assert.equal(health.status, "ok");
+  });
+
+  it("ignores expected names that are not scheduled jobs", () => {
+    const health = assessWorkerHealth({
+      now: NOW,
+      latestRuns: [{ jobName: "refreshMarketPulse", status: "success", finishedAt: ago(30) }],
+      lastSuccessByJob: new Map([["refreshMarketPulse", ago(30)]]),
+      expectedJobs: ["refreshMarketPulse", "someRetiredJob"],
+    });
+    assert.deepEqual(health.missingJobs, []);
+    assert.equal(health.status, "ok");
+  });
+
+  it("stays unknown, without a missing list, when the worker never reported", () => {
+    const health = assessWorkerHealth({
+      now: NOW,
+      latestRuns: [],
+      lastSuccessByJob: new Map(),
+      expectedJobs: ["refreshMarketPulse", "refreshTickerStrip"],
+    });
+    assert.equal(health.status, "unknown");
+    assert.deepEqual(health.missingJobs, []);
+  });
+
+  it("is fed every job the worker schedules", () => {
+    const scheduled: string[] = scheduledWorkerJobs();
+    // Jobs that are scheduled under every configuration must always be expected.
+    for (const job of ["refreshMarketQuotes", "refreshMarketPulse", "syncWsbBanbets"]) {
+      assert.ok(scheduled.includes(job), `${job} must be an expected job`);
+    }
+    for (const job of scheduled) {
+      assert.ok(job in WORKER_JOB_INTERVAL_SECONDS);
+    }
   });
 });
 

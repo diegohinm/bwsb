@@ -48,7 +48,7 @@ const recorder = () => {
   return { rows, record };
 };
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe("exclusive jobs across worker instances", () => {
   it("never runs the same job on two instances at once", async () => {

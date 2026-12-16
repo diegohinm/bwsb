@@ -8,6 +8,7 @@ import {
   readRecentErrors,
 } from "../../repositories/workerRuns.repository.js";
 import { assessWorkerHealth } from "../ingestion/workerHealth.js";
+import { scheduledWorkerJobs } from "../../config/workerSchedule.js";
 import { readLatestPulseMeta } from "../../repositories/socialSnapshots.repository.js";
 import { getSocialDataProvider } from "./socialDataProvider.factory.js";
 import {
@@ -121,7 +122,12 @@ export async function getIngestionStatus() {
     readRecentErrors(5),
     readLastSuccessPerJob(),
   ]);
-  const health = assessWorkerHealth({ latestRuns, lastSuccessByJob, now: new Date() });
+  const health = assessWorkerHealth({
+    latestRuns,
+    lastSuccessByJob,
+    now: new Date(),
+    expectedJobs: scheduledWorkerJobs(),
+  });
   const freshnessByJob = new Map(health.jobs.map((j) => [j.jobName, j]));
 
   const [marketSuccesses, socialSuccesses, pulseMetas] = await Promise.all([
@@ -150,6 +156,8 @@ export async function getIngestionStatus() {
       silentForSeconds: health.silentForSeconds,
       staleJobs: health.staleJobs,
       failingJobs: health.failingJobs,
+      // Scheduled jobs that never recorded a run (also listed as stale).
+      missingJobs: health.missingJobs,
       // The worker is "seen" if any job ever reported in.
       lastRunAt: newest(latestRuns.map((r) => r.finishedAt)),
       lastMarketSuccessAt: lastMarketSuccess,
@@ -164,7 +172,19 @@ export async function getIngestionStatus() {
         lastSuccessAt: freshnessByJob.get(r.jobName)?.lastSuccessAt ?? null,
         staleAfterSeconds: freshnessByJob.get(r.jobName)?.staleAfterSeconds ?? null,
         stale: freshnessByJob.get(r.jobName)?.stale ?? null,
-      })),
+      })).concat(
+        health.missingJobs.map((jobName) => ({
+          jobName,
+          status: "never_ran",
+          finishedAt: null,
+          durationMs: null,
+          errorMessage: null,
+          metadata: null,
+          lastSuccessAt: null,
+          staleAfterSeconds: freshnessByJob.get(jobName)?.staleAfterSeconds ?? null,
+          stale: true,
+        })),
+      ),
       recentErrors: recentErrors.map((r) => ({
         jobName: r.jobName,
         finishedAt: r.finishedAt,

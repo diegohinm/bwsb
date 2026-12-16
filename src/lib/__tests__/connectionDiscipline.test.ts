@@ -83,6 +83,8 @@ describe("the pg session pool", () => {
     assert.ok(store, "lib/sessionStore.ts not found");
     assert.match(store.text, /max:\s*SESSION_POOL_MAX/, "the pool must set an explicit max");
     assert.match(store.text, /idleTimeoutMillis/, "idle sessions must be released");
+    assert.match(store.text, /connectionTimeoutMillis/, "waiting for the slot must be bounded");
+    assert.match(store.text, /query_timeout/, "each session query must be bounded");
   });
 
   it("is closed during shutdown", () => {

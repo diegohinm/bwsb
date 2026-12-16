@@ -9,17 +9,21 @@ Supabase Postgres, Docker Compose locally.
 | Endpoint | Question | Touches | Use as |
 |---|---|---|---|
 | `GET /health` | is the process serving HTTP? | nothing | liveness / Render `healthCheckPath` / compose healthcheck |
-| `GET /health/ready` | can the API reach its database? | one `SELECT 1`, **3s timeout**, result cached 5s, concurrent probes share one query | deploy smoke test, routing — never a restart probe |
-| `GET /health/metrics` | this process's counters | memory | diagnostics |
-| `GET /api/ingestion/status` | is the worker alive, is each feed fresh? | `worker_runs` and snapshot timestamps (about a dozen small indexed reads) | worker health — the worker has no port |
+| `GET /health/ready` | can the API reach its database? | one `SELECT 1`, **3s timeout** enforced in Postgres too (`SET LOCAL statement_timeout`, Prisma `maxWait`/`timeout`), result cached 5s, concurrent probes share one query, and **no new query while a timed-out one has not settled** (at most one pool connection, ever) | deploy smoke test, routing — never a restart probe |
+| `GET /health/metrics` | this process's counters | memory | diagnostics — admin-only in production (`x-admin-secret` or an `ADMIN_EMAILS` session), see SECURITY.md |
+| `GET /api/ingestion/status` | is the worker alive, is each feed fresh? | `worker_runs` and snapshot timestamps (about a dozen small indexed reads), **result shared for 10s**, concurrent callers share one read | worker health — the worker has no port |
 
 `/api/ingestion/status` → `worker`:
 
-- `status`: `ok` · `degraded` (a job is stale or its last run failed) · `down`
-  (no job reported for 15 min) · `unknown` (no run ever recorded);
-- `staleJobs`, `failingJobs`, `silentForSeconds`;
+- `status`: `ok` · `degraded` (a job is stale, missing, or its last run failed)
+  · `down` (no job reported for 15 min) · `unknown` (no run ever recorded);
+- `staleJobs`, `failingJobs`, `missingJobs`, `silentForSeconds`;
 - per job: latest `status`/`finishedAt`/`errorMessage`, plus `lastSuccessAt`,
   `staleAfterSeconds` and `stale`.
+- `missingJobs`: jobs the schedule says should run but that have **never**
+  written a `worker_runs` row (listed in `jobs` with `status: "never_ran"`
+  and in `staleJobs`). Without this, a job that never ran was simply absent.
+  Only judged once the worker has reported at least one run.
 
 A job is **stale** when its last healthy run (`success`,
 `success_without_change`, `skipped_market_closed`) is older than
@@ -70,7 +74,9 @@ Rules:
   Render host — more than the whole pooler.
 - One `PrismaClient` per process (`src/lib/prisma.ts`; enforced by
   `connectionDiscipline.test.ts`). The session store's `pg` pool is the only other
-  pool, capped at 1.
+  pool, capped at 1, with `connectionTimeoutMillis` 10s and `query_timeout` 10s
+  (`SESSION_STORE_QUERY_TIMEOUT_MS`) — the pg driver ignores Prisma's URL
+  parameters, so these are set in code.
 - Session pooler, not direct: `db.<ref>.supabase.co` is IPv6-only (Render and
   GitHub runners are IPv4). The transaction pooler (6543) would need
   `pgbouncer=true` and breaks `prisma migrate`; it is not used.
@@ -88,7 +94,7 @@ deadline exits 1 if any step hangs, inside the platform's grace period (Render
 | Process | Stop taking work | Drain | Deadline | Grace |
 |---|---|---|---|---|
 | api | close the HTTP server and WebSockets, stop the discussion source | 10s for in-flight requests, then SSE/WebSocket/keep-alive connections are cut | 15s | compose 20s, Render 30s |
-| worker | stop every job timer | 15s for in-flight jobs | 25s | compose 30s, Render 30s |
+| worker | stop every job timer and the runtime-config refresh | 15s for in-flight jobs | 25s | compose 30s, Render 30s |
 | reddit-worker (compose only) | stop the paced loop | in-flight request (≤30s timeout) | 40s | compose 45s |
 
 Work abandoned at the deadline is safe: job writes are idempotent upserts or
@@ -136,7 +142,10 @@ refused it). A 4xx is never retried.
 | Ticker catalog download | `TICKER_CATALOG_REQUEST_TIMEOUT_MS` | none (next daily run) |
 | Worker → API runtime config / realtime events | 10s / 5s | none |
 | Google / Reddit OAuth (in a user's sign-in request) | 10s | none |
+| Supabase Storage (avatar upload/delete, in a user's request) | 15s per request (`SUPABASE_REQUEST_TIMEOUT_MS`, `lib/supabaseAdmin.ts`) | none (an upload is not idempotent) |
+| SMTP (verification / reset mail, in a user's request) | connect 10s, greeting 10s, socket idle 20s (`SMTP_TIMEOUTS`) | none (a send is not idempotent) |
 | Database | see the pool table above | `withDbRetry` for worker boot steps only (transient codes, backoff + jitter) |
+| Session store (`pg`) | wait for a connection 10s, one query 10s | none |
 
 ## Provider failures
 

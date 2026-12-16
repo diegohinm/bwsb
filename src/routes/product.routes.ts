@@ -1,6 +1,7 @@
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { requireAdmin } from "../middleware/requireAdmin.js";
 import { portfolioRepository } from "../repositories/portfolio.repository.js";
 import { getDemoPortfolio } from "../services/portfolio/portfolio.service.js";
 import { researchService } from "../services/research/researchReport.service.js";
@@ -31,6 +32,13 @@ productRouter.get(
     return ok(res, { day: null, summary: recap.body, highlights: [] });
   }),
 );
+
+/**
+ * Webhook subscriptions of the DEMO account — ADMIN ONLY (x-admin-secret, fails
+ * closed). Target URLs often embed a token, and anonymous writes would let any
+ * visitor point the demo account's webhooks at an arbitrary URL.
+ */
+productRouter.use("/webhooks", requireAdmin);
 
 /** GET /api/webhooks — demo user's webhook subscriptions. */
 productRouter.get(

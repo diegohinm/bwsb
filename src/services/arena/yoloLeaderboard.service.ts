@@ -1,3 +1,4 @@
+import { identities } from '../../community/profiles.js';
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../lib/prisma.js";
@@ -65,6 +66,7 @@ export interface LeaderboardRow {
    */
   rank: number | null;
   /** Display handle: a Reddit username for banbets, a YOLOPulse name for ours. */
+  avatar?: string | null;
   handle: string;
   /**
    * The key for looking this user's history up, which is their PUBLIC handle —
@@ -135,6 +137,7 @@ export interface LeaderboardResult {
 
 interface AggregateRow {
   user_key: string;
+  avatar?: string | null;
   handle: string | null;
   bets: bigint;
   wins: bigint;
@@ -171,7 +174,8 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
     return Prisma.sql`
       SELECT
         b.user_id::text AS user_key,
-        COALESCE(NULLIF(u.display_name, ''), 'Trader ' || left(b.user_id::text, 6)) AS handle,
+        NULL::text AS avatar, CASE WHEN p.blocked THEN 'Trader'
+          ELSE COALESCE(NULLIF(u.display_name, ''), 'Trader ' || left(p.public_id::text, 6)) END AS handle,
         count(*)::bigint AS bets,
         count(*) FILTER (WHERE b.status = 'won')::bigint AS wins,
         count(*) FILTER (WHERE b.status = 'lost')::bigint AS losses,
@@ -192,9 +196,10 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
         (array_agg(b.scoring_version ORDER BY b.resolved_at DESC))[1] AS scoring_version
       FROM yolo_bets b
       LEFT JOIN app_users u ON u.id = b.user_id
+      LEFT JOIN community_profiles p ON p.user_id = b.user_id
       WHERE ${windowClause}
         AND b.status IN ('won','lost')
-      GROUP BY b.user_id, u.display_name`;
+      GROUP BY b.user_id, u.display_name,p.public_id,p.blocked`;
   }
 
   // BANBETS. Only `confirmed` rows count: a bare !banbet comment is a
@@ -300,6 +305,7 @@ export async function readYoloLeaderboard(params: {
       userKey: r.user_key,
       // No handle means no public identity to show. "Anonymous trader" is the
       // truthful label; the alternative was a slice of the author hash.
+      avatar: r.avatar ?? null,
       handle: r.handle?.trim() || "Anonymous trader",
       profileKey: r.handle?.trim() || null,
       bets,
@@ -454,6 +460,7 @@ export async function readYoloLeaderboard(params: {
     window.end,
   );
 
+  const profiles=await identities(type==="yolopulse"?visible.map(v=>v.userKey):[]);
   const rowsOut: LeaderboardRow[] = visible.map((v) => {
     const streak = streaks.get(v.userKey);
     return {
@@ -461,7 +468,9 @@ export async function readYoloLeaderboard(params: {
       // still reads as first place at a glance. And this is the SCORE rank,
       // computed before any column sort, so it never moves with the view.
       rank: v.officialRank,
-      handle: v.handle,
+      avatar: v.avatar,
+      identity:profiles.get(v.userKey),
+      handle: profiles.get(v.userKey)?.handle??v.handle,
       profileKey: v.profileKey,
       bets: v.bets,
       wins: v.wins,

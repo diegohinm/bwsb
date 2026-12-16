@@ -1,0 +1,56 @@
+import { attach } from "../../community/profiles.js";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../../lib/prisma.js";
+import type { Request } from "express";
+
+export function offset(page: unknown) {
+  return (Math.min(100000, Math.max(1, Math.floor(Number(page) || 1))) - 1) * 25;
+}
+
+export async function predictions(req: Request) {
+  const q = req.query;
+  const filters: Prisma.Sql[] = [Prisma.sql`true`];
+  if (q.type === "banbet" || q.type === "yolopulse") filters.push(Prisma.sql`source=${q.type}`);
+  if (q.mine === "1") filters.push(Prisma.sql`owner=${req.user!.id}::uuid`);
+  if (typeof q.tournament === "string")
+    filters.push(
+      Prisma.sql`source='yolopulse' AND id IN (SELECT id FROM championship_bets WHERE championship_id::text=${q.tournament})`,
+    );
+  if (typeof q.status === "string" && q.status) filters.push(Prisma.sql`status=${q.status}`);
+  if (typeof q.ticker === "string" && q.ticker)
+    filters.push(Prisma.sql`ticker=${q.ticker.trim().toUpperCase()}`);
+  if (q.direction === "Bullish") filters.push(Prisma.sql`move>0`);
+  if (q.direction === "Bearish") filters.push(Prisma.sql`move<0`);
+  if (q.min && Number.isFinite(Number(q.min))) filters.push(Prisma.sql`abs(move)>=${Number(q.min)}`);
+  for (const key of ["from", "to"] as const) {
+    const date = new Date(String(q[key]));
+    if (Number.isFinite(date.getTime()))
+      filters.push(
+        key === "from"
+          ? Prisma.sql`created>=${date}`
+          : Prisma.sql`created<${new Date(date.getTime() + 86400000)}`,
+      );
+  }
+  const top = q.sort === "top";
+  if (top) filters.push(Prisma.sql`score>0 AND status IN ('won','lost')`);
+  return attach(
+    await prisma.$queryRaw<{ owner: string | null; handle: string }[]>`
+ WITH bets AS (
+ SELECT b.id,'yolopulse' AS source,b.user_id AS owner,
+ 'Trader'::text AS handle,NULL::text AS avatar,
+ b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated
+ FROM yolo_bets b JOIN app_users u ON u.id=b.user_id
+ UNION ALL
+ SELECT id,'banbet',NULL,coalesce(display_username,'Anonymous'),NULL,ticker,entry_price,target_price,
+ CASE WHEN status='open' THEN 'active' WHEN status='awaiting_outcome' THEN 'pending' ELSE status END,created_at,expires_at,score_delta,
+ CASE WHEN reddit_post_id IS NOT NULL AND reddit_comment_id IS NOT NULL THEN
+ 'https://www.reddit.com/r/wallstreetbets/comments/'||replace(reddit_post_id,'t3_','')||'/_/'||replace(reddit_comment_id,'t1_','')||'/'
+ WHEN source_url LIKE '/r/%' THEN 'https://www.reddit.com'||source_url ELSE source_url END,resolved_at,scoring_version,duration_seconds,created_at_estimated
+ FROM wsb_banbets WHERE confirmation='confirmed' AND NOT is_mock
+ ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
+ SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated
+ FROM moves WHERE ${Prisma.join(filters, " AND ")}
+ ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} created DESC,id,source
+ LIMIT ${q.preview === "1" ? 5 : 26} OFFSET ${offset(q.page)}`,
+  );
+}

@@ -1,6 +1,7 @@
 import { Router } from "express";
 
 import { ok, asyncHandler } from "../lib/response.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import { tickersRepository } from "../repositories/tickers.repository.js";
 import { postsRepository } from "../repositories/posts.repository.js";
 import { searchCatalog } from "../config/tickerCatalog.js";
@@ -8,6 +9,11 @@ import { TRACKED_SUBREDDITS } from "../services/social/subreddits.js";
 import type { Ticker } from "../types/domain.js";
 
 export const searchRouter = Router();
+
+// Each search runs ILIKE scans over tickers (and, for /search, posts). The
+// ceiling is per IP and far above search-as-you-type, which sends a handful of
+// requests per query.
+const searchLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, key: "search" });
 
 /**
  * Merge DB ticker results with the centralized catalog so well-known symbols
@@ -56,6 +62,7 @@ function resolveSubreddits(term: string, limit = 5) {
  */
 searchRouter.get(
   "/search/tickers",
+  searchLimiter,
   asyncHandler(async (req, res) => {
     const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
 
@@ -78,6 +85,7 @@ searchRouter.get(
  */
 searchRouter.get(
   "/search",
+  searchLimiter,
   asyncHandler(async (req, res) => {
     const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
 
