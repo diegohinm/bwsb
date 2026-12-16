@@ -25,6 +25,7 @@ import { PUBLIC_DELAY_MINUTES, publicPriceCutoff } from "../arena/arenaPeriods.j
  */
 
 export type PortfolioSummary = {
+  performanceHistory?: { at: number; percent: number }[];
   startingCash: number;
   cashBalance: number;
   positionsMarketValue: number;
@@ -136,6 +137,26 @@ async function equityAsOf(accountId: string, at: Date): Promise<number | null> {
 const pctChange = (from: number, delta: number): number | null =>
   from > 0 ? Math.round((delta / from) * 10000) / 100 : null;
 
+// The virtual account has a fixed opening balance. Use the same basis and
+// rounding as total P/L. Never chart positions marked at cost.
+async function performanceHistory(userId: string, accountId: string, startingCash: number, now: Date) {
+  if (startingCash <= 0) return [];
+  const rows = await prisma.virtualEquitySnapshots.findMany({
+    where: {
+      userId, virtualAccountId: accountId, isStale: false,
+      calculatedAt: { gte: new Date(now.getTime() - 30 * 86400000), lte: now },
+    },
+    select: { calculatedAt: true, equityValue: true },
+    orderBy: { calculatedAt: "desc" },
+    take: 60,
+  });
+  return rows.reverse().flatMap((row) => {
+    const equity = num(row.equityValue);
+    const percent = equity === null ? null : pctChange(startingCash, round(equity - startingCash));
+    return percent === null ? [] : [{ at: row.calculatedAt.getTime(), percent }];
+  });
+}
+
 /**
  * Build the summary for one user. Reads only; never calls a provider.
  *
@@ -146,6 +167,7 @@ const pctChange = (from: number, delta: number): number | null =>
 export async function getPortfolioSummary(
   userId: string,
   now: Date = new Date(),
+  includeHistory = false,
 ): Promise<PortfolioSummary> {
   const account = await ensureAccount(userId);
 
@@ -200,10 +222,11 @@ export async function getPortfolioSummary(
 
   const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  const [dayBaseline, monthBaseline, arenaRank] = await Promise.all([
+  const [dayBaseline, monthBaseline, arenaRank, history] = await Promise.all([
     equityAsOf(account.id, dayStart),
     equityAsOf(account.id, monthStart),
     arenaRankOf(userId),
+    includeHistory ? performanceHistory(userId, account.id, startingCash, now) : undefined,
   ]);
 
   const dayPnL = dayBaseline === null ? null : round(equityValue - dayBaseline);
@@ -211,6 +234,7 @@ export async function getPortfolioSummary(
   const totalPnL = round(equityValue - startingCash);
 
   return {
+    ...(history && history.length >= 2 ? { performanceHistory: history } : {}),
     startingCash,
     cashBalance,
     positionsMarketValue,

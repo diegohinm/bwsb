@@ -1,12 +1,22 @@
-import { Router } from "express";
+import { readSocialItems } from "../repositories/socialSnapshots.repository.js";
+import { lastCalculationFailed } from "../repositories/workerRuns.repository.js";
+import { Router, type Response } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
-import { getDashboardTickerStrip } from "../services/dashboard/tickerStrip.service.js";
+import { getDashboardTickerStrip, type TickerStripResponse } from "../services/dashboard/tickerStrip.service.js";
 import { getDashboardMarketPulse } from "../services/dashboard/marketPulse.service.js";
 import { getDashboardTrendingTickers } from "../services/dashboard/trendingTickers.service.js";
 import { isPulseTimeframe, PULSE_TIMEFRAMES } from "../services/social/index.js";
 
 export const dashboardRouter = Router();
+
+async function sendRanking(res: Response, result: TickerStripResponse) {
+  if (await lastCalculationFailed("refreshTickerStrip", result.meta.snapshotAt)) {
+    if (!result.data.length) return fail(res, "Ranking calculation failed", 503);
+    return ok(res, { ...result, meta: { ...result.meta, refreshFailed: true } });
+  }
+  return ok(res, result);
+}
 
 const DEFAULT_LIMIT = 12;
 const MAX_LIMIT = 30;
@@ -47,7 +57,7 @@ dashboardRouter.get(
       : DEFAULT_LIMIT;
 
     const result = await getDashboardTickerStrip({ timeframe: rawTimeframe, limit });
-    return ok(res, result);
+    return sendRanking(res, result);
   }),
 );
 
@@ -84,7 +94,7 @@ dashboardRouter.get(
       : TRENDING_DEFAULT_LIMIT;
 
     const result = await getDashboardTrendingTickers({ timeframe: rawTimeframe, limit });
-    return ok(res, result);
+    return sendRanking(res, result);
   }),
 );
 
@@ -114,6 +124,36 @@ dashboardRouter.get(
     }
 
     const result = await getDashboardMarketPulse({ timeframe: rawTimeframe });
+    if (await lastCalculationFailed("refreshMarketPulse", result.snapshotAt)) {
+      if (!result.snapshotAt) return fail(res, "Pulse calculation failed", 503);
+      return ok(res, { ...result, refreshFailed: true });
+    }
     return ok(res, result);
+  }),
+);
+
+// The general social feed can return demo posts on a cold database. Here only
+// expose public excerpts from items carrying a stored ticker association.
+dashboardRouter.get(
+  "/dashboard/top-mentions/:symbol",
+  asyncHandler(async (req, res) => {
+    const ticker = req.params.symbol.toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9.\-^]{0,14}$/.test(ticker)) return fail(res, "Invalid symbol", 400);
+    const now = Date.now();
+    const items = await readSocialItems({
+      ticker, sinceIso: new Date(now - 86_400_000).toISOString(), limit: 200,
+    });
+    const mentions = items
+      .filter(item => item.provider !== "mock" && Date.parse(item.createdAt) <= now)
+      .map(item => ({
+        subreddit: item.subreddit,
+        excerpt: (item.title?.trim() || item.text?.trim() || "").slice(0, 200),
+        score: item.score ?? null,
+        url: item.url && /^https:\/\/(?:[\w-]+\.)?reddit\.com\/r\//i.test(item.url) ? item.url : null,
+      }))
+      .filter(item => item.excerpt && !/^\[(deleted|removed)\]$/i.test(item.excerpt))
+      .sort((a,b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))
+      .slice(0, 2);
+    return ok(res, mentions);
   }),
 );

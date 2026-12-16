@@ -14,6 +14,7 @@ import {
 } from "../services/reddit/redditSyncPlan.js";
 import {
   commentIntervalMs,
+  checkSyncAttempts,
   logSync,
   runSync,
   runSyncUntilCurrent,
@@ -210,6 +211,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   let duplicates = 0;
   let estimatedCostUsd = 0;
   let threadsSynced = 0;
+  let failures = 0;
   let lagSeconds: number | null = null;
   const touchedThreads: string[] = [];
   const sources: string[] = [];
@@ -276,7 +278,8 @@ export async function syncRedditComments(): Promise<JobMetadata> {
         rowsReceived += result.rowsReceived;
         newItems += result.newItems;
         duplicates += result.duplicates;
-        threadsSynced += 1;
+        if (result.error) failures += 1;
+        else threadsSynced += 1;
         if (result.storedComments > 0) storedAny = true;
       }
 
@@ -344,7 +347,8 @@ export async function syncRedditComments(): Promise<JobMetadata> {
       newItems += result.newItems;
       duplicates += result.duplicates;
       estimatedCostUsd += result.estimatedCostUsd;
-      threadsSynced += 1;
+      if (result.error) failures += 1;
+      else threadsSynced += 1;
       if (result.storedComments > 0) touchedThreads.push(target.threadId);
     }
   }
@@ -360,6 +364,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
 
   const quiet = newItems === 0;
   return {
+    ...checkSyncAttempts("COMMENTS", threadsSynced + failures, failures),
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,

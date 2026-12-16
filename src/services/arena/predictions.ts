@@ -16,7 +16,12 @@ export async function predictions(req: Request) {
     filters.push(
       Prisma.sql`source='yolopulse' AND id IN (SELECT id FROM championship_bets WHERE championship_id::text=${q.tournament})`,
     );
-  if (typeof q.status === "string" && q.status) filters.push(Prisma.sql`status=${q.status}`);
+  if (typeof q.status === "string" && q.status)
+    filters.push(
+      q.status === "expired"
+        ? Prisma.sql`status IN ('expired','unresolved')`
+        : Prisma.sql`status=${q.status}`,
+    );
   if (typeof q.ticker === "string" && q.ticker)
     filters.push(Prisma.sql`ticker=${q.ticker.trim().toUpperCase()}`);
   if (q.direction === "Bullish") filters.push(Prisma.sql`move>0`);
@@ -41,14 +46,22 @@ export async function predictions(req: Request) {
  b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated
  FROM yolo_bets b JOIN app_users u ON u.id=b.user_id
  UNION ALL
- SELECT id,'banbet',NULL,coalesce(display_username,'Anonymous'),NULL,ticker,entry_price,target_price,
- CASE WHEN status='open' THEN 'active' WHEN status='awaiting_outcome' THEN 'pending' ELSE status END,created_at,expires_at,score_delta,
+ SELECT b.id,'banbet',a.user_id,
+ CASE WHEN lower(trim(display_username)) IN ('','[deleted]','[removed]') OR display_username IS NULL
+ THEN 'Reddit user' ELSE trim(display_username) END,NULL,ticker,entry_price,target_price,
+ CASE WHEN status='expired' AND outcome_comment_id IS NOT NULL THEN 'expired'
+ WHEN status IN ('open','awaiting_outcome','pending','expired') AND expires_at<=now() THEN 'unresolved'
+ WHEN status='open' THEN 'active' WHEN status='awaiting_outcome' THEN 'pending' ELSE status END,b.created_at,expires_at,CASE WHEN status IN ('won','lost') THEN score_delta END,
  CASE WHEN reddit_post_id IS NOT NULL AND reddit_comment_id IS NOT NULL THEN
  'https://www.reddit.com/r/wallstreetbets/comments/'||replace(reddit_post_id,'t3_','')||'/_/'||replace(reddit_comment_id,'t1_','')||'/'
  WHEN source_url LIKE '/r/%' THEN 'https://www.reddit.com'||source_url ELSE source_url END,resolved_at,scoring_version,duration_seconds,created_at_estimated
- FROM wsb_banbets WHERE confirmation='confirmed' AND NOT is_mock
+ FROM wsb_banbets b LEFT JOIN reddit_accounts a
+ ON a.verification_status='verified' AND a.reddit_username_normalized=lower(trim(b.display_username))
+ AND (b.app_user_id IS NULL OR b.app_user_id=a.user_id)
+ WHERE confirmation='confirmed' AND NOT is_mock
  ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
- SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated
+ SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated,
+ CASE WHEN source='banbet' AND owner IS NOT NULL THEN handle END AS "redditAuthor"
  FROM moves WHERE ${Prisma.join(filters, " AND ")}
  ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} created DESC,id,source
  LIMIT ${q.preview === "1" ? 5 : 26} OFFSET ${offset(q.page)}`,

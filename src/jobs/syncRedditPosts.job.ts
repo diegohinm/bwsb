@@ -10,6 +10,7 @@ import { getUsMarketSessionStatus } from "../services/market/usMarketCalendar.js
 import { formatUsd } from "../services/reddit/mindcaseBudget.service.js";
 import { boundsForArchive, boundsForPosts } from "../services/reddit/redditSyncPlan.js";
 import {
+  checkSyncAttempts,
   logSync,
   postsIntervalMs,
   runSyncUntilCurrent,
@@ -72,6 +73,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   let newItems = 0;
   let duplicates = 0;
   let estimatedCostUsd = 0;
+  let attempts = 0;
   const failed: string[] = [];
   const paused: string[] = [];
   const sources: string[] = [];
@@ -124,6 +126,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
         }),
     });
 
+    attempts += pages.length;
     for (const result of pages) {
       logSync("posts", market.isRegularSessionOpen, result);
       rowsReceived += result.rowsReceived;
@@ -145,6 +148,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   // a failure — and it is the cheap outcome, which is the point.
   const quiet = newItems === 0;
   return {
+    ...checkSyncAttempts("POSTS", attempts, failed.length),
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,

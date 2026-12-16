@@ -70,6 +70,15 @@ async function cursorFor(contentType: string) {
   });
 }
 
+function delayedAfterSeconds() {
+  return Math.max(10 * env.WSB_BANBET_REFRESH_SECONDS, 30 * 60);
+}
+
+export async function banbetSync() {
+  const cursor = await cursorFor("BANBET_BOT");
+  return { syncedAt: cursor?.lastSuccessfulSyncAt ?? null, staleAfterSeconds: delayedAfterSeconds() };
+}
+
 export async function readBanbetCoverage(now: Date = new Date()): Promise<BanbetCoverage> {
   const [corpus, counts, botCursor, ingestCursor] = await Promise.all([
     prisma.$queryRaw<
@@ -141,13 +150,12 @@ export async function readBanbetCoverage(now: Date = new Date()): Promise<Banbet
    */
   const lastSync = botCursor?.lastSuccessfulSyncAt ?? null;
   const sinceSyncMs = lastSync === null ? null : now.getTime() - lastSync.getTime();
-  const intervalMs = env.WSB_BANBET_REFRESH_SECONDS * 1000;
   const ingestionStatus: IngestionStatus =
     sinceSyncMs === null
       ? "unknown"
       : sinceSyncMs > 86_400_000
         ? "stalled"
-        : sinceSyncMs > Math.max(10 * intervalMs, 30 * 60_000)
+        : sinceSyncMs > delayedAfterSeconds() * 1000
           ? "delayed"
           : "current";
 

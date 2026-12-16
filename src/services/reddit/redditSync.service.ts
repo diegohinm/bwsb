@@ -483,6 +483,16 @@ function newestOf(items: SocialPostItem[]): { at: Date | null; id: string | null
   return { at, id };
 }
 
+// A quiet page is a successful observation. A failed request says nothing
+// about activity. Throw only after all scheduled requests have been attempted
+// so one provider failure cannot prevent the rest of the cycle from running.
+export function checkSyncAttempts(stream: StreamKind, attempts: number, failures: number) {
+  if (attempts > 0 && attempts === failures) {
+    throw new Error(`Reddit ${stream}: all ${attempts} sync attempts failed. Check ingestion cursor errors.`);
+  }
+  return { attempts, failures };
+}
+
 export type SyncResult = {
   community: string;
   threadId: string;

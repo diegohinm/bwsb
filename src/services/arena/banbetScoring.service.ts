@@ -69,7 +69,7 @@ export async function scoreUnscoredBanbets(limit = 500): Promise<BanbetScoringRe
     where: {
       scoringVersion: null,
       confirmation: "confirmed",
-      status: { in: ["won", "lost", "expired"] },
+      status: { in: ["won", "lost"] },
     },
     orderBy: { createdAt: "desc" },
     take: limit,
@@ -106,8 +106,7 @@ export async function scoreUnscoredBanbets(limit = 500): Promise<BanbetScoringRe
       createdAt: bet.createdAt,
       expiresAt: bet.expiresAt,
       volatilityAtEntry: volatility,
-      // `expired` is the banbet vocabulary for "deadline passed, target never
-      // reached" — the same thing a YoloBet calls `lost`.
+      // Only a decisive verdict qualifies. An expired deadline cannot imply a loss.
       outcome: bet.status === "won" ? "won" : "lost",
     });
 

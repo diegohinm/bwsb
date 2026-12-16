@@ -1,3 +1,4 @@
+import { banbetSync } from '../services/arena/banbetCoverage.service.js';
 import { predictions } from '../services/arena/predictions.js';
 import { optionalAuth } from '../middleware/optionalAuth.js';
 import { championships } from './championships.js';
@@ -194,6 +195,10 @@ yoloArenaRouter.get(
     if(req.query.feed==="1"){
       if(req.query.mine==="1" && !req.user) return res.status(401).json({error:"Sign in required"});
       res.set("Cache-Control","private, no-store");
+      if (req.query.preview === "1" && req.query.type !== "yolopulse") {
+        const [data, sync] = await Promise.all([predictions(req), banbetSync()]);
+        return res.json({ data, sync });
+      }
       return ok(res,await predictions(req));
     }
     const type = readType(req.query.type);

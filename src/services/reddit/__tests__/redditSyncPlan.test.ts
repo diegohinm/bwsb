@@ -13,7 +13,7 @@ import {
   shouldRetire,
 } from "../redditSyncPlan.js";
 import { efficiencyOf, estimateCost, formatUsd } from "../mindcaseBudget.service.js";
-import { commentIntervalMs, postsIntervalMs } from "../redditSync.service.js";
+import { checkSyncAttempts, commentIntervalMs, postsIntervalMs } from "../redditSync.service.js";
 
 /**
  * THE COST ARITHMETIC.
@@ -219,5 +219,18 @@ describe("configured limits are conservative", () => {
     // At one sweep a minute during a 6.5h session this is the ceiling that
     // matters; the daily budget guard is the backstop behind it.
     assert.ok(worstCaseRows <= 200, `worst-case sweep is ${worstCaseRows} rows`);
+  });
+});
+
+describe("Reddit job reporting", () => {
+  it("rejects a fully failed run instead of reporting a quiet success", () => {
+    assert.throws(() => checkSyncAttempts("POSTS", 1, 1), /all 1 sync attempts failed/);
+    assert.throws(() => checkSyncAttempts("COMMENTS", 2, 2), /all 2 sync attempts failed/);
+  });
+
+  it("preserves partial progress, idle schedules and successful empty responses", () => {
+    assert.deepEqual(checkSyncAttempts("COMMENTS", 3, 1), { attempts: 3, failures: 1 });
+    assert.equal(checkSyncAttempts("POSTS", 1, 0).failures, 0);
+    assert.equal(checkSyncAttempts("COMMENTS", 0, 0).attempts, 0);
   });
 });

@@ -64,13 +64,13 @@ function ipOf(req: { ip?: string; socket: { remoteAddress?: string } }): string 
 /**
  * GET /api/me/portfolio/summary
  *
- * THE canonical portfolio figures. The sidebar, the header and the account page
+ * THE canonical portfolio figures. The header snapshot and the account page
  * all read this one response, which is what makes their numbers agree.
  */
 meAccountRouter.get(
   "/me/portfolio/summary",
   asyncHandler(async (req, res) => {
-    const summary = await getPortfolioSummary(req.user!.id);
+    const summary = await getPortfolioSummary(req.user!.id, new Date(), true);
     return ok(res, summary);
   }),
 );

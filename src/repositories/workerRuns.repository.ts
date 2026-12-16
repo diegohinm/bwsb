@@ -29,6 +29,23 @@ export type WorkerRunStatus =
   | "skipped"
   | "error";
 
+/** Expose no provider errors, job metadata or credentials to public readers. */
+export async function lastCalculationFailed(
+  jobName: "refreshMarketPulse" | "refreshTickerStrip",
+  snapshotAt: string | null,
+): Promise<boolean> {
+  const run = await prisma.workerRuns.findFirst({
+    where: {
+      jobName,
+      status: { not: "skipped" },
+      finishedAt: { not: null },
+    },
+    orderBy: { createdAt: "desc" },
+    select: { status: true, finishedAt: true },
+  });
+  return run?.status === "error" && (!snapshotAt || Number(run.finishedAt) > Date.parse(snapshotAt));
+}
+
 /** Statuses that mean "the job ran fine", used by the status endpoint. */
 export const HEALTHY_RUN_STATUSES: WorkerRunStatus[] = [
   "success",
