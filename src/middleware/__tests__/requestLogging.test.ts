@@ -14,7 +14,12 @@ import {
 } from "../../lib/logger.js";
 import { errorHandler } from "../errorHandler.js";
 import { notFound } from "../notFound.js";
-import { UNMATCHED_ROUTE, requestLogging, resolveRequestId } from "../requestLogging.js";
+import {
+  UNMATCHED_ROUTE,
+  isHealthProbe,
+  requestLogging,
+  resolveRequestId,
+} from "../requestLogging.js";
 
 /**
  * Request correlation end to end, over a real HTTP server: every line written
@@ -34,6 +39,8 @@ const linesFor = (requestId: string | null) => lines().filter((l) => l.requestId
 
 let server: Server;
 let baseUrl: string;
+/** What the stand-in /health/ready answers (200 ready, 503 not ready). */
+let readinessStatus = 200;
 const restore: Array<() => void> = [];
 
 before(async () => {
@@ -81,7 +88,10 @@ before(async () => {
     res.json({ ok: true });
   });
   app.get("/health/ready", (_req, res) => {
-    res.json({ ready: true });
+    res.status(readinessStatus).json({ ready: readinessStatus === 200 });
+  });
+  app.get("/health/metrics", (_req, res) => {
+    res.json({ uptimeSeconds: 1 });
   });
   app.use("/api", api);
   app.use(notFound);
@@ -301,9 +311,40 @@ describe("what is never logged", () => {
     assert.equal(raw.length, 0, raw.join(""));
   });
 
-  it("still logs the other health endpoints", async () => {
-    const res = await fetch(`${baseUrl}/health/ready`);
+  it("does not log the readiness probe either, ready or not", async () => {
+    try {
+      for (const status of [200, 503]) {
+        readinessStatus = status;
+        for (const path of ["/health/ready", "/health/ready/", "/health/ready?probe=render"]) {
+          for (const method of ["GET", "HEAD"]) {
+            const res = await fetch(`${baseUrl}${path}`, { method });
+            assert.equal(res.status, status, `${method} ${path}`);
+            assert.match(String(res.headers.get("x-request-id")), UUID);
+          }
+        }
+      }
+    } finally {
+      readinessStatus = 200;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(raw.length, 0, raw.join(""));
+  });
+
+  it("still logs /health/metrics, which is an operator endpoint and not a probe", async () => {
+    const res = await fetch(`${baseUrl}/health/metrics`);
     const done = await waitForCompletion(res.headers.get("x-request-id"));
-    assert.equal(done.route, "/health/ready");
+    assert.equal(done.route, "/health/metrics");
+    assert.equal(done.statusCode, 200);
+  });
+
+  it("treats only GET/HEAD on the exact probe paths as probes", () => {
+    assert.equal(isHealthProbe({ method: "GET", url: "/health" }), true);
+    assert.equal(isHealthProbe({ method: "HEAD", url: "/health/ready?x=1" }), true);
+    assert.equal(isHealthProbe({ method: "GET", url: "/health/" }), true);
+    assert.equal(isHealthProbe({ method: "POST", url: "/health" }), false);
+    assert.equal(isHealthProbe({ method: "GET", url: "/health/metrics" }), false);
+    assert.equal(isHealthProbe({ method: "GET", url: "/healthz" }), false);
+    assert.equal(isHealthProbe({ method: "GET", url: "/api/health" }), false);
+    assert.equal(isHealthProbe({ method: "GET", url: "/" }), false);
   });
 });

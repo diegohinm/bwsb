@@ -52,6 +52,16 @@ logged.
   `req.ip` is then the real client, which keys the rate limiters, and Secure
   cookies work behind TLS termination.
 
+## Database (Supabase Data API)
+
+The browser never talks to Postgres: bwsb connects as the tables' owner and
+bypasses RLS. Every `public` table has Row Level Security on with **no**
+policies, and every view is revoked from `PUBLIC`/`anon`/`authenticated`, so
+the project's Data API (anon key) reads and writes nothing. New migrations
+must keep this (prisma/README.md); `scripts/__tests__/migrations-rls.test.mjs`
+fails otherwise. `20261217120000_enable_rls_remaining_tables` closed the 16
+tables and 1 view that earlier migrations had left open.
+
 ## Rate limits (per client IP, in memory, fixed window)
 
 | Endpoint | Limit |
@@ -88,8 +98,10 @@ The discussion WebSocket accepts client frames of at most 4 KiB.
   cookies, bodies or query strings in access logs). Error responses are a
   generic `{"error":"Internal server error"}`.
 - Never in the frontend: fwsb reads only `VITE_API_BASE_URL`,
-  `VITE_ENABLE_EXTENDED_HOURS` and build metadata (a test fails on any other
-  `import.meta.env`/`process.env` use).
+  `VITE_ENABLE_EXTENDED_HOURS`, the optional public Community links
+  `VITE_X_URL`/`VITE_REDDIT_URL` and build metadata — all public values,
+  documented in `fwsb/.env.example`. No test enforces this list; review any new
+  `import.meta.env` use (it is compiled into the public bundle).
 - `APP_SESSION_SECRET`: a production API refuses to start without it or with
   the development fallback (the worker does not need it).
 
@@ -128,3 +140,4 @@ the static bundle Vercel serves and are not part of the production audit.
 | Production session secret, TRUST_PROXY_HOPS validation | `src/config/__tests__/productionSecrets.test.ts` |
 | Worker secret | `src/middleware/__tests__/requireWorkerSecret.test.ts` |
 | Log redaction | `src/lib/__tests__/logger.test.ts`, `src/middleware/__tests__/requestLogging.test.ts` |
+| RLS on every migrated table, views revoked | `scripts/__tests__/migrations-rls.test.mjs` |

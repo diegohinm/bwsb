@@ -131,3 +131,24 @@ describe("no work at import time", () => {
     assert.deepEqual(offenders, [], "expose start/stop functions instead of a top-level timer");
   });
 });
+
+describe("entrypoint import order", () => {
+  // ES modules evaluate imports in source order. The connection check must run
+  // before any module that reads a connection setting while loading, and the
+  // console bridge before any module that logs while loading — an import placed
+  // above them (src/server.ts once imported the community router first) loads
+  // prisma, env and their dependencies ahead of both.
+  for (const entry of ["server.ts", "worker.ts"]) {
+    it(`${entry} imports requireConnectionEnv first and installLogging second`, () => {
+      const source = files.find((f) => f.path === entry);
+      assert.ok(source, `${entry} not found`);
+      const specifiers = [...source.text.matchAll(/^import\s+(?:[^"';]*?\s+from\s+)?["']([^"']+)["']/gm)].map(
+        (m) => m[1],
+      );
+      assert.deepEqual(specifiers.slice(0, 2), [
+        "./config/requireConnectionEnv.js",
+        "./lib/installLogging.js",
+      ]);
+    });
+  }
+});

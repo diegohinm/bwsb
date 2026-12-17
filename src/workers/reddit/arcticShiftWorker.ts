@@ -4,6 +4,7 @@ import {
   type ArcticShiftWorkerConfig,
   type RedditConfig,
 } from "../../config/reddit.config.js";
+import { withJobRunContext } from "../../lib/logger.js";
 import type { ArcticShiftPage, ArcticShiftPageInput } from "../../providers/reddit/ArcticShiftProvider.js";
 import {
   RedditProviderError,
@@ -583,6 +584,9 @@ export interface ArcticShiftWorkerHandle {
   isRunning: () => boolean;
 }
 
+/** The cycle's `jobName` in the log and in `worker_runs`. */
+const CYCLE_JOB_NAME = "arcticShiftCycle";
+
 export interface ArcticShiftWorkerOptions extends ArcticShiftCycleDeps {
   /** Identifies this process in the distributed lease. */
   instanceId?: string;
@@ -616,7 +620,13 @@ export function createArcticShiftWorker(
   let requestInProgress = false;
   let stopped = false;
 
-  const runOnce = async (): Promise<CycleMetrics | null> => {
+  // One jobRunId per cycle, opened BEFORE the in-flight check and the lease, so
+  // the skip, lease and release lines share it with the cycle's own lines
+  // (recordRun → runJobOnce keeps an already-open run context for this job).
+  const runOnce = (): Promise<CycleMetrics | null> =>
+    withJobRunContext(CYCLE_JOB_NAME, () => runCycle());
+
+  const runCycle = async (): Promise<CycleMetrics | null> => {
     if (requestInProgress) {
       console.warn(
         "[ArcticShiftWorker] Skipping Arctic Shift cycle because another request is active",
@@ -641,7 +651,7 @@ export function createArcticShiftWorker(
 
       const run = (): Promise<CycleMetrics> => runArcticShiftCycle(options);
       return options.recordRun
-        ? await options.recordRun("arcticShiftCycle", run)
+        ? await options.recordRun(CYCLE_JOB_NAME, run)
         : await run();
     } finally {
       if (leased) {

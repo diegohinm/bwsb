@@ -5,7 +5,13 @@ import { increment } from "./metrics.js";
 
 import { assertConnectionEnv } from "../config/env.js";
 import { WORKER_NAME } from "../config/ingestion.js";
-import { installConsoleBridge, logger, redactText, withLogContext } from "./logger.js";
+import {
+  currentLogContext,
+  installConsoleBridge,
+  logger,
+  redactText,
+  withJobRunContext,
+} from "./logger.js";
 import { disconnectPrisma } from "./prisma.js";
 import { JobLeaseLostError, runUnderLease } from "./leaseFence.js";
 import {
@@ -96,12 +102,16 @@ export async function runJobOnce(
   /** Injectable so the loop's timing behaviour can be tested without a database. */
   record: RunRecorder = safeRecord,
 ): Promise<boolean> {
-  const jobRunId = randomUUID();
+  // A caller that already opened this job's run context around its own lease
+  // handling (the Reddit worker loop) keeps that jobRunId, so its lease lines
+  // and the run's lines share one id. Otherwise this is a run of its own.
+  const open = currentLogContext();
+  if (open?.jobName === name && open.jobRunId) {
+    return executeJob(name, open.jobRunId, fn, record);
+  }
   // Everything the job logs — directly, through services, or via console.* —
   // inherits jobName/jobRunId from this context.
-  return withLogContext({ jobName: name, jobRunId }, () =>
-    executeJob(name, jobRunId, fn, record),
-  );
+  return withJobRunContext(name, (jobRunId) => executeJob(name, jobRunId, fn, record));
 }
 
 async function executeJob(
@@ -228,9 +238,13 @@ export const DEFAULT_LEASE_TTL_MS = 120_000;
  * Also fails closed WHILE RUNNING: a run whose lease is lost, or can no longer
  * be renewed in time, is fenced off from providers and the database and is
  * recorded as an error (see below and lib/leaseFence.ts).
+ *
+ * Called inside the tick's run context: every lease line below — acquisition,
+ * renewal, loss, release — carries the same `jobRunId` as the run's own lines.
  */
 async function runWithLease(
   name: string,
+  jobRunId: string,
   run: JobFn,
   record: RunRecorder,
   leases: JobLeaseStore,
@@ -242,7 +256,10 @@ async function runWithLease(
   try {
     acquired = await leases.acquire(name, owner, ttlMs);
   } catch (err) {
-    logger.error({ jobName: name, status: "error", err }, "job not run: could not acquire its lease");
+    logger.error(
+      { jobName: name, jobRunId, status: "error", err },
+      "job not run: could not acquire its lease",
+    );
     const now = new Date().toISOString();
     await record({
       workerName: WORKER_NAME,
@@ -258,7 +275,7 @@ async function runWithLease(
 
   if (!acquired) {
     logger.info(
-      { jobName: name, status: "skipped" },
+      { jobName: name, jobRunId, status: "skipped" },
       "job skipped: another worker instance holds its lease",
     );
     const now = new Date().toISOString();
@@ -287,7 +304,7 @@ async function runWithLease(
   const lease = new AbortController();
   const lose = (reason: string): void => {
     if (lease.signal.aborted) return;
-    logger.error({ jobName: name, reason }, "job lease lost — stopping the run");
+    logger.error({ jobName: name, jobRunId, reason }, "job lease lost — stopping the run");
     lease.abort(new JobLeaseLostError(name, reason));
   };
   const renewEveryMs = Math.max(1_000, Math.floor(ttlMs / 3));
@@ -311,14 +328,15 @@ async function runWithLease(
         if (held) confirmedUntil(attemptedAt + ttlMs);
         else lose("expired and taken over by another instance");
       },
-      (err: unknown) => logger.warn({ jobName: name, err }, "could not renew job lease"),
+      (err: unknown) => logger.warn({ jobName: name, jobRunId, err }, "could not renew job lease"),
     );
   }, renewEveryMs);
   renewal.unref?.();
 
   try {
-    await runJobOnce(
+    await executeJob(
       name,
+      jobRunId,
       async () => {
         const outcome = await runUnderLease(lease.signal, run);
         // A job that caught the fence's error and "finished" anyway did not
@@ -335,7 +353,10 @@ async function runWithLease(
       await leases.release(name, owner);
     } catch (err) {
       // Not fatal: the lease expires on its own after ttlMs.
-      logger.warn({ jobName: name, err }, "could not release job lease; it will expire");
+      logger.warn(
+        { jobName: name, jobRunId, err },
+        "could not release job lease; it will expire",
+      );
     }
   }
 }
@@ -380,7 +401,13 @@ export function startJobLoop(options: {
   let running = false;
   let stopped = false;
 
-  const tick = async (): Promise<void> => {
+  // Each tick is one run with one jobRunId, opened BEFORE the overlap check and
+  // the lease: a skipped tick, every lease line and the job's own lines are all
+  // correlated by it.
+  const tick = (): Promise<void> =>
+    withJobRunContext(name, (jobRunId) => runTick(jobRunId));
+
+  const runTick = async (jobRunId: string): Promise<void> => {
     if (stopped) return;
     if (running) {
       // Previous run still in flight — skip this tick rather than pile up.
@@ -396,7 +423,7 @@ export function startJobLoop(options: {
       // gap across processes.
       countOverlapSkip();
       logger.warn(
-        { jobName: name, status: "skipped" },
+        { jobName: name, jobRunId, status: "skipped" },
         "job skipped: previous run still active",
       );
       await record({
@@ -413,9 +440,9 @@ export function startJobLoop(options: {
     running = true;
     try {
       if (exclusive) {
-        await runWithLease(name, run, record, leases, leaseTtlMs, leaseOwner);
+        await runWithLease(name, jobRunId, run, record, leases, leaseTtlMs, leaseOwner);
       } else {
-        await runJobOnce(name, run, record);
+        await executeJob(name, jobRunId, run, record);
       }
     } finally {
       running = false;

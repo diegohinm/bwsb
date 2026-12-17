@@ -29,10 +29,14 @@ import { logger as processLogger, redactText, withLogContext } from "../lib/logg
  * handle (`/api/arena/banbets/user/:handle`). Requests that matched no route
  * get `route: "unmatched"` plus a redacted, truncated `path`.
  *
- * GET/HEAD /health gets no access line: it is the platform's liveness probe
- * (Render's healthCheckPath, the Docker healthcheck), and one line per probe
- * would bury everything else. It still gets a request ID, and an error inside
- * it would still be logged by the error handler.
+ * The health PROBES — GET/HEAD /health (liveness: Render's healthCheckPath, the
+ * Docker healthcheck) and GET/HEAD /health/ready (readiness: deploy smoke tests,
+ * uptime monitors) — get no access line: they are polled on a timer, and one
+ * line per probe would bury everything else. They still get a request ID; an
+ * error inside one is still logged by the error handler, and a failed readiness
+ * check logs its own cause (routes/health.routes.ts). /health/metrics is not a
+ * probe — it is an operator-only endpoint, and its access lines (a 403 above
+ * all) are kept.
  */
 
 export const REQUEST_ID_HEADER = "x-request-id";
@@ -110,10 +114,14 @@ function completionFields(req: IncomingMessage, res: ServerResponse, durationMs:
   };
 }
 
-function isLivenessProbe(req: IncomingMessage): boolean {
-  return (
-    (req.method === "GET" || req.method === "HEAD") && (req.url ?? "").split("?")[0] === "/health"
-  );
+/** The two public probes served by routes/health.routes.ts#createHealthProbeRouter. */
+const HEALTH_PROBE_PATHS: ReadonlySet<string> = new Set(["/health", "/health/ready"]);
+
+export function isHealthProbe(req: Pick<IncomingMessage, "method" | "url">): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  // Express routing is not strict, so `/health/` is the same route as `/health`.
+  const path = (req.url ?? "").split("?")[0].replace(/(.)\/+$/, "$1");
+  return HEALTH_PROBE_PATHS.has(path);
 }
 
 /**
@@ -131,7 +139,7 @@ export function requestLogging(options: { logger?: Logger } = {}): RequestHandle
     // Raw req/res objects are never serialized: no headers, no query, no body.
     wrapSerializers: false,
     serializers: { req: () => undefined, res: () => undefined },
-    autoLogging: { ignore: isLivenessProbe },
+    autoLogging: { ignore: (req: IncomingMessage) => isHealthProbe(req) },
     customLogLevel: (_req, res, err) =>
       err || res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info",
     customSuccessMessage: () => "request completed",

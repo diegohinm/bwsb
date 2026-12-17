@@ -163,10 +163,15 @@ jobs:
 
       # Guard (TEST_DATABASE=true, not production, all three secrets present,
       # database and API from the same Supabase project) and only then:
-      # npm run prisma:generate → prisma:migrate:deploy → prisma:seed → prisma:status.
+      # npm run prisma:generate → prisma:migrate:deploy → prisma:seed → prisma:status
+      # → the public "avatars" Storage bucket (created if missing).
       # One script, so no step can ever run a migration ahead of the guard.
       - name: Prepare test database (guard, generate, migrate deploy, seed)
         run: bash scripts/setup-test-db.sh
+      # Two passes, nothing skipped: most files on the TEST project; the ones
+      # with append-only fixtures on a throwaway postgres:16-alpine container
+      # (Docker is preinstalled on ubuntu-latest) started and removed by
+      # scripts/run-integration-tests.mjs.
       - name: Run integration tests
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}

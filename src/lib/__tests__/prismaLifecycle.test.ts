@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it, beforeEach } from "node:test";
 
 import {
+  connectPrismaAtBoot,
   disconnectPrisma,
+  pendingBootConnect,
   prisma,
   registerPrismaShutdown,
+  resetBootConnectForTests,
   resetDisconnectLatchForTests,
   resetShutdownRegistrationForTests,
 } from "../prisma.js";
@@ -63,6 +66,57 @@ describe("disconnect", () => {
       throw new Error("pool already gone");
     };
     await assert.doesNotReject(() => disconnectPrisma());
+  });
+});
+
+describe("boot connection", () => {
+  it("connects once, logs the outcome, and is pending only until it settles", async () => {
+    resetBootConnectForTests();
+    const originalLog = console.log;
+    console.log = () => {};
+    let connects = 0;
+    let finish: () => void = () => {};
+    const connect = () =>
+      new Promise<void>((resolve) => {
+        connects += 1;
+        finish = resolve;
+      });
+    try {
+      assert.equal(pendingBootConnect(), null, "nothing pending before boot");
+      const first = connectPrismaAtBoot(connect);
+      const second = connectPrismaAtBoot(connect);
+      assert.equal(first, second, "one attempt per process");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(connects, 1);
+      assert.equal(pendingBootConnect(), first, "readiness can wait for it while it runs");
+      finish();
+      await first;
+      assert.equal(pendingBootConnect(), null, "nothing to wait for once it settled");
+    } finally {
+      console.log = originalLog;
+      resetBootConnectForTests();
+    }
+  });
+
+  it("never rejects when the database is unreachable at boot", async () => {
+    resetBootConnectForTests();
+    const originalError = console.error;
+    const logged: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
+    };
+    try {
+      await assert.doesNotReject(() =>
+        connectPrismaAtBoot(async () => {
+          throw new Error("Can't reach database server");
+        }),
+      );
+      assert.equal(logged.length, 1, "the failure is logged once");
+      assert.equal(pendingBootConnect(), null);
+    } finally {
+      console.error = originalError;
+      resetBootConnectForTests();
+    }
   });
 });
 

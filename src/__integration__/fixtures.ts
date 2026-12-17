@@ -44,6 +44,33 @@ export const CI_USER_002: FixtureUser = {
   displayName: "integration_user_002",
 };
 
+/** Virtual portfolio round trip (virtualPortfolio.test.ts). */
+export const CI_USER_003: FixtureUser = {
+  id: "c1000000-0000-4000-8000-000000000003",
+  email: "ci_user_003@example.invalid",
+  displayName: "integration_user_003",
+};
+
+/**
+ * Email sign-up → login → logout → password reset (authFlow.test.ts). No fixed
+ * id: the sign-up endpoint creates this account itself, which is the point.
+ * Lower-case, so `email` and `email_normalized` hold the same string.
+ */
+export const CI_AUTH_EMAIL = "ci_auth_flow@example.invalid";
+
+/**
+ * Remove an account the suite created, matched on its exact address. The
+ * account's own audit rows go first: auth_events only SET NULL on delete, so
+ * they would otherwise outlive it. Tokens, sessions and virtual-trading rows
+ * cascade with the user.
+ */
+export async function removeFixtureAccount(email: string): Promise<void> {
+  const users = await prisma.appUsers.findMany({ where: { email }, select: { id: true } });
+  if (users.length === 0) return;
+  await prisma.authEvents.deleteMany({ where: { userId: { in: users.map((u) => u.id) } } });
+  await prisma.appUsers.deleteMany({ where: { email } });
+}
+
 export async function createFixtureUser(user: FixtureUser): Promise<{ id: string }> {
   return prisma.appUsers.create({
     data: {

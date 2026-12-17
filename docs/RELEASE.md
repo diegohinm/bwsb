@@ -87,12 +87,14 @@ already satisfy. Anything else goes through expand/contract.
 
 From `bwsb/`, with `DATABASE_URL` set to the production **session** pooler
 (port 5432; the transaction pooler on 6543 breaks `prisma migrate`). The
-connection budget keeps 3 slots free for this.
+connection budget keeps 3 slots free for this, and these scripts run the CLI
+through `scripts/prisma-migrate.mjs`, which pins it to 1 connection with bounded
+timeouts (docs/RELIABILITY.md) — use them rather than a bare `npx prisma migrate`.
 
 ```bash
 npm run prisma:status    # check the host it names, and that only the expected migration is pending
 # backup: see below
-npm run db:setup         # = prisma migrate deploy
+npm run db:setup         # = prisma migrate deploy (pool pinned)
 npm run prisma:status    # "Database schema is up to date"
 ```
 

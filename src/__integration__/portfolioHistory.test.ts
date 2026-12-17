@@ -1,4 +1,6 @@
 import "./requireTestDatabase.js";
+// Snapshots are written for users it never removes: a throwaway database only.
+import "./requireDisposableDatabase.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
@@ -8,9 +10,7 @@ import { ensureAccount } from "../services/portfolio/virtualAccount.service.js";
 
 after(disconnectPrisma);
 
-test("private performance history excludes stale, future and other users' snapshots", async (t) => {
-  if (new URL(process.env.DATABASE_URL!).hostname !== "127.0.0.1" ||
-      process.env.COMMUNITY_DISPOSABLE !== "true") return t.skip("requires disposable PostgreSQL");
+test("private performance history excludes stale, future and other users' snapshots", async () => {
   const now = new Date();
   const user = randomUUID();
   for (const id of [user, randomUUID()]) {

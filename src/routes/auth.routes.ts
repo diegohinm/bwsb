@@ -417,8 +417,8 @@ authRouter.post(
 // ═══════════════════════════════════════════════════════════════════════════
 // Dev-only email outbox (verification / reset links)
 // ═══════════════════════════════════════════════════════════════════════════
-// When email runs in console mode (dev), the verification / reset links are only
-// printed to the backend console. These endpoints expose the captured links so
+// When email runs in console mode (dev), the console shows the verification /
+// reset emails with the token redacted. These endpoints expose the captured links so
 // the full signup → set-password → login → reset flow can be exercised in QA
 // WITHOUT a real inbox. They return 404 in production or once real SMTP is
 // configured (see isDevOutboxEnabled), so genuine one-time links are never

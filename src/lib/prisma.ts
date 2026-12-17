@@ -88,6 +88,57 @@ export function resetDisconnectLatchForTests(): void {
 }
 
 /**
+ * Open the pool at boot instead of on the first query.
+ *
+ * Prisma connects lazily, so the first request after a start — typically the
+ * deploy's own /health/ready smoke check — paid the whole connection setup
+ * (TCP, TLS, Postgres auth) inside its 3s readiness bound. Against a remote
+ * Supabase from a local container that setup alone measured ~2.5s, and the
+ * readiness check after it ~1.7s, so the first probe was always a 503.
+ *
+ * Called fire-and-forget by the API at boot: it never delays the port and it
+ * NEVER rejects. A failure is logged; Prisma connects again on the next query,
+ * and /health/ready reports the database until one succeeds. One attempt per
+ * process (latched), bounded by the pool's connect_timeout
+ * (config/databasePool.ts). `/health/ready` waits for it while it is pending
+ * (see pendingBootConnect).
+ */
+let bootConnect: Promise<void> | null = null;
+let bootConnectSettled = false;
+
+export function connectPrismaAtBoot(
+  connect: () => Promise<void> = () => prisma.$connect(),
+): Promise<void> {
+  if (bootConnect) return bootConnect;
+  const started = Date.now();
+  bootConnect = Promise.resolve()
+    .then(connect)
+    .then(
+      () => console.log(`[prisma] pool connected at boot in ${Date.now() - started}ms`),
+      (err: unknown) =>
+        console.error(
+          "[prisma] boot connection failed — the next query retries; /health/ready reports it:",
+          err instanceof Error ? err.message : err,
+        ),
+    )
+    .finally(() => {
+      bootConnectSettled = true;
+    });
+  return bootConnect;
+}
+
+/** The boot connection attempt while it is still running; null before and after. */
+export function pendingBootConnect(): Promise<void> | null {
+  return bootConnect && !bootConnectSettled ? bootConnect : null;
+}
+
+/** Test seam: forget the boot connection attempt. */
+export function resetBootConnectForTests(): void {
+  bootConnect = null;
+  bootConnectSettled = false;
+}
+
+/**
  * Default hard deadline for a graceful shutdown. Render sends SIGKILL 30s after
  * SIGTERM (its default grace period); exiting on our own first means the log
  * says WHAT was still running instead of ending mid-line.

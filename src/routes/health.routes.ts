@@ -3,7 +3,7 @@ import { Router, type Request, type RequestHandler, type Response } from "expres
 import { BRANDING } from "../config/branding.js";
 import { env } from "../config/env.js";
 import { snapshot } from "../lib/metrics.js";
-import { prisma } from "../lib/prisma.js";
+import { pendingBootConnect, prisma } from "../lib/prisma.js";
 import { requireInternalOrAdmin } from "../middleware/requireInternalOrAdmin.js";
 
 /**
@@ -137,8 +137,28 @@ export interface ReadinessOptions {
   timeoutMs?: number;
   /** How long one result is reused, so bursts of probes cost one query. */
   cacheMs?: number;
+  /**
+   * The process's boot-time connection attempt while it is still running, or
+   * null. Defaults to lib/prisma.ts `pendingBootConnect` when the default check
+   * is used (an injected check does not go through the shared pool).
+   */
+  startup?: () => Promise<unknown> | null;
+  /** Upper bound for waiting on `startup` before the check runs anyway. */
+  startupWaitMs?: number;
   /** Clock seam for tests. */
   now?: () => number;
+}
+
+/** Resolves when `promise` settles (either way) or after `ms`, whichever is first. */
+function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const elapsed = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise.then(() => undefined, () => undefined), elapsed]).finally(() =>
+    clearTimeout(timer),
+  );
 }
 
 /**
@@ -163,10 +183,19 @@ export interface ReadinessOptions {
  * until it actually settles, and until then every probe answers 503 without
  * touching the pool. Repeated probes during a database stall therefore hold one
  * of the API's three connections at most — never all of them.
+ *
+ * BOOT: while the process is still opening its first database connection
+ * (lib/prisma.ts connectPrismaAtBoot), a check first waits for that attempt to
+ * settle — at most `startupWaitMs` — and only then starts its `timeoutMs` clock.
+ * A connection still being opened is not a stalled database, and the query would
+ * queue behind it anyway. So a probe during boot answers within
+ * startupWaitMs + timeoutMs (8s); afterwards the wait costs nothing.
  */
 export function createReadinessHandler(options: ReadinessOptions = {}): RequestHandler {
   const timeoutMs = options.timeoutMs ?? 3_000;
   const checkDatabase = options.checkDatabase ?? createDatabaseCheck(prisma, timeoutMs);
+  const startup = options.startup ?? (options.checkDatabase ? undefined : pendingBootConnect);
+  const startupWaitMs = options.startupWaitMs ?? 5_000;
   const cacheMs = options.cacheMs ?? 5_000;
   const now = options.now ?? Date.now;
 
@@ -176,6 +205,8 @@ export function createReadinessHandler(options: ReadinessOptions = {}): RequestH
   let query: Promise<unknown> | undefined;
 
   async function runCheck(): Promise<DatabaseCheck> {
+    const booting = startup?.();
+    if (booting) await settleWithin(booting, startupWaitMs);
     if (query) {
       console.error(
         "[health] database readiness check failed: previous query has not finished — not starting another",

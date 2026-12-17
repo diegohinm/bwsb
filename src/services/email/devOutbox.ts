@@ -4,9 +4,9 @@ import { useConsoleEmailMode } from "../../config/smtp.js";
  * In-memory development outbox for transactional emails.
  *
  * When email runs in console mode (DEV_EMAIL_MODE=true or SMTP not configured)
- * the verification / password-reset links are only printed to the backend
- * console. That makes end-to-end QA of the auth flow impossible when the console
- * is not attached to the reviewer's tooling. This outbox additionally keeps the
+ * the verification / password-reset emails are printed to the backend console
+ * with their token REDACTED (a live one-time token must never reach a log). This
+ * outbox is therefore the only place the full link exists: it keeps the
  * last N dev emails (with the extracted link) in memory so a protected,
  * dev-only endpoint can hand the link back — no real inbox required.
  *

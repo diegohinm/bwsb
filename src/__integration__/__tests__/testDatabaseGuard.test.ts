@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { supabaseProjectRef, testDatabaseRefusals } from "../testDatabaseGuard.js";
+import {
+  disposableDatabaseRefusals,
+  supabaseProjectRef,
+  testDatabaseRefusals,
+} from "../testDatabaseGuard.js";
 
 /**
  * The integration suite's only protection against writing to the wrong
@@ -87,6 +91,38 @@ describe("the database must belong to the Supabase project in SUPABASE_URL", () 
     assert.equal(supabaseProjectRef(`https://${TEST_REF}.supabase.co`), TEST_REF);
     assert.equal(supabaseProjectRef(`https://${TEST_REF}.supabase.co/`), TEST_REF);
     assert.equal(supabaseProjectRef("not a url"), null);
+  });
+});
+
+describe("disposable-database tests run only on a local throwaway database", () => {
+  const local = {
+    COMMUNITY_DISPOSABLE: "true",
+    DATABASE_URL: `postgresql://postgres:${PASSWORD}@127.0.0.1:55432/postgres?sslmode=disable`,
+  };
+
+  it("accepts 127.0.0.1 with COMMUNITY_DISPOSABLE=true", () => {
+    assert.deepEqual(disposableDatabaseRefusals(local), []);
+  });
+
+  it("refuses the TEST project, even with COMMUNITY_DISPOSABLE=true", () => {
+    const refusals = disposableDatabaseRefusals({ ...local, DATABASE_URL: valid.DATABASE_URL });
+    assert.deepEqual(refusals, ["DATABASE_URL is not a local database on 127.0.0.1"]);
+  });
+
+  it("refuses without COMMUNITY_DISPOSABLE=true — any other spelling included", () => {
+    for (const value of [undefined, "", "1", "TRUE", "yes"]) {
+      assert.deepEqual(disposableDatabaseRefusals({ ...local, COMMUNITY_DISPOSABLE: value }), [
+        "COMMUNITY_DISPOSABLE=true is not set",
+      ]);
+    }
+  });
+
+  it("refuses a missing or unparseable URL without echoing it", () => {
+    for (const value of [undefined, "", `not a url ${PASSWORD}`]) {
+      const text = disposableDatabaseRefusals({ ...local, DATABASE_URL: value }).join("\n");
+      assert.match(text, /not a local database/);
+      assert.ok(!text.includes(PASSWORD));
+    }
   });
 });
 

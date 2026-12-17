@@ -103,4 +103,13 @@ npm run prisma:seed
 echo "Checking migration status..."
 npm run prisma:status
 
+# ==========================================
+# 9. Storage the integration suite needs
+# ==========================================
+
+# The public "avatars" bucket production has (supabase.test.ts uploads to it).
+# Created once in the TEST project if missing; an existing bucket is left alone.
+echo "Ensuring test storage..."
+node scripts/ensure-test-storage.mjs
+
 echo "Test database setup completed successfully."

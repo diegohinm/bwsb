@@ -16,6 +16,11 @@
  *                                                  --
  *                                                  15
  *
+ * The Prisma CLI never loads this module, so `prisma migrate deploy|status` run
+ * through scripts/prisma-migrate.mjs (npm run db:setup / prisma:migrate:deploy /
+ * prisma:status), which pins the migration to 1 connection with bounded
+ * timeouts; scripts/__tests__/prisma-migrate.test.mjs checks it fits the reserve.
+ *
  * Without an explicit `connection_limit` Prisma opens `2 × physical CPUs + 1`
  * connections — on a shared Render host that is the HOST's core count, not the
  * container's share, which alone can exceed the pooler.

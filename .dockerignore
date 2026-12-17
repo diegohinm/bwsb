@@ -19,6 +19,7 @@ compose*.yaml
 # them out keeps an edit to them from invalidating the `COPY . /app` layer.
 docs/
 readme.md
+PRODUCTION_READINESS_REPORT.md
 render.yaml
 
 # Playwright browser-validation output (screenshots, traces)

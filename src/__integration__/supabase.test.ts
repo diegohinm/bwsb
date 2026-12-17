@@ -73,11 +73,13 @@ describe("avatar storage round trip: app code → Supabase Storage → Postgres"
     await removeFixtureUser(CI_USER_002);
   });
 
-  it("uploads under the user's own prefix, records the URL, and removes it again", async (t) => {
-    if (!bucketExists) {
-      t.skip(`the test project has no "${AVATAR_BUCKET}" storage bucket — create it (public, as in production) to run this`);
-      return;
-    }
+  it("uploads under the user's own prefix, records the URL, and removes it again", async () => {
+    // A failure, not a skip: `npm run test:integration:setup` creates the bucket
+    // (scripts/ensure-test-storage.mjs), so its absence is a broken setup.
+    assert.ok(
+      bucketExists,
+      `the test project has no "${AVATAR_BUCKET}" storage bucket — run npm run test:integration:setup, which creates it (public, as in production)`,
+    );
 
     const { avatarUrl } = await replaceAvatar(CI_USER_002.id, pngHeader(64, 64));
     assert.match(

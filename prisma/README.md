@@ -27,6 +27,10 @@ npm run db:seed               # prisma db seed → prisma/seed.ts
 npm run db:reset              # DESTRUCTIVE, dev only: drop, re-migrate, re-seed
 ```
 
+`prisma:status`, `prisma:migrate:deploy` and `db:setup` go through
+`scripts/prisma-migrate.mjs`, which keeps the CLI inside the connection budget
+(1 connection, bounded timeouts; see docs/RELIABILITY.md).
+
 Order matters: **migrate before seed**. The seed writes rows, it does not create
 tables.
 
@@ -92,7 +96,12 @@ tables, columns and ordinary indexes, but you must hand-add any new check
 constraint, partial index, or `ENABLE ROW LEVEL SECURITY` for a new table. RLS
 matters: bwsb connects as the service role and bypasses it, but with RLS on and
 no permissive policies an anon/authenticated Supabase client reads zero rows.
-A table created without it would be world-readable.
+A table created without it would be world-readable. A view is not covered by
+the RLS of the tables it reads (it runs with its owner's rights): revoke it
+from `PUBLIC` and from `anon`/`authenticated`, as `20261216100000_community`
+does. `scripts/__tests__/migrations-rls.test.mjs` (part of `npm test`) fails
+when a migration creates a table or view without this;
+`20261217120000_enable_rls_remaining_tables` fixed the ones created before it.
 
 ## Raw SQL
 
@@ -107,7 +116,7 @@ Two suites, two commands:
 | Suite | Command | Files | Needs |
 |---|---|---|---|
 | Unit | `npm test` | `src/**/__tests__/*.test.ts` | nothing — no database, no credentials, no network |
-| Integration | `npm run test:integration` | `src/**/__integration__/*.test.ts` | the dedicated **Supabase test project** |
+| Integration | `npm run test:integration` | `src/**/__integration__/*.test.ts` | the dedicated **Supabase test project**, and Docker (a throwaway PostgreSQL, see below) |
 
 The integration suite runs in the `Integration Tests` job of
 `.github/workflows/ci.yml`, against a Supabase project that exists only for CI
@@ -158,4 +167,27 @@ runners have no IPv6, which the direct `db.<ref>.supabase.co` host requires, and
 `prisma migrate` needs session mode (the transaction pooler on 6543 breaks it).
 
 The avatar round trip needs a public `avatars` Storage bucket in the test
-project, as production has; without one that test is reported as skipped.
+project, as production has. `setup-test-db.sh` creates it when it is missing
+(`scripts/ensure-test-storage.mjs`, the project's Storage API with the TEST
+service-role key; an existing bucket is left alone). Without it the test fails.
+
+**Two passes, nothing skipped.** `npm run test:integration` is
+`scripts/run-integration-tests.mjs`:
+
+1. every integration file runs against the TEST project, **except**
+2. the files that import `requireDisposableDatabase.js`. Their fixtures can
+   never be deleted (`experience_events` and `lounge_actions` are append-only:
+   a trigger rejects UPDATE/DELETE) or they assume empty tables, so they must
+   not touch a shared database: the lounge (`communityLounge.test.ts`), the
+   dashboard snapshots (`dashboard.test.ts`) and the private performance
+   history (`portfolioHistory.test.ts`). For them the script starts a throwaway
+   `postgres:16-alpine` container on `127.0.0.1` (random port and password),
+   creates Supabase's `anon`/`authenticated`/`service_role` roles, applies every
+   `prisma/migrations/*/migration.sql` in order (psql, one transaction each),
+   runs the files with `COMMUNITY_DISPOSABLE=true`, mock providers and no
+   Supabase, and removes the container. Without Docker this pass **fails**.
+
+Both passes always run and either one failing fails the command. Outside the
+script, those files refuse to start (they fail; they do not skip).
+`npm run test:integration -- --only=disposable` runs only the second pass and
+needs no TEST credentials; `--only=supabase` runs only the first.

@@ -282,6 +282,49 @@ describe("GET /health/ready", () => {
     }
   });
 
+  it("waits for the boot connection before starting its clock (a first probe is not a 503)", async () => {
+    const originalError = console.error;
+    console.error = () => {};
+    // The boot connect takes longer than timeoutMs; the readiness query queues
+    // behind it, the way Prisma queues a query behind a pending $connect.
+    const connecting = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
+    const waits = await readinessApp({ checkDatabase: () => boot, startup: () => boot, timeoutMs: 40 });
+    const control = await readinessApp({ checkDatabase: connecting, timeoutMs: 40 });
+    const boot = connecting();
+    try {
+      const [first, firstControl] = await Promise.all([
+        fetch(`${waits.baseUrl}/health/ready`),
+        fetch(`${control.baseUrl}/health/ready`),
+      ]);
+      assert.equal(first.status, 200, "the boot connection is waited for, not counted against timeoutMs");
+      assert.equal(firstControl.status, 503, "control: without the boot wait the same probe times out");
+    } finally {
+      console.error = originalError;
+      await Promise.all([close(waits.server), close(control.server)]);
+    }
+  });
+
+  it("bounds the wait for the boot connection by startupWaitMs", async () => {
+    let calls = 0;
+    const started = Date.now();
+    const { server, baseUrl } = await readinessApp({
+      checkDatabase: async () => {
+        calls += 1;
+      },
+      startup: () => new Promise(() => {}), // a boot connect that never settles
+      startupWaitMs: 30,
+      timeoutMs: 1_000,
+    });
+    try {
+      const response = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(response.status, 200, "the check still runs once the wait is over");
+      assert.equal(calls, 1);
+      assert.ok(Date.now() - started < 1_000, "a stuck boot connect must not hold the probe");
+    } finally {
+      await close(server);
+    }
+  });
+
   it("shares the check in flight between concurrent requests", async () => {
     let calls = 0;
     let release: () => void = () => {};

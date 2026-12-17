@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 
-import { runJobOnce, startJobLoop, type RunRecorder } from "../jobRunner.js";
+import { runJobOnce, startJobLoop, type JobLeaseStore, type RunRecorder } from "../jobRunner.js";
+import { assertJobLeaseHeld } from "../leaseFence.js";
 import { createLogger, installConsoleBridge, logger, useLoggerForTests } from "../logger.js";
 
 /**
@@ -143,5 +144,129 @@ describe("job log correlation", () => {
     assert.ok(skipped.length > 0, raw.join(""));
     assert.equal(skipped[0].level, "warn");
     assert.equal(skipped[0].jobName, "slowJob");
+    // A skipped tick is a run of its own, not part of the one still in flight.
+    assert.match(String(skipped[0].jobRunId), UUID);
+    const done = lines().find((l) => l.msg === "job completed");
+    assert.ok(done, raw.join(""));
+    assert.notEqual(skipped[0].jobRunId, done.jobRunId);
+  });
+});
+
+describe("leased job runs: lease lines carry the run's jobRunId", () => {
+  const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  async function waitForLine(msg: string, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!lines().some((l) => l.msg === msg)) {
+      if (Date.now() > deadline) throw new Error(`no "${msg}" line: ${raw.join("")}`);
+      await wait(10);
+    }
+  }
+
+  const leaseHeld = (): boolean => {
+    try {
+      assertJobLeaseHeld();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("correlates renewal failure, lease loss, the failed run and release failure", async () => {
+    let renewals = 0;
+    const leases: JobLeaseStore = {
+      acquire: async () => true,
+      // First renewal: a database blip. Second: refused — taken over elsewhere.
+      renew: async () => {
+        renewals += 1;
+        if (renewals === 1) throw new Error("Timed out fetching a new connection");
+        return false;
+      },
+      release: async () => {
+        throw new Error("connection reset while releasing");
+      },
+    };
+    const loop = startJobLoop({
+      name: "syncRedditComments",
+      intervalSeconds: 60,
+      initialDelayMs: 0,
+      record,
+      leases,
+      exclusive: true,
+      // ttl 3s → renewed every 1s (lost at the 2nd renewal, ~2s); the watchdog
+      // would only fire at 2.5s.
+      leaseTtlMs: 3_000,
+      leaseOwner: "this-instance",
+      run: async () => {
+        logger.info("comment sweep started");
+        // Like the real per-community loops: stops once the fence refuses.
+        while (leaseHeld()) await wait(20);
+      },
+    });
+    try {
+      await waitForLine("could not release job lease; it will expire", 5_000);
+    } finally {
+      loop.stop();
+    }
+
+    const all = lines();
+    const started = all.find((l) => l.msg === "comment sweep started");
+    assert.ok(started, raw.join(""));
+    assert.match(String(started.jobRunId), UUID);
+    for (const msg of [
+      "could not renew job lease",
+      "job lease lost — stopping the run",
+      "job failed",
+      "could not release job lease; it will expire",
+    ]) {
+      const line = all.find((l) => l.msg === msg);
+      assert.ok(line, `missing "${msg}": ${raw.join("")}`);
+      assert.equal(line.jobName, "syncRedditComments", msg);
+      assert.equal(line.jobRunId, started.jobRunId, `"${msg}" is not correlated with its run`);
+    }
+    assert.equal(runs[0]?.status, "error");
+  });
+
+  it("gives a tick that could not take its lease a jobRunId", async () => {
+    const unreadable = startJobLoop({
+      name: "refreshMarketMovers",
+      intervalSeconds: 60,
+      initialDelayMs: 0,
+      record,
+      exclusive: true,
+      leases: {
+        acquire: async () => {
+          throw new Error('relation "job_leases" does not exist');
+        },
+        renew: async () => true,
+        release: async () => {},
+      },
+      run: async () => undefined,
+    });
+    const heldElsewhere = startJobLoop({
+      name: "syncWsbBanbets",
+      intervalSeconds: 60,
+      initialDelayMs: 0,
+      record,
+      exclusive: true,
+      leases: { acquire: async () => false, renew: async () => true, release: async () => {} },
+      run: async () => undefined,
+    });
+    await wait(30);
+    unreadable.stop();
+    heldElsewhere.stop();
+
+    const notRun = lines().find((l) => l.msg === "job not run: could not acquire its lease");
+    assert.ok(notRun, raw.join(""));
+    assert.equal(notRun.jobName, "refreshMarketMovers");
+    assert.match(String(notRun.jobRunId), UUID);
+
+    const skipped = lines().find(
+      (l) => l.msg === "job skipped: another worker instance holds its lease",
+    );
+    assert.ok(skipped, raw.join(""));
+    assert.equal(skipped.jobName, "syncWsbBanbets");
+    assert.match(String(skipped.jobRunId), UUID);
+    assert.notEqual(skipped.jobRunId, notRun.jobRunId);
   });
 });

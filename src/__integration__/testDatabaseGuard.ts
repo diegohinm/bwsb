@@ -59,6 +59,33 @@ export function testDatabaseRefusals(environment: Environment): string[] {
   return refusals;
 }
 
+/**
+ * The second, stricter rule for test files that import requireDisposableDatabase.ts.
+ *
+ * Some fixtures can never be removed again (experience_events and lounge_actions
+ * are append-only: a trigger rejects UPDATE and DELETE), and some assertions
+ * assume tables that start empty. Those tests must not reach the shared TEST
+ * project at all. `npm run test:integration` (scripts/run-integration-tests.mjs)
+ * runs them against a throwaway PostgreSQL container it starts on 127.0.0.1,
+ * migrates and removes again; this refuses anything else.
+ */
+export function disposableDatabaseRefusals(environment: Environment): string[] {
+  const refusals: string[] = [];
+  if (environment.COMMUNITY_DISPOSABLE !== "true") {
+    refusals.push("COMMUNITY_DISPOSABLE=true is not set");
+  }
+  let host: string | null = null;
+  try {
+    host = new URL(environment.DATABASE_URL?.trim() ?? "").hostname;
+  } catch {
+    // Unparseable: refused below. The URL itself is never reported.
+  }
+  if (host !== "127.0.0.1") {
+    refusals.push("DATABASE_URL is not a local database on 127.0.0.1");
+  }
+  return refusals;
+}
+
 /** The project ref of a `https://<ref>.supabase.co` URL; null for anything else. */
 export function supabaseProjectRef(url: string | undefined): string | null {
   if (!url?.trim()) return null;

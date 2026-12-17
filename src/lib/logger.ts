@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { format } from "node:util";
 
@@ -61,6 +62,18 @@ export function withLogContext<T>(context: LogContext, fn: () => T): T {
 
 export function currentLogContext(): LogContext | undefined {
   return contextStore.getStore();
+}
+
+/**
+ * Open one job run's context: a fresh `jobRunId`, stamped with `jobName` on
+ * everything logged inside `fn` — including the timer and promise callbacks it
+ * starts (lease renewal, a lease watchdog), which inherit the context they were
+ * created in. Opened by lib/jobRunner.ts per tick/run and by the Reddit worker
+ * per cycle, BEFORE their lease is taken, so lease lines are correlated too.
+ */
+export function withJobRunContext<T>(jobName: string, fn: (jobRunId: string) => T): T {
+  const jobRunId = randomUUID();
+  return withLogContext({ jobName, jobRunId }, () => fn(jobRunId));
 }
 
 // ── Redaction ───────────────────────────────────────────────────────────────

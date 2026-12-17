@@ -18,6 +18,15 @@ Supabase Postgres, Docker Compose locally.
 session cookie never waits on a session lookup in Postgres. `/health/metrics`
 stays after them (its `ADMIN_EMAILS` path needs `req.user`).
 
+The API opens its Prisma pool at boot (`connectPrismaAtBoot` in
+`lib/prisma.ts`, called before `listen`; it never delays the port and never
+rejects; it logs `[prisma] pool connected at boot in <n>ms`). While that first
+connection is still being opened, `/health/ready` waits for it, at most 5s,
+before its own 3s clock starts. Without this, the first probe after a start
+paid the whole TCP + TLS + Postgres auth setup inside the 3s bound and always
+answered 503 against a remote database. A probe during boot can therefore take
+up to 8s.
+
 `/api/ingestion/status` → `worker`:
 
 - `status`: `ok` · `degraded` (a job is stale, missing, or its last run failed)
@@ -55,7 +64,7 @@ keeps the old instance running until the new one is live, so for a short window
 | bwsb-worker | 2 | — | 2 |
 | one deployment | | | 6 |
 | overlapping deploy (old + new of both) | | | 12 |
-| reserve (`prisma migrate deploy`, one-off script) | | | 3 |
+| reserve: `prisma migrate deploy`/`status` (1) **or** one one-off script / seed (`all`, 3) | | | 3 |
 | **total** | | | **15** |
 
 `src/config/databasePool.ts` appends these as Prisma URL parameters per
@@ -63,12 +72,21 @@ keeps the old instance running until the new one is live, so for a short window
 explicit parameter always wins). A unit test fails if the table stops fitting
 the pooler.
 
-| Parameter | api | worker | all (dev / scripts) |
-|---|---|---|---|
-| `connection_limit` | 3 | 2 | 3 |
-| `pool_timeout` (wait for a free slot, then P2024) | 10s | 30s | 20s |
-| `connect_timeout` | 10s | 10s | 10s |
-| `socket_timeout` (one query) | 30s | 300s | 300s |
+The Prisma **CLI** does not load that module. `npm run db:setup`,
+`prisma:migrate:deploy` and `prisma:status` therefore run
+`scripts/prisma-migrate.mjs`, which appends the `migrate` column below to
+`DATABASE_URL` the same way (explicit parameters still win) before starting
+`prisma migrate`, logs only the effective values, forwards SIGTERM/SIGINT to
+the CLI and exits with its code. No package script calls `prisma migrate
+deploy|status` directly (`scripts/__tests__/prisma-migrate.test.mjs`, which also
+checks the migration fits the reserve).
+
+| Parameter | api | worker | all (dev / scripts) | migrate (CLI) |
+|---|---|---|---|---|
+| `connection_limit` | 3 | 2 | 3 | 1 (the schema engine uses one connection) |
+| `pool_timeout` (wait for a free slot, then P2024) | 10s | 30s | 20s | 20s |
+| `connect_timeout` | 10s | 10s | 10s | 10s |
+| `socket_timeout` (one query) | 30s | 300s | 300s | 600s (one migration statement) |
 
 Rules:
 
@@ -85,8 +103,9 @@ Rules:
 - Session pooler, not direct: `db.<ref>.supabase.co` is IPv6-only (Render and
   GitHub runners are IPv4). The transaction pooler (6543) would need
   `pgbouncer=true` and breaks `prisma migrate`; it is not used.
-- A long manual backfill from a Render shell may need a larger
-  `socket_timeout` in that shell's `DATABASE_URL`.
+- A long manual backfill from a Render shell, or a migration with a statement
+  longer than 10 minutes, may need a larger `socket_timeout` in that shell's
+  `DATABASE_URL`.
 - The effective values are logged at boot (`[prisma] pool role=…`), never the URL.
 
 ## Graceful shutdown

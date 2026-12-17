@@ -8,6 +8,7 @@ import {
   useConsoleEmailMode,
   type SmtpConfig,
 } from "../../config/smtp.js";
+import { redactText } from "../../lib/logger.js";
 import { recordDevEmail } from "./devOutbox.js";
 import { EmailDeliveryError, smtpErrorDetails } from "./EmailDeliveryError.js";
 
@@ -133,9 +134,14 @@ interface Mail {
  */
 async function deliver(mail: Mail): Promise<void> {
   if (useConsoleEmailMode()) {
+    // The full link (with its one-time token) stays in the in-memory dev outbox
+    // only — GET /auth/dev/last-email hands it back. The console copy is
+    // redacted HERE rather than trusting the logging patch, which processes
+    // without lib/installLogging (tests, scripts) do not have.
     recordDevEmail({ to: mail.to, subject: mail.subject, text: mail.text });
     console.info(`[email] (console mode) ${mail.subject} → ${mail.to}`);
-    console.info(mail.text);
+    console.info(redactText(mail.text));
+    console.info("[email] the full link is in the dev outbox: GET /auth/dev/last-email?email=<address>");
     return;
   }
 

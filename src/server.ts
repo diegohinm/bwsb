@@ -1,4 +1,3 @@
-import {community} from './community/routes.js';
 // FIRST: refuse to start without DATABASE_URL / SUPABASE_* — before any import
 // below reads them while loading.
 import "./config/requireConnectionEnv.js";
@@ -21,7 +20,12 @@ import { SERVICE_ROLE, providerCallsAllowed } from "./config/serviceRole.js";
 import { getSocialProviderStatus } from "./services/social/index.js";
 import { verifyEmailTransport } from "./services/email/email.service.js";
 import { closeSessionPool, sessionMiddleware } from "./lib/sessionStore.js";
-import { prismaPool, registerPrismaShutdown, registerProcessSafetyNet } from "./lib/prisma.js";
+import {
+  connectPrismaAtBoot,
+  prismaPool,
+  registerPrismaShutdown,
+  registerProcessSafetyNet,
+} from "./lib/prisma.js";
 import { describePrismaPool } from "./config/databasePool.js";
 import { closeHttpServer } from "./lib/httpShutdown.js";
 import { optionalAuth } from "./middleware/optionalAuth.js";
@@ -59,6 +63,7 @@ import { personalRouter } from "./routes/personal.routes.js";
 import { meAccountRouter } from "./routes/meAccount.routes.js";
 import { internalRedditRouter } from "./routes/internalReddit.routes.js";
 import { internalRedditEventsRouter } from "./routes/internalRedditEvents.routes.js";
+import { community } from "./community/routes.js";
 import { attachDiscussionSocket } from "./realtime/discussionSocket.js";
 import { discussionSource } from "./realtime/discussionSource.js";
 import { notFound } from "./middleware/notFound.js";
@@ -173,6 +178,11 @@ app.use("/api", meAccountRouter);
 // 404 + error handling (must come last).
 app.use(notFound);
 app.use(errorHandler);
+
+// Open the database pool now instead of on the first request (usually the
+// deploy's /health/ready probe, which would otherwise pay the whole connection
+// setup). It never delays the port and never rejects — see lib/prisma.ts.
+void connectPrismaAtBoot();
 
 // 0.0.0.0, not the default loopback: a container's health check and its load
 // balancer reach the process from outside its own network namespace, so binding

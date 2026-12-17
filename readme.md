@@ -58,9 +58,10 @@ refuses it, and **200** only after the message was accepted.
 
 ### Local development
 
-Nothing to configure. With `DEV_EMAIL_MODE=true` (the default) the link is
-printed to the backend console and kept in an in-memory dev outbox, so the whole
-flow is testable without SMTP.
+Nothing to configure. With `DEV_EMAIL_MODE=true` (the default) the email is
+printed to the backend console with its token redacted, and the full link is kept
+in an in-memory dev outbox (`GET /auth/dev/last-email?email=<address>`), so the
+whole flow is testable without SMTP.
 
 ### Gmail / Google Workspace
 

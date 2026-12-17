@@ -81,10 +81,16 @@ Set it per service (API and worker separately). A level change needs a restart.
   bounded, and raw paths can contain Reddit handles. Requests that match no
   route get `route: "unmatched"` plus a redacted `path` (no query string,
   truncated).
-- `GET`/`HEAD /health` (Render's `healthCheckPath` and the Docker healthcheck)
-  gets no access line. It still gets a request ID, and an error inside it would
-  still be logged as an `"unhandled request error"`. `/health/ready` and
-  `/health/metrics` are logged.
+- The health probes get no access line: `GET`/`HEAD /health` (liveness:
+  Render's `healthCheckPath`, the Docker healthcheck) and `GET`/`HEAD
+  /health/ready` (readiness: deploy smoke tests, uptime monitors), with or
+  without a trailing slash or query string. They are polled on a timer, and a
+  line per probe would bury everything else. They still get a request ID. An
+  error inside one is still logged as an `"unhandled request error"`, and a
+  failed readiness check logs its own cause
+  (`"[health] database readiness check failed: …"`, level `error`).
+- `/health/metrics` is not a probe. It is operator-only, so its access lines are
+  kept (a `403` there is worth seeing).
 
 To trace a user-reported failure, get the `X-Request-Id` from the response.
 It is visible in the browser DevTools Network tab. Then search the logs for
@@ -92,15 +98,31 @@ that value.
 
 ## Job correlation
 
-Every scheduled or standalone job execution gets a `jobRunId` (UUID). Every
-line the job writes carries that `jobRunId` and the job's `jobName`. The
-outcome is one of these lines:
+Every scheduled tick, standalone job execution and Reddit worker cycle gets a
+`jobRunId` (UUID). Every line written for it carries that `jobRunId` and the
+`jobName` (`arcticShiftCycle` for the Reddit worker). The ID is assigned
+before the overlap check and the lease, so the lease lines below share it with
+the job's own lines. The outcome is one of these lines:
 
 - `"job completed"` (info): `status` (`success`, `success_without_change`,
   `skipped_market_closed`), `durationMs` and the job's `metadata`
 - `"job failed"` (error): `status: "error"`, `durationMs` and `err`
 - `"job skipped: previous run still active"` (warn): an overlapping tick
-- `"job scheduled"` (info, once per job at boot): `intervalSeconds`
+- `"job skipped: another worker instance holds its lease"` (info) and
+  `"job not run: could not acquire its lease"` (error): an exclusive job's tick
+  that did not run
+
+Lease lines for an exclusive job that did run: `"could not renew job lease"`
+(warn), `"job lease lost — stopping the run"` (error, with `reason`) and
+`"could not release job lease; it will expire"` (warn). The Reddit worker's
+lease skip and release-failure lines are tagged the same way.
+
+`"job scheduled"` (info, once per job at boot, with `intervalSeconds`) is the
+only job line without a `jobRunId`, because it is not part of a run.
+
+To follow one run in Render, search for its `jobRunId`. To find runs that lost
+their lease, search for `"job lease lost"` and then search for that line's
+`jobRunId`.
 
 The `worker_runs` table is still written exactly as before. Its `errorMessage`
 uses the same redaction as the log.
@@ -186,5 +208,6 @@ setting and is not configured from this repository.
 - Tests: `npm test` covers the format, level filtering, redaction, request and
   job correlation (`src/lib/__tests__/logger.test.ts`,
   `src/lib/__tests__/jobLogging.test.ts`,
+  `src/workers/reddit/__tests__/cycleLogging.test.ts`,
   `src/middleware/__tests__/requestLogging.test.ts`,
   `src/config/__tests__/logLevel.test.ts`).

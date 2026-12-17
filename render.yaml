@@ -17,7 +17,8 @@
 # Deploys come from the CI deploy hooks with ref=<sha>, after the tag exists.
 #
 # DATABASE SCHEMA: owned by Prisma Migrate (bwsb/prisma). Run
-#   npm run db:setup     (= prisma migrate deploy)
+#   npm run db:setup     (= prisma migrate deploy, pinned to 1 connection by
+#                         scripts/prisma-migrate.mjs — docs/RELIABILITY.md)
 # against the database BEFORE deploying a release that adds or changes a
 # migration. It is not run automatically here so a deploy can never alter the
 # schema on its own. `npm run prisma:status` reports whether the database is up
