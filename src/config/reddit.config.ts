@@ -1,30 +1,6 @@
 import "dotenv/config";
 
-/**
- * THE subreddit list — one variable, every provider.
- *
- * `REDDIT_SUBREDDITS` is the single source of truth for which communities
- * YOLOPulse monitors. Arctic Shift, Mindcase, hybrid and fallback all read the
- * same list: which upstream fetches a community is a provider decision, the set
- * of communities is not. There is deliberately no ARCTIC_SHIFT_SUBREDDITS or
- * MINDCASE_SUBREDDITS — two lists means two truths and a silent gap between
- * them.
- *
- *   REDDIT_SUBREDDITS=wallstreetbets,stocks,options,investing,pennystocks
- *
- * ORDER MATTERS: the worker's round-robin follows the order written here, so
- * the `.env` decides the rotation.
- *
- * CHANGES REQUIRE A WORKER RESTART. The list is parsed once, at import, and
- * frozen. Nothing watches the `.env` for changes at runtime — a rotation that
- * mutated itself mid-cycle would corrupt the persisted round-robin index.
- *
- * WHEN THE VARIABLE IS ABSENT the tracked-communities catalog
- * (services/social/subreddits.ts) is used, so an existing deployment that never
- * set the variable keeps ingesting exactly what it ingested before. An EMPTY
- * value is different: it means "explicitly nothing", and the worker refuses to
- * start rather than spin doing nothing.
- */
+import { ACTIVE_REDDIT_COMMUNITIES } from "./redditCommunities.js";
 
 import { TRACKED_SUBREDDIT_NAMES } from "../services/social/subreddits.js";
 
@@ -35,19 +11,7 @@ const SUBREDDIT_PATTERN = /^[a-z0-9_]{2,21}$/i;
 export const MIN_POLL_INTERVAL_MS = 300_000;
 
 export interface RedditConfig {
-  /**
-   * TRACKED communities — every subreddit the product knows about.
-   *
-   * This is a DISPLAY/ANALYTICS list, not a billing one. It drives the free
-   * Arctic Shift round-robin, stored-content queries and multi-community
-   * surfaces, and it deliberately still contains stocks, options, investing and
-   * the rest: none of that support was removed.
-   *
-   * WHICH OF THEM ARE ACTIVE is a different question with a different owner:
-   * config/redditCommunities.ts, fed by REDDIT_ACTIVE_COMMUNITIES. Nothing that
-   * decides what to INGEST, QUERY or SHOW may read this list — that conflation
-   * is what sent r/options to a metered provider.
-   */
+  /** Provider rotation order. The process config uses REDDIT_ACTIVE_COMMUNITIES. */
   subreddits: readonly string[];
   pollIntervalMs: number;
   postLimit: number;
@@ -238,7 +202,11 @@ export function assertRedditSubredditsUsable(
 }
 
 /** The process-wide configuration. Parsed once; changes need a restart. */
-export const redditConfig: RedditConfig = buildRedditConfig();
+export const redditConfig: RedditConfig = buildRedditConfig({
+  ...process.env,
+  // Legacy ingestion and Arctic Shift must use the same list as the API.
+  REDDIT_SUBREDDITS: ACTIVE_REDDIT_COMMUNITIES.join(","),
+});
 
 // ── Arctic Shift worker knobs ────────────────────────────────────────────────
 

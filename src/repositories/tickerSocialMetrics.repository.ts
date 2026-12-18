@@ -1,3 +1,4 @@
+import { communitySnapshotKey } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { PULSE_TIMEFRAME_MS, type PulseTimeframe } from "../services/social/socialData.types.js";
 
@@ -73,6 +74,7 @@ export async function replaceBuckets(
   rows: Omit<BucketRow, "bucketSize">[],
   meta: { provider: string; source: string; isMock: boolean },
 ): Promise<number> {
+  const scopedBucket = communitySnapshotKey(bucketSize);
   return prisma.$transaction(async (tx) => {
     // Delete BY THE KEYS BEING WRITTEN, not by a time range.
     //
@@ -87,7 +89,7 @@ export async function replaceBuckets(
     );
     await tx.tickerSocialMetricSnapshots.deleteMany({
       where: {
-        bucketSize,
+        bucketSize: scopedBucket,
         OR: [{ bucketStart: { gte: new Date(fromIso) } }, { bucketStart: { in: starts } }],
       },
     });
@@ -97,7 +99,7 @@ export async function replaceBuckets(
       data: rows.map((r) => ({
         ticker: r.ticker,
         bucketStart: r.bucketStart,
-        bucketSize,
+        bucketSize: scopedBucket,
         mentions: r.mentions,
         bullishCount: r.bullishCount,
         neutralCount: r.neutralCount,
@@ -178,7 +180,7 @@ export async function readSentiment(
   const groups = await prisma.tickerSocialMetricSnapshots.groupBy({
     by: ["ticker"],
     where: {
-      bucketSize: BUCKET_FOR_TIMEFRAME[timeframe],
+      bucketSize: communitySnapshotKey(BUCKET_FOR_TIMEFRAME[timeframe]),
       bucketStart: { gte: windowStart(timeframe) },
       ...(tickers?.length ? { ticker: { in: tickers } } : {}),
     },
@@ -213,7 +215,7 @@ export async function readTrend(
   const rows = await prisma.tickerSocialMetricSnapshots.findMany({
     where: {
       ticker: { in: symbols },
-      bucketSize: bucket,
+      bucketSize: communitySnapshotKey(bucket),
       bucketStart: { gte: windowStart(timeframe) },
     },
     orderBy: { bucketStart: "asc" },
@@ -247,6 +249,7 @@ export async function readMetricsMeta(): Promise<{
   isMock: boolean;
 } | null> {
   const row = await prisma.tickerSocialMetricSnapshots.findFirst({
+    where: { bucketSize: { in: BUCKET_SIZES.map(communitySnapshotKey) } },
     orderBy: { bucketStart: "desc" },
     select: { provider: true, source: true, isMock: true },
   });

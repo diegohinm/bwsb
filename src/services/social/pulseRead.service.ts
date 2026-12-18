@@ -1,3 +1,4 @@
+import { ACTIVE_REDDIT_COMMUNITIES, resolveEffectiveRedditCommunities, isActiveCommunity } from "../../config/redditCommunities.js";
 import { memoryCache } from "../cache/memoryCache.js";
 import {
   readLatestPulseMeta,
@@ -59,9 +60,7 @@ export async function getStoredSubredditPulse(params: {
   q?: string;
   subreddits?: readonly string[];
 }): Promise<SubredditPulseResponse> {
-  const selected = params.subreddits?.length
-    ? [...params.subreddits]
-    : [...TRACKED_SUBREDDIT_NAMES];
+  const selected = resolveEffectiveRedditCommunities(params.subreddits);
   const isSubset = selected.length < TRACKED_SUBREDDIT_NAMES.length;
 
   // Sorted, so `stocks,wallstreetbets` and `wallstreetbets,stocks` are one entry.
@@ -110,6 +109,7 @@ export async function getStoredSubredditPulse(params: {
     );
   }
 
+  response.availableSubreddits = [...ACTIVE_REDDIT_COMMUNITIES];
   memoryCache.set(key, response, READ_CACHE_SECONDS);
   return response;
 }
@@ -131,7 +131,7 @@ export async function getStoredTickerSocialFeed(params: {
   if (cached) return cached;
 
   const subreddit =
-    params.subreddit && params.subreddit !== "all"
+    params.subreddit && isActiveCommunity(params.subreddit)
       ? params.subreddit.replace(/^r\//i, "")
       : undefined;
 
@@ -147,10 +147,10 @@ export async function getStoredTickerSocialFeed(params: {
 
   let response: TickerSocialFeedResponse;
   if (items.length === 0 && !meta) {
-    response = await mockSocialDataProvider.getTickerSocialFeed(params);
+    response = await mockSocialDataProvider.getTickerSocialFeed({ ...params, subreddit: subreddit ?? (ACTIVE_REDDIT_COMMUNITIES.length === 1 ? ACTIVE_REDDIT_COMMUNITIES[0] : "all") });
     response.warning = WARN_NO_DATA;
   } else {
-    response = assembleTickerFeed(items, params, {
+    response = assembleTickerFeed(items, { ...params, subreddit }, {
       provider: (meta?.provider ?? items[0]?.provider ?? "mock") as TickerSocialFeedResponse["provider"],
       source: meta?.source ?? items[0]?.source ?? "mock",
       isMock: meta?.isMock ?? true,

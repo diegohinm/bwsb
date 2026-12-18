@@ -1,3 +1,4 @@
+import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { toDbRow, toDbRows } from "../lib/rows.js";
 import type { RedditPost } from "../types/domain.js";
@@ -26,6 +27,7 @@ export const postsRepository = {
   async search(term: string, limit = 5) {
     const rows = await prisma.redditPosts.findMany({
       where: {
+        subreddit: { in: [...ACTIVE_REDDIT_COMMUNITIES] },
         OR: [
           { title: { contains: term, mode: "insensitive" } },
           { bodyExcerpt: { contains: term, mode: "insensitive" } },

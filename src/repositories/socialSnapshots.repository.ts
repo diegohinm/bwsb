@@ -1,3 +1,4 @@
+import { communitySnapshotKey, resolveEffectiveRedditCommunities } from "../config/redditCommunities.js";
 import type { SocialComments, SocialPosts } from "@prisma/client";
 
 import { prisma } from "../lib/prisma.js";
@@ -341,7 +342,7 @@ export async function saveTrendingTickers(
 
   const created = await prisma.trendingTickerSnapshots.createMany({
     data: rows.map((r) => ({
-      timeframe: r.timeframe,
+      timeframe: communitySnapshotKey(r.timeframe),
       symbol: r.symbol.toUpperCase(),
       mentionCount: r.mentionCount,
       sentiment: r.sentiment,
@@ -383,8 +384,9 @@ export async function readSocialItems(params: {
   const where = {
     postedAt: { gte: new Date(params.sinceIso) },
     ...(params.ticker ? { tickers: { hasSome: [params.ticker.toUpperCase()] } } : {}),
-    ...(params.subreddit ? { subreddit: params.subreddit } : {}),
-    ...(params.subreddits?.length ? { subreddit: { in: [...params.subreddits] } } : {}),
+    subreddit: {
+      in: resolveEffectiveRedditCommunities(params.subreddits ?? (params.subreddit ? [params.subreddit] : undefined)),
+    },
   };
 
   const [posts, comments] = await Promise.all([
@@ -417,7 +419,10 @@ export async function readLatestPulseMeta(
   timeframe: PulseTimeframe,
 ): Promise<PulseSnapshotMeta | null> {
   const r = await prisma.subredditPulseSnapshots.findFirst({
-    where: { timeframe },
+    where: {
+      timeframe,
+      subreddit: { in: resolveEffectiveRedditCommunities().flatMap((name) => [name, `r/${name}`]) },
+    },
     orderBy: { snapshotAt: "desc" },
   });
   if (!r) return null;
@@ -460,7 +465,7 @@ export async function readLatestTrendingTickers(
   // Newest snapshot_at first, then only that batch — rows from an earlier run
   // must never be blended into the current strip.
   const newest = await prisma.trendingTickerSnapshots.aggregate({
-    where: { timeframe },
+    where: { timeframe: communitySnapshotKey(timeframe) },
     _max: { snapshotAt: true },
   });
   if (!newest._max.snapshotAt) return [];
@@ -469,7 +474,7 @@ export async function readLatestTrendingTickers(
   // Tickers directory uses (tickersRepository.listPopular) — so a ranked list
   // never reshuffles between two reads of the same batch.
   const rows = await prisma.trendingTickerSnapshots.findMany({
-    where: { timeframe, snapshotAt: newest._max.snapshotAt },
+    where: { timeframe: communitySnapshotKey(timeframe), snapshotAt: newest._max.snapshotAt },
     orderBy: [{ mentionCount: { sort: "desc", nulls: "last" } }, { symbol: "asc" }],
     take: limit,
   });

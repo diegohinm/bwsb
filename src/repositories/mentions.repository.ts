@@ -1,3 +1,4 @@
+import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { toDbRows } from "../lib/rows.js";
 import type { TickerMention } from "../types/domain.js";
@@ -18,10 +19,12 @@ const MENTION_COLUMNS = {
   createdAt: true,
 } as const;
 
+const subreddit = { in: [...ACTIVE_REDDIT_COMMUNITIES] };
+
 export const mentionsRepository = {
   async forTicker(ticker: string, limit = 100): Promise<TickerMention[]> {
     const rows = await prisma.tickerMentions.findMany({
-      where: { ticker },
+      where: { ticker, redditPosts: { subreddit } },
       select: MENTION_COLUMNS,
       orderBy: { createdAt: "desc" },
       take: limit,
@@ -32,7 +35,7 @@ export const mentionsRepository = {
   /** Mentions joined to the post they came from (the JOIN is an inner one). */
   async withPostForTicker(ticker: string, limit = 100) {
     const rows = await prisma.tickerMentions.findMany({
-      where: { ticker },
+      where: { ticker, redditPosts: { subreddit } },
       select: {
         ...MENTION_COLUMNS,
         redditPosts: {
@@ -58,7 +61,7 @@ export const mentionsRepository = {
 
   async stanceForTicker(ticker: string) {
     const rows = await prisma.tickerStanceEvents.findMany({
-      where: { ticker },
+      where: { ticker, subreddit },
       select: {
         ticker: true,
         subreddit: true,
@@ -87,6 +90,7 @@ export const mentionsRepository = {
       by: ["stance"],
       where: {
         ticker,
+        subreddit,
         ...(sinceIso ? { createdAt: { gte: new Date(sinceIso) } } : {}),
       },
       _count: { _all: true },
@@ -100,7 +104,7 @@ export const mentionsRepository = {
     // both columns and pivot stance into one row per subreddit here.
     const groups = await prisma.tickerStanceEvents.groupBy({
       by: ["subreddit", "stance"],
-      where: { ticker },
+      where: { ticker, subreddit },
       _count: { _all: true },
     });
 

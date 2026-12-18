@@ -204,3 +204,10 @@ export function effectiveCommunitiesFromQuery(raw: string | null | undefined): s
   if (!raw) return [...ACTIVE_REDDIT_COMMUNITIES];
   return resolveEffectiveRedditCommunities(raw.split(","));
 }
+
+// These snapshot tables have no community column. Partition their existing
+// text keys by the active set so legacy mixed aggregates remain untouched.
+// Public responses continue to use the original timeframe and bucket labels.
+export function communitySnapshotKey(window: string): string {
+  return `${window}:${[...ACTIVE_REDDIT_COMMUNITIES].sort().join(",")}`;
+}

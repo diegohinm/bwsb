@@ -5,7 +5,7 @@ import {
   savePulseSnapshot,
 } from "../repositories/socialSnapshots.repository.js";
 import { buildSubredditPulse } from "../services/social/pulseAggregator.service.js";
-import { redditConfig } from "../config/reddit.config.js";
+import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import type { PulseTimeframe } from "../services/social/socialData.types.js";
 
 /**
@@ -34,11 +34,8 @@ import type { PulseTimeframe } from "../services/social/socialData.types.js";
 const TIMEFRAME_HOURS: Record<string, number> = { "1h": 1, "6h": 6, "24h": 24, "7d": 24 * 7 };
 
 export async function refreshSocialPulse(): Promise<JobMetadata> {
-  // The communities to REPORT on: every tracked one, not just the ingested one.
-  // Aggregating stored rows costs nothing per community, so narrowing this would
-  // throw away history for no saving — the multi-community surfaces keep working
-  // on whatever has been collected, by this provider or by Arctic Shift.
-  const subreddits = [...redditConfig.subreddits];
+  // Keep archived communities out of current snapshots and their score denominators.
+  const subreddits = [...ACTIVE_REDDIT_COMMUNITIES];
 
   // The widest timeframe decides how far back to read; the narrower ones are
   // computed from the same rows rather than re-queried.
@@ -69,7 +66,7 @@ export async function refreshSocialPulse(): Promise<JobMetadata> {
 
   const perTimeframe: Record<string, number> = {};
   for (const timeframe of WORKER_PULSE_TIMEFRAMES as readonly PulseTimeframe[]) {
-    const aggregate = buildSubredditPulse(items, timeframe);
+    const aggregate = buildSubredditPulse(items, timeframe, subreddits);
     perTimeframe[timeframe] = await savePulseSnapshot(
       {
         timeframe,

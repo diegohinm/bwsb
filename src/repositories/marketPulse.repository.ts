@@ -1,3 +1,4 @@
+import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../lib/prisma.js";
@@ -62,12 +63,14 @@ export async function countStanceMentionGroups(params: {
              p.tickers, p.posted_at
         FROM social_posts p
        WHERE p.posted_at >= ${since} AND p.posted_at < ${until}
+         AND p.subreddit IN (${Prisma.join([...ACTIVE_REDDIT_COMMUNITIES])})
          AND cardinality(p.tickers) > 0
       UNION ALL
       SELECT c.id, 'comment'::text AS kind, c.provider, c.subreddit, c.stance,
              c.tickers, c.posted_at
         FROM social_comments c
        WHERE c.posted_at >= ${since} AND c.posted_at < ${until}
+         AND c.subreddit IN (${Prisma.join([...ACTIVE_REDDIT_COMMUNITIES])})
          AND cardinality(c.tickers) > 0
     ),
     mentions AS (
@@ -167,7 +170,13 @@ export async function readLatestMarketPulse(
   timeframe: PulseTimeframe,
 ): Promise<StoredMarketPulse | null> {
   const r = await prisma.marketPulseSnapshots.findFirst({
-    where: { timeframe },
+    where: {
+      timeframe,
+      OR: [
+        { subreddits: { equals: [...ACTIVE_REDDIT_COMMUNITIES].sort() } },
+        { subreddits: { isEmpty: true } },
+      ],
+    },
     orderBy: { snapshotAt: "desc" },
   });
   if (!r) return null;

@@ -52,6 +52,16 @@ function quote(overrides: Partial<StoredQuote> = {}): StoredQuote {
 }
 
 describe("refreshTickerStrip — counting", () => {
+  it("excludes inactive history even when it would dominate the ranking", () => {
+    const ranking = rankTrending([
+      item({ tickers: ["NVDA"] }),
+      item({ subreddit: "stocks", tickers: ["NVDA", "OLD"] }),
+      item({ subreddit: "options", tickers: ["OLD"] }),
+    ], "24h");
+    assert.deepEqual(ranking.top.map((row) => row.symbol), ["NVDA"]);
+    assert.equal(ranking.real.length, 1);
+  });
+
   it("never counts mock-provider content as a mention", () => {
     const items = [
       item({ tickers: ["NVDA"] }),

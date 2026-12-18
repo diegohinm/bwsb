@@ -1,4 +1,4 @@
-import { effectiveCommunitiesFromQuery } from "../config/redditCommunities.js";
+import { effectiveCommunitiesFromQuery, isActiveCommunity } from "../config/redditCommunities.js";
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
@@ -153,5 +153,5 @@ pulseRouter.get(
 
 /** GET /api/pulse/meta — tracked subreddits + supported timeframes. */
 pulseRouter.get("/pulse/meta", (_req, res) => {
-  ok(res, { timeframes: PULSE_TIMEFRAMES, trackedSubreddits: TRACKED_SUBREDDITS });
+  ok(res, { timeframes: PULSE_TIMEFRAMES, trackedSubreddits: TRACKED_SUBREDDITS.filter((s) => isActiveCommunity(s.name)) });
 });

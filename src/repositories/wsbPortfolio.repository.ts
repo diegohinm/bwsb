@@ -1,3 +1,4 @@
+import { communitySnapshotKey } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { num } from "../lib/numeric.js";
 import type {
@@ -62,7 +63,7 @@ export async function saveWsbPortfolioSnapshot(
   snapshotAt: string,
 ): Promise<{ summary: number; options: number; stocks: number }> {
   const common = {
-    timeframe: input.timeframe,
+    timeframe: communitySnapshotKey(input.timeframe),
     provider: input.provider,
     source: input.source,
     isMock: input.isMock,
@@ -137,7 +138,7 @@ async function newestRun(
   timeframe: WsbTimeframe,
 ): Promise<{ snapshotAt: Date; meta: WsbSnapshotMeta } | null> {
   const row = await prisma.wsbPortfolioSummarySnapshots.findFirst({
-    where: { timeframe },
+    where: { timeframe: communitySnapshotKey(timeframe) },
     orderBy: { snapshotAt: "desc" },
     select: { snapshotAt: true, provider: true, source: true, isMock: true, warning: true },
   });
@@ -159,7 +160,7 @@ export async function readWsbPortfolioSummary(
   timeframe: WsbTimeframe,
 ): Promise<{ summary: WsbPortfolioSummary; meta: WsbSnapshotMeta } | null> {
   const row = await prisma.wsbPortfolioSummarySnapshots.findFirst({
-    where: { timeframe },
+    where: { timeframe: communitySnapshotKey(timeframe) },
     orderBy: { snapshotAt: "desc" },
   });
   if (!row) return null;
@@ -220,7 +221,7 @@ export async function readWsbOptionPositions(q: OptionPageQuery): Promise<{
   const snapshotAt = run.snapshotAt;
 
   const where = {
-    timeframe: q.timeframe,
+    timeframe: communitySnapshotKey(q.timeframe),
     snapshotAt,
     ...(q.durationBucket ? { durationBucket: q.durationBucket } : {}),
   };
@@ -266,7 +267,7 @@ export async function readWsbStockPositions(q: {
 }): Promise<{ items: WsbStockPosition[]; total: number; meta: WsbSnapshotMeta | null }> {
   const run = await newestRun(q.timeframe);
   if (!run) return { items: [], total: 0, meta: null };
-  const where = { timeframe: q.timeframe, snapshotAt: run.snapshotAt };
+  const where = { timeframe: communitySnapshotKey(q.timeframe), snapshotAt: run.snapshotAt };
   const [rows, total] = await Promise.all([
     prisma.wsbStockPositionSnapshots.findMany({
       where,
@@ -303,7 +304,7 @@ export async function readWsbCryptoPositions(q: {
 }): Promise<{ items: WsbCryptoPosition[]; total: number; meta: WsbSnapshotMeta | null }> {
   const run = await newestRun(q.timeframe);
   if (!run) return { items: [], total: 0, meta: null };
-  const where = { timeframe: q.timeframe, snapshotAt: run.snapshotAt };
+  const where = { timeframe: communitySnapshotKey(q.timeframe), snapshotAt: run.snapshotAt };
   const [rows, total] = await Promise.all([
     prisma.wsbCryptoPositionSnapshots.findMany({
       where,

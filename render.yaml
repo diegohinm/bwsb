@@ -48,6 +48,8 @@ services:
         value: production
       - key: SERVICE_ROLE
         value: api
+      - key: REDDIT_ACTIVE_COMMUNITIES
+        value: wallstreetbets
       - key: FRONTEND_ORIGIN
         sync: false
       - key: BACKEND_URL
@@ -164,13 +166,12 @@ services:
       # ── THE subreddit list ───────────────────────────────────────────────
       # One variable for every provider; the order is the worker's rotation
       # order. Changing it requires a worker restart.
-      - key: REDDIT_SUBREDDITS
-        value: wallstreetbets,stocks,options,investing,pennystocks
+      - key: REDDIT_ACTIVE_COMMUNITIES
+        value: wallstreetbets
 
       # ── Arctic Shift paced worker ────────────────────────────────────────
       # ONE request every five minutes for the whole system, round-robin over
-      # REDDIT_SUBREDDITS: 12 requests/hour, each community roughly every 25
-      # minutes. While this is true it REPLACES REDDIT_INGESTION_ENABLED as the
+      # active communities. While this is true it REPLACES REDDIT_INGESTION_ENABLED as the
       # Reddit path — running both would multiply requests by the list length.
       #
       # Two instances of this service are safe: they serialize through a lease

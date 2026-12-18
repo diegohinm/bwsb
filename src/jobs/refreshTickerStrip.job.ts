@@ -1,4 +1,5 @@
 import { WORKER_PULSE_TIMEFRAMES } from "../config/ingestion.js";
+import { ACTIVE_REDDIT_COMMUNITIES, isActiveCommunity } from "../config/redditCommunities.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import {
   readLatestQuotes,
@@ -52,7 +53,7 @@ function sentimentOf(stance: SocialStance) {
 
 /** Content from a real Reddit source. The mock provider's items are excluded. */
 export function realSocialItems(items: SocialPostItem[]): SocialPostItem[] {
-  return items.filter((it) => it.provider !== "mock");
+  return items.filter((it) => it.provider !== "mock" && isActiveCommunity(it.subreddit));
 }
 
 /** Every real provider that contributed content, stable and human-readable. */
@@ -70,7 +71,7 @@ export interface TrendingRanking {
 export function rankTrending(items: SocialPostItem[], timeframe: PulseTimeframe): TrendingRanking {
   const real = realSocialItems(items);
   if (real.length === 0) return { real, top: [] };
-  const top = buildSubredditPulse(real, timeframe).topMentioned.slice(0, MAX_TICKERS_PER_TIMEFRAME);
+  const top = buildSubredditPulse(real, timeframe, ACTIVE_REDDIT_COMMUNITIES).topMentioned.slice(0, MAX_TICKERS_PER_TIMEFRAME);
   return { real, top };
 }
 

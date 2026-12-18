@@ -1,3 +1,5 @@
+import { Prisma } from "@prisma/client";
+import { ACTIVE_REDDIT_COMMUNITIES, communitySnapshotKey } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { toDbRow, toDbRows } from "../lib/rows.js";
 import type { Ticker } from "../types/domain.js";
@@ -94,7 +96,7 @@ export const tickersRepository = {
     const [catalog, newest] = await Promise.all([
       this.listAll(q),
       prisma.trendingTickerSnapshots.aggregate({
-        where: { timeframe },
+        where: { timeframe: communitySnapshotKey(timeframe) },
         _max: { snapshotAt: true },
       }),
     ]);
@@ -108,7 +110,7 @@ export const tickersRepository = {
     }
 
     const trending = await prisma.trendingTickerSnapshots.findMany({
-      where: { timeframe, snapshotAt },
+      where: { timeframe: communitySnapshotKey(timeframe), snapshotAt },
       select: { symbol: true, mentionCount: true },
     });
     const mentions = new Map(trending.map((r) => [r.symbol.toUpperCase(), r.mentionCount ?? 0]));
@@ -207,22 +209,32 @@ export const tickersRepository = {
     since.setUTCHours(0, 0, 0, 0);
     since.setUTCDate(since.getUTCDate() - days);
 
-    const rows = await prisma.tickerDailyMetrics.findMany({
-      where: { ticker, day: { gte: since } },
-      select: {
-        ticker: true,
-        day: true,
-        mentions: true,
-        uniqueAuthors: true,
-        bullish: true,
-        bearish: true,
-        neutral: true,
-        sentimentScore: true,
-        mentionShare: true,
-      },
-      orderBy: { day: "asc" },
-    });
-    return toDbRows("TickerDailyMetrics", rows);
+    // Legacy daily rollups have no community attribution. Count active items
+    // directly so a mixed historical day cannot enter the General chart.
+    const scope = Prisma.join([...ACTIVE_REDDIT_COMMUNITIES]);
+    return prisma.$queryRaw(Prisma.sql`
+      WITH items AS (
+        SELECT posted_at, author_hash, stance, tickers FROM social_posts
+        WHERE posted_at >= ${since} AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+        UNION ALL
+        SELECT posted_at, author_hash, stance, tickers FROM social_comments
+        WHERE posted_at >= ${since} AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+      ), daily AS (
+        SELECT (posted_at AT TIME ZONE 'UTC')::date AS day,
+               count(*) FILTER (WHERE matched)::int AS mentions,
+               count(DISTINCT author_hash) FILTER (WHERE matched)::int AS unique_authors,
+               count(*) FILTER (WHERE matched AND stance = 'bullish')::int AS bullish,
+               count(*) FILTER (WHERE matched AND stance = 'bearish')::int AS bearish,
+               count(*) FILTER (WHERE matched AND stance = 'neutral')::int AS neutral,
+               sum(cardinality(tickers)) AS total
+        FROM (SELECT *, ${ticker} = ANY(tickers) AS matched FROM items) scoped
+        GROUP BY 1
+      )
+      SELECT ${ticker}::text AS ticker, day, mentions, unique_authors, bullish, bearish, neutral,
+             (bullish - bearish)::float / mentions AS sentiment_score,
+             mentions::float / total AS mention_share
+      FROM daily WHERE mentions > 0 ORDER BY day
+    `);
   },
 
   async narratives(ticker: string) {

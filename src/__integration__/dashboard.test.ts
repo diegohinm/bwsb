@@ -8,7 +8,11 @@ import { once } from "node:events";
 import { disconnectPrisma, prisma } from "../lib/prisma.js";
 import { dashboardRouter } from "../routes/dashboard.routes.js";
 import { yoloArenaRouter } from "../routes/yoloArena.routes.js";
+import { SUPPORTED_REDDIT_COMMUNITIES, isActiveCommunity } from "../config/redditCommunities.js";
 import { refreshTickerStrip } from "../jobs/refreshTickerStrip.job.js";
+import { refreshTickerSocialMetrics } from "../jobs/refreshTickerSocialMetrics.job.js";
+import { readSentiment, readTrend } from "../repositories/tickerSocialMetrics.repository.js";
+import { tickersRepository } from "../repositories/tickers.repository.js";
 import { refreshMarketPulse } from "../jobs/refreshMarketPulse.job.js";
 import { runJobOnce } from "../lib/jobRunner.js";
 
@@ -69,6 +73,23 @@ test("dashboard reads persisted job outputs and keeps unresolved Banbets unscore
     SELECT 'dashboard-'||n, CASE WHEN n=0 THEN 'mock' ELSE 'arctic_shift' END,
     'wallstreetbets','Excerpt '||n,ARRAY['AAPL'],'bullish',100-n,now()-interval '1 minute'
     FROM generate_series(0,50)n`;
+  const inactive = SUPPORTED_REDDIT_COMMUNITIES.find((name) => !isActiveCommunity(name));
+  assert(inactive);
+  await prisma.$executeRaw`INSERT INTO social_posts
+    (external_id,provider,subreddit,title,tickers,stance,score,posted_at)
+    VALUES ('archived','arctic_shift',${inactive},'Archived',ARRAY['AAPL','OLD'],'bearish',999,now())`;
+  await prisma.tickerSocialMetricSnapshots.create({
+    data: { ticker: "AAPL", bucketStart: new Date(), bucketSize: "1h", mentions: 999 },
+  });
+  await refreshTickerSocialMetrics();
+  const trend = await readTrend(["AAPL", "OLD"], "24h");
+  assert.equal(trend.series[0].points.reduce((sum, p) => sum + p.mentions, 0), 51);
+  assert.deepEqual(trend.series[1].points, []);
+  assert.equal((await readSentiment("24h")).get("AAPL")?.bearishPct, 0);
+  const daily = await tickersRepository.dailyMetrics("AAPL") as { mentions: number }[];
+  assert.equal(daily.reduce((sum, row) => sum + row.mentions, 0), 51);
+  assert.equal(await prisma.tickerSocialMetricSnapshots.count({ where: { mentions: 999 } }), 1);
+  assert.equal(await prisma.socialPosts.count({ where: { externalId: "archived" } }), 1);
   assert(await runJobOnce("refreshTickerStrip", refreshTickerStrip));
   assert(await runJobOnce("refreshMarketPulse", refreshMarketPulse));
   const table = await get<Snapshot>("dashboard/trending-tickers");

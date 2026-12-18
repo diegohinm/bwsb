@@ -1,3 +1,4 @@
+import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { prisma } from "../lib/prisma.js";
 import {
@@ -43,7 +44,7 @@ function floorTo(date: Date, sizeMs: number): Date {
 }
 
 async function readItems(sinceIso: string): Promise<Item[]> {
-  const where = { postedAt: { gte: new Date(sinceIso) } };
+  const where = { subreddit: { in: [...ACTIVE_REDDIT_COMMUNITIES] }, postedAt: { gte: new Date(sinceIso) } };
   const select = { postedAt: true, tickers: true, stance: true } as const;
   const [posts, comments] = await Promise.all([
     prisma.socialPosts.findMany({ where, select }),
@@ -105,7 +106,7 @@ export async function refreshTickerSocialMetrics(): Promise<JobMetadata> {
 
   // Provenance follows the content the metrics were derived from.
   const sample = await prisma.socialPosts.findFirst({
-    where: { postedAt: { gte: new Date(now - widest) } },
+    where: { subreddit: { in: [...ACTIVE_REDDIT_COMMUNITIES] }, postedAt: { gte: new Date(now - widest) } },
     orderBy: { postedAt: "desc" },
     select: { provider: true, source: true },
   });

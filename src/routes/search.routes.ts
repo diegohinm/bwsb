@@ -1,3 +1,4 @@
+import { isActiveCommunity } from "../config/redditCommunities.js";
 import { Router } from "express";
 
 import { ok, asyncHandler } from "../lib/response.js";
@@ -44,7 +45,7 @@ async function resolveTickers(term: string, limit: number): Promise<Ticker[]> {
 function resolveSubreddits(term: string, limit = 5) {
   const q = term.trim().toLowerCase();
   if (!q) return [];
-  return TRACKED_SUBREDDITS.filter(
+  return TRACKED_SUBREDDITS.filter((s) => isActiveCommunity(s.name)).filter(
     (s) =>
       s.name.toLowerCase().includes(q) ||
       s.shortLabel.toLowerCase().includes(q),
