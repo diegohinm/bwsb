@@ -11,7 +11,9 @@ import { fromStored } from "../market-data/marketRead.service.js";
 import { isRegularSession } from "../market-data/marketData.util.js";
 import type { MarketDataDisplayMode } from "../market-data/marketData.types.js";
 import { latestRegularSessionOpen } from "../market/usMarketCalendar.js";
-import type { PulseTimeframe, SocialStance } from "../social/socialData.types.js";
+import { PULSE_TIMEFRAME_MS, type PulseTimeframe, type SocialStance } from "../social/socialData.types.js";
+import { readLatestRankingRun } from "../../repositories/workerRuns.repository.js";
+import { readRedditCoverage, utcMinute, type RedditCoverage } from "./redditCoverage.js";
 
 /**
  * Dashboard ticker strip: the moving tape at the top of the Dashboard.
@@ -106,6 +108,17 @@ export interface TickerStripMeta {
     /** Quoted symbols whose price predates the latest regular session. */
     stale: number;
   };
+  /**
+   * How far INGESTED Reddit content reaches into the ranking's window
+   * (services/dashboard/redditCoverage.ts). Null when it was not read.
+   */
+  coverage: RedditCoverage | null;
+  /**
+   * When the newest ranking is EMPTY, the time of the last non-empty one — for
+   * a tooltip ("last ranking with rows: …"). Its rows are NOT served: a ranking
+   * superseded by an empty one is history, not the current ranking.
+   */
+  lastRankingAt: string | null;
   warning: string | null;
 }
 
@@ -156,7 +169,9 @@ function toStripQuote(
   marketOpen: boolean,
   sessionOpen: Date | null,
 ): TickerStripQuote {
-  const labelled = fromStored(q, marketOpen);
+  // The strip's own clock and session — so "outdated" (and therefore "last
+  // close") is judged exactly as `isStale` below, never against another `now`.
+  const labelled = fromStored(q, marketOpen, sessionOpen);
   const observedMs = q.observedAt ? Date.parse(q.observedAt) : NaN;
   const isStale =
     Number.isNaN(observedMs) || (sessionOpen != null && observedMs < sessionOpen.getTime());
@@ -182,6 +197,13 @@ function dominant(values: string[]): string | null {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
 }
 
+/** The newest healthy ranking run (repositories/workerRuns#readLatestRankingRun). */
+export interface LatestRankingRun {
+  snapshotAt: string;
+  /** Rows that run wrote for this timeframe; null when it did not report it. */
+  rows: number | null;
+}
+
 export interface AssembleInput {
   timeframe: PulseTimeframe;
   limit: number;
@@ -190,6 +212,32 @@ export interface AssembleInput {
   now: Date;
   marketOpen: boolean;
   staleAfterSeconds: number;
+  /** Omitted/null → judged from the stored batch alone, as before. */
+  latestRun?: LatestRankingRun | null;
+  coverage?: RedditCoverage | null;
+}
+
+/**
+ * The ranking that is CURRENT, given the newest stored batch and the newest run.
+ *
+ * Only non-empty batches are stored, so after a run that found nothing to rank
+ * the table still returns the previous batch. That batch is not the current
+ * ranking — the newest ranking is empty — and serving it (as "stale") recycles
+ * an old Top N as if it described the window. Pure — exported for tests.
+ */
+export function currentRanking(
+  rows: StoredTrendingTicker[],
+  latestRun: LatestRankingRun | null | undefined,
+): { snapshotAt: string | null; rows: StoredTrendingTicker[]; lastRankingAt: string | null } {
+  const batchAt = rows[0]?.snapshotAt ?? null;
+  if (
+    latestRun &&
+    latestRun.rows === 0 &&
+    (!batchAt || Date.parse(latestRun.snapshotAt) > Date.parse(batchAt))
+  ) {
+    return { snapshotAt: latestRun.snapshotAt, rows: [], lastRankingAt: batchAt };
+  }
+  return { snapshotAt: batchAt, rows, lastRankingAt: null };
 }
 
 /**
@@ -197,9 +245,11 @@ export interface AssembleInput {
  * database and the clock passed in. Exported for tests.
  */
 export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
-  const { timeframe, limit, rows, quotes, now, marketOpen, staleAfterSeconds } = input;
+  const { timeframe, limit, quotes, now, marketOpen, staleAfterSeconds } = input;
+  const coverage = input.coverage ?? null;
 
-  const snapshotAt = rows[0]?.snapshotAt ?? null;
+  const current = currentRanking(input.rows, input.latestRun);
+  const { snapshotAt, rows, lastRankingAt } = current;
   const verified = rows.filter(isVerifiedRow).slice(0, limit);
 
   // The bar a "current" price would come from: the latest session that had
@@ -232,10 +282,22 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
   const staleQuotes = served.filter((q) => q.isStale).length;
 
   let warning: string | null = null;
-  if (status === "empty") {
-    warning = snapshotAt ? WARN_NO_VERIFIED_ROWS : WARN_NO_SNAPSHOT;
+  if (status === "empty" && coverage?.status === "none") {
+    // The ranking is empty because nothing was INGESTED for the window — not
+    // because Reddit named no tickers. Say which.
+    warning = coverage.newestItemAt
+      ? `No Reddit content has been ingested for this window; the newest stored item was posted ` +
+        `${utcMinute(coverage.newestItemAt)}. There is no current ranking.`
+      : "Reddit ingestion has not stored any content yet. There is no current ranking.";
+  } else if (status === "empty") {
+    warning = lastRankingAt
+      ? `The latest ranking (${snapshotAt}) found no verified Reddit ticker mentions in the window.`
+      : snapshotAt ? WARN_NO_VERIFIED_ROWS : WARN_NO_SNAPSHOT;
   } else if (status === "stale") {
     warning = `Ranking last refreshed ${snapshotAt}; the ingestion worker has not published a newer one.`;
+  } else if (coverage?.status === "partial" && coverage.newestItemAt) {
+    warning = `Partial data: ingested Reddit content reaches only ${utcMinute(coverage.newestItemAt)}, ` +
+      `before the end of the window.`;
   } else if (missing > 0) {
     warning = `${missing} symbol(s) have no stored quote yet — mentions only.`;
   }
@@ -260,6 +322,8 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
         missing,
         stale: staleQuotes,
       },
+      coverage,
+      lastRankingAt,
       warning,
     },
   };
@@ -278,10 +342,23 @@ export async function loadTickerStripInput(params: {
 }): Promise<AssembleInput> {
   const { timeframe, limit } = params;
   const now = params.now ?? new Date();
+  const staleAfterSeconds = stripStaleAfterSeconds();
 
-  const rows = await readLatestTrendingTickers(timeframe, SNAPSHOT_READ_LIMIT);
-  const symbols = rows.filter(isVerifiedRow).slice(0, limit).map((r) => r.symbol);
-  const quotes = await readLatestQuotes(symbols);
+  const [rows, latestRun] = await Promise.all([
+    readLatestTrendingTickers(timeframe, SNAPSHOT_READ_LIMIT),
+    readLatestRankingRun(timeframe),
+  ]);
+  const current = currentRanking(rows, latestRun);
+  const symbols = current.rows.filter(isVerifiedRow).slice(0, limit).map((r) => r.symbol);
+
+  // The window the CURRENT ranking describes: the timeframe ending when it was
+  // computed (or ending now, when there is no ranking at all).
+  const windowEnd = current.snapshotAt ?? now.toISOString();
+  const windowStart = new Date(Date.parse(windowEnd) - PULSE_TIMEFRAME_MS[timeframe]).toISOString();
+  const [quotes, coverage] = await Promise.all([
+    readLatestQuotes(symbols),
+    readRedditCoverage({ windowStart, windowEnd, toleranceSeconds: staleAfterSeconds }),
+  ]);
 
   return {
     timeframe,
@@ -290,7 +367,9 @@ export async function loadTickerStripInput(params: {
     quotes,
     now,
     marketOpen: isRegularSession(now),
-    staleAfterSeconds: stripStaleAfterSeconds(),
+    staleAfterSeconds,
+    latestRun,
+    coverage,
   };
 }
 

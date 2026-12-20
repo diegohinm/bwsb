@@ -3,14 +3,21 @@ import { SERVICE_ROLE } from "../../config/serviceRole.js";
 import { memoryCache } from "../cache/memoryCache.js";
 import {
   readLatestRunPerJob,
+  readLastRunWithStatus,
   readLastSuccess,
   readLastSuccessPerJob,
   readRecentErrors,
 } from "../../repositories/workerRuns.repository.js";
 import { assessWorkerHealth } from "../ingestion/workerHealth.js";
+import {
+  REDDIT_SYNC_JOBS,
+  describeSocialIngestion,
+  type SocialIngestionRouting,
+} from "../ingestion/socialIngestionStatus.js";
 import { scheduledWorkerJobs } from "../../config/workerSchedule.js";
 import { readLatestPulseMeta } from "../../repositories/socialSnapshots.repository.js";
-import { getSocialDataProvider } from "./socialDataProvider.factory.js";
+import { FALLBACK_SOURCE, PRIMARY_SOURCE } from "../reddit/redditSourceRouter.js";
+import { newestRedditItemAt } from "../dashboard/redditCoverage.js";
 import {
   getStoredSubredditPulse,
   getStoredTickerSocialFeed,
@@ -71,35 +78,42 @@ export async function getTickerSocialFeed(params: {
   return getStoredTickerSocialFeed(params);
 }
 
+/** The Reddit ingestion routing as THIS process's environment describes it. */
+function socialIngestionRouting(): SocialIngestionRouting {
+  return {
+    primary: PRIMARY_SOURCE,
+    fallback: env.MINDCASE_FALLBACK_ENABLED ? FALLBACK_SOURCE : null,
+    scope: "api_process",
+  };
+}
+
 /**
- * Configured provider health. Config-only (no network): it reports whether the
- * provider the WORKER would use is set up, so a misconfiguration is visible from
- * the API without the API ever touching the upstream.
+ * Configured Reddit ingestion provider. Config-only (no network, no DB).
+ *
+ * Describes the Reddit SOURCE ROUTER — the only thing that collects Reddit data
+ * (services/reddit/redditSourceRouter.ts): Arctic Shift as primary, needing no
+ * credentials, and the metered Mindcase fallback when MINDCASE_FALLBACK_ENABLED.
+ *
+ * It used to report the `SOCIAL_DATA_PROVIDER` factory (default "mock"). That
+ * variable no longer selects what is ingested — the router replaced it — so the
+ * status said "mock" while every stored row, snapshot and response said
+ * "arctic_shift". Which provider the worker ACTUALLY used, from its own run
+ * records, is in `/api/ingestion/status` → `socialIngestion`.
  */
 export async function getSocialProviderStatus(): Promise<SocialProviderStatus> {
-  if ((env.SOCIAL_DATA_PROVIDER as string) === "off") {
-    return {
-      provider: "mock",
-      status: "mock",
-      source: "mock",
-      networkAccess: false,
-      message: "SOCIAL_DATA_PROVIDER=off — social ingestion disabled, serving demo data.",
-      updatedAt: new Date().toISOString(),
-    };
-  }
-  const provider = getSocialDataProvider();
-  try {
-    return await provider.getStatus();
-  } catch (err) {
-    return {
-      provider: provider.name,
-      status: "error",
-      source: provider.name,
-      networkAccess: false,
-      message: err instanceof Error ? err.message : String(err),
-      updatedAt: new Date().toISOString(),
-    };
-  }
+  const routing = socialIngestionRouting();
+  return {
+    provider: routing.primary as SocialProviderStatus["provider"],
+    status: "ready",
+    source: routing.primary,
+    networkAccess: false,
+    message:
+      `Reddit ingestion router: primary=${routing.primary} (no credentials required), ` +
+      `fallback=${routing.fallback ?? "disabled"} — as configured for this API process; the ` +
+      `worker uses its own environment. This process reads stored data only. ` +
+      `Ingestion health: /api/ingestion/status.`,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 /** Jobs whose health is surfaced on the status endpoint. */
@@ -130,11 +144,14 @@ export async function getIngestionStatus() {
   });
   const freshnessByJob = new Map(health.jobs.map((j) => [j.jobName, j]));
 
-  const [marketSuccesses, socialSuccesses, pulseMetas] = await Promise.all([
-    Promise.all(MARKET_JOBS.map((j) => readLastSuccess(j))),
-    Promise.all(SOCIAL_JOBS.map((j) => readLastSuccess(j))),
-    Promise.all(PULSE_TIMEFRAMES.map((tf) => readLatestPulseMeta(tf))),
-  ]);
+  const [marketSuccesses, socialSuccesses, pulseMetas, syncRunsWithNewItems, newestItemAt] =
+    await Promise.all([
+      Promise.all(MARKET_JOBS.map((j) => readLastSuccess(j))),
+      Promise.all(SOCIAL_JOBS.map((j) => readLastSuccess(j))),
+      Promise.all(PULSE_TIMEFRAMES.map((tf) => readLatestPulseMeta(tf))),
+      Promise.all(REDDIT_SYNC_JOBS.map((j) => readLastRunWithStatus(j, "success"))),
+      newestRedditItemAt(),
+    ]);
 
   const newest = (times: (string | null | undefined)[]): string | null =>
     times.filter((t): t is string => Boolean(t)).sort().at(-1) ?? null;
@@ -142,14 +159,37 @@ export async function getIngestionStatus() {
   const lastMarketSuccess = newest(marketSuccesses.map((r) => r?.finishedAt));
   const lastSocialSuccess = newest(socialSuccesses.map((r) => r?.finishedAt));
   const lastPulseSnapshot = newest(pulseMetas.map((m) => m?.snapshotAt));
+  const newestPulseMeta =
+    pulseMetas
+      .filter((m): m is NonNullable<typeof m> => Boolean(m?.snapshotAt))
+      .sort((a, b) => Date.parse(b.snapshotAt) - Date.parse(a.snapshotAt))[0] ?? null;
+
+  const socialIngestion = describeSocialIngestion({
+    latestRuns,
+    lastRunsWithNewItems: syncRunsWithNewItems,
+    snapshot: {
+      provider: newestPulseMeta?.provider ?? null,
+      isMock: newestPulseMeta?.isMock ?? null,
+      snapshotAt: newestPulseMeta?.snapshotAt ?? null,
+    },
+    routing: socialIngestionRouting(),
+    newestStoredItemAt: newestItemAt,
+    staleAfterSecondsByJob: new Map(
+      REDDIT_SYNC_JOBS.map((j) => [j, freshnessByJob.get(j)?.staleAfterSeconds ?? null]),
+    ),
+    now: new Date(),
+  });
 
   return {
     service: {
       role: SERVICE_ROLE,
       readsFrom: "database",
-      configuredSocialProvider: env.SOCIAL_DATA_PROVIDER,
+      // The provider the worker's own run records name (see socialIngestion) —
+      // not SOCIAL_DATA_PROVIDER, which no longer selects what is ingested.
+      configuredSocialProvider: socialIngestion.provider ?? socialIngestion.routing.primary,
       configuredMarketProvider: env.MARKET_DATA_PROVIDER,
     },
+    socialIngestion,
     worker: {
       // ok | degraded (stale or failing jobs) | down (silent) | unknown.
       status: health.status,

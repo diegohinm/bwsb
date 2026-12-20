@@ -125,13 +125,51 @@ describe("buildSubredditPulse — community scoping", () => {
     // Dropping the bearish communities must move the score up, and a
     // bearish-only selection must land below the all-communities score.
     assert.ok(
-      pair.overall.score > all.overall.score,
+      pair.overall.score! > all.overall.score!,
       `expected ${pair.overall.score} > ${all.overall.score}`,
     );
     assert.ok(
-      bearOnly.overall.score < all.overall.score,
+      bearOnly.overall.score! < all.overall.score!,
       `expected ${bearOnly.overall.score} < ${all.overall.score}`,
     );
+  });
+
+  it("reports an empty window as insufficient — no score, label or narrative", () => {
+    const { overall, subreddits } = buildSubredditPulse([], "24h", ["wallstreetbets"]);
+    assert.deepEqual(overall, {
+      status: "insufficient",
+      sampleSize: 0,
+      score: null,
+      label: null,
+      description: null,
+      changePct: null,
+    });
+    // The formula's neutral midpoint (50 "Cautious Retail") must never stand in
+    // for a reading of a window that holds nothing.
+    const row = subreddits[0];
+    assert.equal(row.mentions, 0);
+    assert.equal(row.stance, null);
+    assert.equal(row.sentiment, null);
+    assert.equal(row.mood, null);
+    assert.equal(row.sentimentSplit, null);
+    assert.equal(row.changePct, null);
+    assert.doesNotMatch(row.explanation, /tilt|bullish|bearish|neutral/i);
+  });
+
+  it("scores a window with items and reports its sample size", () => {
+    const { overall } = buildSubredditPulse(ITEMS, "24h", PAIR);
+    assert.equal(overall.status, "ok");
+    assert.equal(overall.sampleSize, 5);
+    assert.equal(typeof overall.score, "number");
+    assert.equal(typeof overall.label, "string");
+  });
+
+  it("gives a quiet community in the selection no sentiment of its own", () => {
+    const { subreddits } = buildSubredditPulse(ITEMS, "24h", [...PAIR, "pennystocks"]);
+    const quiet = subreddits.find((s) => s.subreddit === "r/pennystocks")!;
+    assert.equal(quiet.mentions, 0);
+    assert.equal(quiet.stance, null);
+    assert.equal(quiet.mood, null);
   });
 
   it("derives emerging tickers only from the selected communities", () => {

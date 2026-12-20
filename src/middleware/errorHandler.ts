@@ -1,5 +1,10 @@
 import { type NextFunction, type Request, type Response } from "express";
 
+import {
+  DATABASE_UNAVAILABLE_BODY,
+  DATABASE_UNAVAILABLE_RETRY_AFTER_SECONDS,
+  isDatabaseUnavailableError,
+} from "../lib/databaseErrors.js";
 import { logRequestError } from "./requestLogging.js";
 
 /**
@@ -45,5 +50,16 @@ export function errorHandler(
   // Log the real error server-side (structured, redacted, with the request ID);
   // return a generic message to the client.
   logRequestError(err, req);
+
+  // A database that cannot be reached is a dependency outage, not a bug in the
+  // route: 503 + a fixed code, so the client (and an auditor) can tell the two
+  // apart without server logs. Still an error — no route turns it into data.
+  // The driver's message, which names the host, stays in the log above.
+  if (isDatabaseUnavailableError(err)) {
+    res.setHeader("Retry-After", String(DATABASE_UNAVAILABLE_RETRY_AFTER_SECONDS));
+    res.status(503).json(DATABASE_UNAVAILABLE_BODY);
+    return;
+  }
+
   res.status(500).json({ error: "Internal server error" });
 }

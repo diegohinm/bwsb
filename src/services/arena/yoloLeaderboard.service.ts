@@ -6,14 +6,7 @@ import { YOLO_SCORE_CONFIG } from "./yoloScore.config.js";
 import { yoloPeriodBounds, type YoloPeriod } from "./yoloPeriods.js";
 
 /**
- * THE ARENA LEADERBOARDS — two of them, never merged.
- *
- * A banbet was made on Reddit under r/wallstreetbets' rules, with an entry
- * price we reconstructed. A YoloBet was made here, with an entry price we
- * froze from a live quote at the moment of placing. Those are different
- * evidentiary standards, so their scores are reported side by side and never
- * summed into a single "total". A combined number would imply the two are
- * commensurable, and they are not.
+ * Source rankings stay independent. The gated Global board reads the same records.
  *
  * RANKED BY YOLO SCORE, NOT WIN RATE. Win rate answers "how often is this user
  * right?"; the score answers "how impressive were the calls?". Both are shown,
@@ -386,7 +379,7 @@ export async function readYoloLeaderboard(params: {
     const aw = a.winRate ?? 0;
     const bw = b.winRate ?? 0;
     if (bw !== aw) return bw - aw;
-    return b.wins + b.losses - (a.wins + a.losses);
+    return b.wins + b.losses - (a.wins + a.losses) || a.userKey.localeCompare(b.userKey);
   });
 
   /**

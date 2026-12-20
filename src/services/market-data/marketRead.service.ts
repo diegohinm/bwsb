@@ -11,6 +11,7 @@ import {
 } from "./marketDataQueue.service.js";
 import { increment } from "../../lib/metrics.js";
 import { currentSession, isRegularSession } from "./marketData.util.js";
+import { latestRegularSessionOpen } from "../market/usMarketCalendar.js";
 import { overnightEnabled, type MarketMoversResponse } from "./marketData.service.js";
 import {
   isExtendedHoursSession,
@@ -30,8 +31,15 @@ import {
  *   - Responses carry the row's own `timestamp` (when the data was observed)
  *     plus `storedAt`/`snapshotAt` (when the worker wrote it), so a stale feed
  *     is visibly stale instead of silently presented as current.
- *   - A symbol/session the worker has not published yet falls back to clearly
- *     labeled demo data (isMock true + warning) — never a fabricated "real" row.
+ *   - A symbol the worker has not published yet is UNAVAILABLE: every price
+ *     field null, no timestamp. Labeled demo values stand in for it only when
+ *     the configured provider IS the mock (MARKET_DATA_PROVIDER=mock — a demo
+ *     deployment). With a real provider configured, demo numbers stamped "now"
+ *     were a usable-looking price nobody observed (QA-001, 2026-12-20: RDDT,
+ *     NVDA, SPY… served as mock while Databento ingestion was failing).
+ *   - A stored row observed BEFORE the latest regular session is OUTDATED: it is
+ *     neither a current delayed price nor the last close. It is still served —
+ *     with its own date — but flagged, so no panel presents it as current.
  *   - `displayMode` is clamped to non-realtime here as well as in the worker.
  */
 
@@ -39,9 +47,43 @@ const WARN_NOT_INGESTED =
   "Not published by the ingestion worker yet. Showing demo data.";
 const WARN_PARTIAL =
   "Some symbols have not been published by the ingestion worker yet. Those rows show demo data.";
+const WARN_UNAVAILABLE =
+  "No stored quote for this symbol: the market-data worker has not published one. No price is shown.";
 /** Shown whenever a stored row is served outside 09:30–16:00 ET. */
 const WARN_LAST_CLOSE =
   "Last regular-session close (09:30–16:00 ET). Not a live quote.";
+
+function warnOutdated(observedAt: string | null): string {
+  return observedAt
+    ? `Outdated: the newest stored quote was observed ${observedAt.slice(0, 16).replace("T", " ")} UTC, ` +
+        `before the latest regular session. Not a current price and not the last close.`
+    : "Outdated: the stored quote has no observation time. Not a current price.";
+}
+
+/**
+ *   current      a stored provider row from the latest regular session that
+ *                could have published a bar (allowing for the delay): a delayed
+ *                in-session price, or the last regular-session close
+ *   outdated     a stored provider row observed before that session
+ *   unavailable  no stored row, real provider configured: prices are null
+ *   demo         labeled demo values (mock provider configured, or a stored
+ *                mock row)
+ */
+export type QuoteStatus = "current" | "outdated" | "unavailable" | "demo";
+
+/** Demo values may stand in for a missing row only in a mock deployment. */
+function demoFallbackAllowed(): boolean {
+  return env.MARKET_DATA_PROVIDER === "mock";
+}
+
+/**
+ * The opening bell a CURRENT bar must postdate: the latest regular session that
+ * had opened by `now` minus the publication delay. Same rule as the dashboard
+ * strip (tickerStrip.service) — one definition of "outdated" across panels.
+ */
+export function currentSessionOpen(now: Date = new Date()): Date | null {
+  return latestRegularSessionOpen(new Date(now.getTime() - DELAY_MINUTES * 60_000));
+}
 
 /** Delay label applied to everything the API serves. */
 export const DELAY_MINUTES = env.MARKET_DATA_DELAY_MINUTES;
@@ -51,7 +93,11 @@ function safeMode(mode: MarketDataDisplayMode): MarketDataDisplayMode {
   return mode === "realtime" ? "delayed" : mode;
 }
 
-export interface ApiMarketQuote extends MarketQuote {
+export interface ApiMarketQuote extends Omit<MarketQuote, "timestamp"> {
+  /** When the price was observed. Null for an unavailable quote — nothing was. */
+  timestamp: string | null;
+  /** See QuoteStatus. Only "current" may be presented as the price. */
+  quoteStatus: QuoteStatus;
   /** When the ingestion worker last wrote this row (null for demo fallbacks). */
   storedAt: string | null;
   /** Publication delay in minutes — drives the "Delayed 15m" badge. */
@@ -137,21 +183,39 @@ function safeSession(session: MarketSession): MarketSession {
  * dashboard ticker strip) applies the SAME labelling — a symbol cannot read
  * "Delayed 15m" in one panel and "Last close" in another for the same row.
  */
-export function fromStored(q: StoredQuote, marketOpen: boolean): ApiMarketQuote {
+export function fromStored(
+  q: StoredQuote,
+  marketOpen: boolean,
+  sessionOpen: Date | null = currentSessionOpen(),
+): ApiMarketQuote {
   const displayMode = safeMode(q.displayMode);
   const isStale = isStaleQuote(q.storedAt, marketOpen);
   const session = safeSession(q.session);
+  const isMockRow = q.isMock || q.provider === "mock";
+
+  // Observed before the latest regular session: an earlier session's price.
+  // Dec 1's close on Dec 20 is not "the last close" — Dec 18's is.
+  const observedMs = q.observedAt ? Date.parse(q.observedAt) : NaN;
+  const outdated =
+    !isMockRow &&
+    (Number.isNaN(observedMs) || (sessionOpen != null && observedMs < sessionOpen.getTime()));
+
   // Outside 09:30–16:00 ET nothing stored can be a live quote: it is by
-  // definition the last close we captured while the market was open.
-  const isLastRegularClose = !marketOpen || session !== "regular";
+  // definition the last close we captured while the market was open — unless
+  // it is from an older session, which is no close of the latest one.
+  const isLastRegularClose = !outdated && (!marketOpen || session !== "regular");
 
   const delayWarning =
     displayMode === "delayed"
       ? `Market data is delayed by ${q.delayMinutes ?? DELAY_MINUTES} minutes, not real-time.`
       : undefined;
-  // The last-close caveat outranks the delay caveat: it is the stronger claim
-  // about what the number actually is.
-  const warning = isLastRegularClose ? WARN_LAST_CLOSE : delayWarning;
+  // Outdated outranks last-close, which outranks the delay caveat: each is a
+  // stronger claim about what the number actually is.
+  const warning = outdated
+    ? warnOutdated(q.observedAt)
+    : isLastRegularClose
+      ? WARN_LAST_CLOSE
+      : delayWarning;
 
   return {
     ...q,
@@ -159,9 +223,46 @@ export function fromStored(q: StoredQuote, marketOpen: boolean): ApiMarketQuote 
     displayMode,
     isDelayed: displayMode !== "realtime",
     delayMinutes: q.delayMinutes ?? DELAY_MINUTES,
+    quoteStatus: isMockRow ? "demo" : outdated ? "outdated" : "current",
     isLastRegularClose,
     isStale,
     ...(warning ? { warning } : {}),
+  };
+}
+
+/**
+ * A symbol with no stored row while a real provider is configured. Nothing was
+ * observed, so nothing is reported: null prices, null timestamp, no source
+ * claim beyond the configured provider whose worker has not published it.
+ */
+export function unavailableQuote(symbol: string): ApiMarketQuote {
+  return {
+    symbol,
+    assetType: "unknown",
+    provider: env.MARKET_DATA_PROVIDER,
+    source: env.MARKET_DATA_PROVIDER,
+    displayMode: safeMode(env.MARKET_DATA_MODE as MarketDataDisplayMode),
+    session: safeSession(currentSession()),
+    price: null,
+    bid: null,
+    ask: null,
+    open: null,
+    high: null,
+    low: null,
+    previousClose: null,
+    change: null,
+    changePct: null,
+    volume: null,
+    timestamp: null,
+    isMock: false,
+    isDelayed: true,
+    quoteStatus: "unavailable",
+    delayMinutes: null,
+    storedAt: null,
+    isLastRegularClose: false,
+    // Missing, not stale — there is nothing to be stale. `quoteStatus` says so.
+    isStale: false,
+    warning: WARN_UNAVAILABLE,
   };
 }
 
@@ -174,6 +275,7 @@ async function demoQuote(symbol: string): Promise<ApiMarketQuote> {
     displayMode: "mock",
     isMock: true,
     isDelayed: true,
+    quoteStatus: "demo",
     delayMinutes: null,
     storedAt: null,
     isLastRegularClose: false,
@@ -184,19 +286,29 @@ async function demoQuote(symbol: string): Promise<ApiMarketQuote> {
   };
 }
 
-/** Latest stored quotes, in the order requested. Missing symbols → demo rows. */
+/**
+ * Latest stored quotes, in the order requested. Missing symbols → unavailable
+ * rows (null prices), or labeled demo rows in a mock deployment.
+ */
 export async function getStoredQuotes(symbols: string[]): Promise<ApiMarketQuote[]> {
   const syms = symbols.map((s) => s.toUpperCase());
   const stored = await readLatestQuotes(syms);
   const marketOpen = isRegularSession();
+  const sessionOpen = currentSessionOpen();
   const bySymbol = new Map(
-    stored.map((q) => [q.symbol.toUpperCase(), fromStored(q, marketOpen)]),
+    stored.map((q) => [q.symbol.toUpperCase(), fromStored(q, marketOpen, sessionOpen)]),
   );
 
   const out: ApiMarketQuote[] = [];
+  const missing = new Set<string>();
   for (const sym of syms) {
     const hit = bySymbol.get(sym);
-    out.push(hit ?? (await demoQuote(sym)));
+    if (hit) {
+      out.push(hit);
+      continue;
+    }
+    missing.add(sym);
+    out.push(demoFallbackAllowed() ? await demoQuote(sym) : unavailableQuote(sym));
   }
 
   // Flag the mixed case so the UI can badge partially-demo rows.
@@ -208,7 +320,9 @@ export async function getStoredQuotes(symbols: string[]): Promise<ApiMarketQuote
   // about to be returned; this only schedules work for the NEXT reader. A
   // symbol with no stored row is included, because "never fetched" is the case
   // most in need of a fetch.
-  const needsRefresh = out.filter((q) => q.isStale || q.isMock).map((q) => q.symbol);
+  const needsRefresh = out
+    .filter((q) => q.isStale || q.isMock || missing.has(q.symbol))
+    .map((q) => q.symbol);
   increment("market_cache_hits", out.length - needsRefresh.length);
   increment("market_cache_misses", needsRefresh.length);
   increment("market_cache_stale_served", out.filter((q) => q.isStale).length);
@@ -243,6 +357,29 @@ export async function getStoredMovers(params: {
   const limit = params.limit ?? 10;
 
   const snapshot = await readLatestMovers(session, limit);
+
+  if (!snapshot && !demoFallbackAllowed()) {
+    // A real provider whose worker never published movers: an honest empty
+    // list. Demo movers stamped "now" would read as today's market.
+    const warning = "No movers snapshot has been published by the ingestion worker. No movers are shown.";
+    const provider = env.MARKET_DATA_PROVIDER;
+    const displayMode = safeMode(env.MARKET_DATA_MODE as MarketDataDisplayMode);
+    return {
+      session,
+      provider,
+      source: provider,
+      displayMode,
+      isMock: false,
+      overnightEnabled,
+      // Response time (the contract needs a string). With an empty list and the
+      // warning it dates no observation.
+      updatedAt: new Date().toISOString(),
+      delayMinutes: null,
+      warning,
+      meta: { provider, source: provider, displayMode, isMock: false, warning },
+      movers: [],
+    };
+  }
 
   if (!snapshot) {
     const movers = await mockMarketDataProvider.getMarketMovers({ session, limit });

@@ -6,7 +6,7 @@ import {
 } from "../../repositories/socialSnapshots.repository.js";
 import { mockSocialDataProvider } from "./socialDataProvider.factory.js";
 import { assemblePulseResponse, assembleTickerFeed } from "./socialData.assemble.js";
-import { TRACKED_SUBREDDIT_NAMES } from "./subreddits.js";
+import { newestRedditItemAt, utcMinute } from "../dashboard/redditCoverage.js";
 import {
   PULSE_TIMEFRAME_MS,
   type PulseTimeframe,
@@ -48,6 +48,20 @@ function windowStart(timeframe: PulseTimeframe): string {
 }
 
 /**
+ * Why an empty window is empty, as far as stored data can say: nothing was
+ * INGESTED for it. Names the newest stored item so a stalled ingestion is not
+ * read as a quiet Reddit. Says nothing about Reddit itself.
+ */
+async function emptyWindowWarning(timeframe: PulseTimeframe): Promise<string> {
+  const newest = await newestRedditItemAt().catch(() => null);
+  return newest
+    ? `No Reddit posts or comments are stored for the last ${timeframe}; the newest stored ` +
+        `item was posted ${utcMinute(newest)}. No score is computed without a sample.`
+    : `No Reddit posts or comments are stored for the last ${timeframe}. ` +
+        `No score is computed without a sample.`;
+}
+
+/**
  * Cross-subreddit pulse rebuilt from stored items. Falls back to labeled demo
  * data when the worker has published nothing for this window.
  *
@@ -61,7 +75,6 @@ export async function getStoredSubredditPulse(params: {
   subreddits?: readonly string[];
 }): Promise<SubredditPulseResponse> {
   const selected = resolveEffectiveRedditCommunities(params.subreddits);
-  const isSubset = selected.length < TRACKED_SUBREDDIT_NAMES.length;
 
   // Sorted, so `stocks,wallstreetbets` and `wallstreetbets,stocks` are one entry.
   const key =
@@ -79,11 +92,13 @@ export async function getStoredSubredditPulse(params: {
   ]);
 
   let response: SubredditPulseResponse;
-  // Nothing stored at all → demo data, as before. But when a SUBSET is selected
-  // and the worker has published (meta exists), an empty result is a real answer
-  // — "these communities were quiet" — not a reason to show demo data from
-  // communities the user deselected.
-  if (items.length === 0 && !(isSubset && meta)) {
+  // Nothing stored at all → demo data, as before. Once the worker HAS published
+  // (meta exists), an empty window is a real answer — nothing stored for these
+  // communities in this window — and is served as such (overall `insufficient`,
+  // see pulseAggregator#overallPulse), never swapped for demo data. That used to
+  // hold only for a community SUBSET; with every tracked community selected an
+  // empty window still fell back to demo numbers.
+  if (items.length === 0 && !meta) {
     response = await mockSocialDataProvider.getSubredditPulse({
       timeframe: params.timeframe,
       ...(params.q ? { q: params.q } : {}),
@@ -107,6 +122,9 @@ export async function getStoredSubredditPulse(params: {
       },
       selected,
     );
+    if (items.length === 0 && !params.q) {
+      response.warning = await emptyWindowWarning(params.timeframe);
+    }
   }
 
   response.availableSubreddits = [...ACTIVE_REDDIT_COMMUNITIES];

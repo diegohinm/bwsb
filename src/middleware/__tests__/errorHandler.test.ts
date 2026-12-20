@@ -32,6 +32,34 @@ before(async () => {
     // A 4xx-looking error that was NOT marked safe to expose stays a 500.
     throw Object.assign(new Error("internal detail"), { status: 404 });
   });
+  // The shapes a dashboard read throws when the API process cannot reach
+  // Postgres. Their messages name the host; none may reach the client.
+  app.get("/db/init", () => {
+    throw Object.assign(
+      new Error("Can't reach database server at `db.internal.example:5432`"),
+      { name: "PrismaClientInitializationError", errorCode: "P1001", clientVersion: "6.19.3" },
+    );
+  });
+  app.get("/db/pool", () => {
+    throw Object.assign(
+      new Error("Timed out fetching a new connection from the connection pool (db.internal.example)"),
+      { name: "PrismaClientKnownRequestError", code: "P2024", clientVersion: "6.19.3" },
+    );
+  });
+  app.get("/db/dns", () => {
+    throw Object.assign(new Error("getaddrinfo ENOTFOUND db.internal.example"), { code: "ENOTFOUND" });
+  });
+  app.get("/db/wrapped", () => {
+    throw new Error("session lookup failed", {
+      cause: Object.assign(new Error("connect ECONNREFUSED 10.0.0.5:5432"), { code: "ECONNREFUSED" }),
+    });
+  });
+  app.get("/db/query-bug", () => {
+    // A query error is a bug, not an outage: it stays a 500.
+    throw Object.assign(new Error("relation \"nope\" does not exist (db.internal.example)"), {
+      name: "PrismaClientKnownRequestError", code: "P2010", clientVersion: "6.19.3",
+    });
+  });
   app.use(errorHandler);
   server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
@@ -79,5 +107,22 @@ describe("errorHandler", () => {
       assert.deepEqual(JSON.parse(text), { error: "Internal server error" });
       assert.doesNotMatch(text, /dbpass|postgres|internal detail/);
     }
+  });
+
+  it("answers 503 DATABASE_UNAVAILABLE for an unreachable database — never a plausible body", async () => {
+    for (const path of ["/db/init", "/db/pool", "/db/dns", "/db/wrapped"]) {
+      const res = await fetch(`${baseUrl}${path}`);
+      assert.equal(res.status, 503, path);
+      assert.equal(res.headers.get("retry-after"), "30", path);
+      const text = await res.text();
+      assert.deepEqual(JSON.parse(text), { error: "Database unavailable", code: "DATABASE_UNAVAILABLE" }, path);
+      assert.doesNotMatch(text, /internal\.example|10\.0\.0\.5|5432/, path);
+    }
+  });
+
+  it("keeps a query error a 500: only connectivity is reported as an outage", async () => {
+    const res = await fetch(`${baseUrl}/db/query-bug`);
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: "Internal server error" });
   });
 });

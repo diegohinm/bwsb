@@ -155,16 +155,6 @@ export async function createYoloBet(input: CreateBetInput): Promise<CreateBetRes
   }
 
   // ── Anti-spam ───────────────────────────────────────────────────────────
-  const activeCount = await prisma.yoloBets.count({
-    where: { userId: input.userId, status: "active" },
-  });
-  if (activeCount >= YOLO_SCORE_CONFIG.maxActiveBetsPerUser) {
-    return fail(
-      "too_many_active",
-      `You already hold ${activeCount} open bets. Resolve some before placing more.`,
-    );
-  }
-
   const direction = directionFor(quote.price, input.targetPrice);
 
   const score = calculateYoloScore({
@@ -180,28 +170,40 @@ export async function createYoloBet(input: CreateBetInput): Promise<CreateBetRes
   }
 
   try {
-    const created = await prisma.yoloBets.create({
-      data: {
-        userId: input.userId,
-        ticker,
-        direction,
-        entryPrice: quote.price,
-        entryTimestamp: now,
-        marketDataTimestamp: quote.observedAt,
-        targetPrice: input.targetPrice,
-        expiresAt: input.expiresAt,
-        status: "active",
-        volatilityAtEntry: vol.volatility,
-        targetMove: score.targetMove,
-        expectedMove: score.expectedMove,
-        difficulty: score.difficulty,
-        rawScore: score.rawScore,
-        // Zero until it resolves: an open bet has moved nobody's total.
-        scoreDelta: 0,
-        scoringVersion: score.scoringVersion,
-      },
-      select: { id: true },
+    const created = await prisma.$transaction(async tx => {
+      // Serialize placements per owner, including simultaneous different tickers.
+      // The partial unique index remains the final guard for the same ticker.
+      await tx.$queryRaw`SELECT id FROM app_users WHERE id=${input.userId}::uuid FOR UPDATE`;
+      const activeCount = await tx.yoloBets.count({
+        where: { userId: input.userId, status: "active" },
+      });
+      if (activeCount >= YOLO_SCORE_CONFIG.maxActiveBetsPerUser) return null;
+      return tx.yoloBets.create({
+        data: {
+          userId: input.userId,
+          ticker,
+          direction,
+          entryPrice: quote.price,
+          entryTimestamp: now,
+          marketDataTimestamp: quote.observedAt,
+          targetPrice: input.targetPrice,
+          expiresAt: input.expiresAt,
+          status: "active",
+          volatilityAtEntry: vol.volatility,
+          targetMove: score.targetMove,
+          expectedMove: score.expectedMove,
+          difficulty: score.difficulty,
+          rawScore: score.rawScore,
+          // Zero until it resolves: an open bet has moved nobody's total.
+          scoreDelta: 0,
+          scoringVersion: score.scoringVersion,
+        },
+        select: { id: true },
+      });
     });
+    if (!created) {
+      return fail("too_many_active", "Your active bet limit has been reached. Resolve a bet before placing more.");
+    }
 
     return {
       ok: true,

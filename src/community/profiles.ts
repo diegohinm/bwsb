@@ -1,3 +1,4 @@
+import { competitiveScores, globalEnabled } from "../services/arena/globalRanking.js";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { day, rules, performance, level, type Stats } from "./rules.js";
@@ -84,8 +85,21 @@ export async function profile(id: string, self = false) {
   >`select array[${Prisma.join(windows.map(({ start, end }) => Prisma.sql`coalesce(sum(score_delta) filter (where resolved_at>=${start ?? new Date(0)} and resolved_at<${end}),0)::float`))}] as points from yolo_bets where user_id=${p.user_id}::uuid and status in ('won','lost')`;
   const periods = windows.map(({ label }, index) => ({ label, points: sums.points[index] }));
   const { wins = 0, count = 0, streak = 0, best = 0, weekly = 0, monthly = 0 } = p.stats;
+  const [scores] = await prisma.$queryRaw<{banbetPoints:number|null; nativePoints:number|null; globalPoints:number}[]>(
+    competitiveScores("alltime", now, p.user_id)
+  );
+  const links = await prisma.redditAccounts.findMany({
+    where: {userId:p.user_id, verificationStatus:"verified", verifiedAt:{not:null}},
+    select: {redditUsername:true},
+  });
   const result = {
     ...identity(p),
+    competitive: {
+      reddit: links.map(l => l.redditUsername),
+      banbet: scores?.banbetPoints ?? null,
+      native: scores?.nativePoints ?? null,
+      global: globalEnabled() ? scores?.globalPoints ?? null : null,
+    },
     periods,
     wins,
     count,

@@ -1,3 +1,4 @@
+import { readGlobal } from "../services/arena/globalRanking.js";
 import { banbetSync } from '../services/arena/banbetCoverage.service.js';
 import { predictions } from '../services/arena/predictions.js';
 import { optionalAuth } from '../middleware/optionalAuth.js';
@@ -96,6 +97,9 @@ yoloArenaRouter.get(
     const page = Math.max(1, Number(firstString(req.query.page) ?? 1) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(firstString(req.query.pageSize) ?? 25) || 25));
 
+    if (req.query.type === "global") {
+      return res.json(await readGlobal(period, Math.min(100000, Math.floor(page)), Math.floor(pageSize)));
+    }
     const result = await readYoloLeaderboard({
       type,
       period,

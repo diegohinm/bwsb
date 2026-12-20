@@ -524,6 +524,43 @@ export type SyncResult = {
 };
 
 /**
+ * What one persisted page PROVES about the community's timeline — the coverage
+ * record the dashboard tape reads back from worker_runs (tapeMomentum.coverage)
+ * to decide whether a "previous 24h" count is a confirmed number or a gap.
+ *
+ *   page came back full   covered up to the newest row seen; more may follow
+ *   short page with rows  covered up to `before` minus the measured archive lag
+ *   EMPTY page, lag unknown   proves NOTHING
+ *
+ * The last case is the one that matters. Archive lag is measured from the rows
+ * themselves (retrieved_on − created_utc), so an empty response carries no lag
+ * at all, and "no rows" from an archive that has stopped indexing looks exactly
+ * like "no rows" from a quiet hour. Recording it as complete coverage up to
+ * `before` let a run of empty 30-minute look-back windows (2026-12-18..20, the
+ * archive returning nothing for r/wallstreetbets) chain into "48 h fully
+ * covered, zero mentions" — a confirmed zero that would have marked every
+ * ticker NEW the moment content arrived again. An empty page with unknown lag
+ * is therefore recorded as zero-length and incomplete: the window was ASKED,
+ * not covered. Pure — exported for tests.
+ */
+export function pageCoverage(
+  window: SyncWindow,
+  fetched: Pick<FetchOutcome, "items" | "lagSeconds" | "hasMore" | "newestSeenAt">,
+): { start: number; end: number; complete: boolean } {
+  const start = window.after?.getTime() ?? window.before.getTime();
+  if (fetched.items.length === 0 && fetched.lagSeconds === null) {
+    return { start, end: start, complete: false };
+  }
+  return {
+    start,
+    end: fetched.hasMore
+      ? fetched.newestSeenAt?.getTime() ?? 0
+      : window.before.getTime() - Math.max(0, fetched.lagSeconds ?? 0) * 1000,
+    complete: fetched.hasMore === false,
+  };
+}
+
+/**
  * The shared body of a sync: buy rows, work out what is new, store it, then —
  * and only then — move the checkpoint.
  *
@@ -785,12 +822,7 @@ async function runSync(params: {
 
   return {
     ...base,
-    coverage: {
-      start: window.after?.getTime() ?? window.before.getTime(),
-      end: fetched.hasMore ? fetched.newestSeenAt?.getTime() ?? 0 :
-        window.before.getTime() - Math.max(0, fetched.lagSeconds ?? 0) * 1000,
-      complete: fetched.hasMore === false,
-    },
+    coverage: pageCoverage(window, fetched),
     lagSeconds: fetched.lagSeconds,
     hasMore: fetched.hasMore ?? false,
     newestSeenAt: fetched.newestSeenAt ?? null,

@@ -163,7 +163,11 @@ function banner(): void {
   console.log(describeRedditIngestion());
 
   console.log(
-    `[worker] social=${env.SOCIAL_DATA_PROVIDER} every ${env.SOCIAL_DATA_REFRESH_SECONDS}s · ` +
+    // Pulse aggregation reads stored rows only; WHO collects them is the
+    // [reddit-provider] routing line. SOCIAL_DATA_PROVIDER is not printed: it no
+    // longer selects the ingestion source, and "social=mock" here contradicted
+    // the arctic_shift rows the same process was storing.
+    `[worker] social pulse aggregation (stored rows) every ${env.SOCIAL_DATA_REFRESH_SECONDS}s · ` +
       `market=${env.MARKET_DATA_PROVIDER} (mode=${env.MARKET_DATA_MODE}, delay ${env.MARKET_DATA_DELAY_MINUTES}m) every ${env.MARKET_DATA_REFRESH_SECONDS}s`,
   );
 

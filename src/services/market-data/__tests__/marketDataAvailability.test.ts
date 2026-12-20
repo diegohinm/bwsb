@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  assessQuoteIngestion,
+  quoteErrorKind,
+  withIngestion,
+  type QuoteIngestionInput,
+} from "../marketDataAvailability.js";
+import type { MarketDataProviderStatus } from "../marketData.types.js";
+
+/**
+ * GET /api/market-data/status must not read "ready" while the worker cannot
+ * ingest a single quote (2026-12-20 audit, QA-002: Databento configured, every
+ * refreshMarketQuotes run failing authentication, no success since 2026-12-02).
+ */
+
+const NOW = new Date("2026-12-20T22:50:00.000Z");
+
+const configured: MarketDataProviderStatus = {
+  provider: "databento",
+  status: "ready",
+  displayMode: "delayed",
+  realtimeEnabled: false,
+  optionsRealtimeEnabled: false,
+  overnightEnabled: false,
+  source: "databento",
+  message: "Databento provider configured.",
+  updatedAt: NOW.toISOString(),
+};
+
+function input(overrides: Partial<QuoteIngestionInput> = {}): QuoteIngestionInput {
+  return {
+    latestRun: { status: "success", finishedAt: "2026-12-20T22:45:00.000Z", errorMessage: null },
+    lastSuccessAt: "2026-12-20T22:45:00.000Z",
+    latestQuoteAt: "2026-12-18T20:59:00.000Z",
+    storedSymbols: 16,
+    now: NOW,
+    staleAfterSeconds: 900,
+    ...overrides,
+  };
+}
+
+describe("quote ingestion evidence", () => {
+  it("classifies the observed Databento auth failure as auth, never echoing it", () => {
+    const msg =
+      'Databento metadata.get_dataset_range failed: 400 {"detail":{"case":"auth_invalid_username_in_basic_auth","message":"Invalid username in ***';
+    assert.equal(quoteErrorKind(msg), "auth");
+    assert.equal(quoteErrorKind("HTTP 429 Too Many Requests"), "rate_limit");
+    assert.equal(quoteErrorKind("fetch failed: getaddrinfo ENOTFOUND hist.databento.com"), "network");
+    assert.equal(quoteErrorKind("Market closed; previous snapshots retained"), "provider");
+    assert.equal(quoteErrorKind(null), null);
+  });
+
+  it("degrades a configured provider whose quote job is failing", () => {
+    const ingestion = assessQuoteIngestion(input({
+      latestRun: { status: "error", finishedAt: "2026-12-20T22:49:49.000Z", errorMessage: "auth_invalid_username_in_basic_auth" },
+      lastSuccessAt: null,
+      latestQuoteAt: "2026-12-01T20:59:00.000Z",
+    }));
+    assert.equal(ingestion.status, "failing");
+    assert.equal(ingestion.lastErrorKind, "auth");
+
+    const status = withIngestion(configured, ingestion);
+    assert.equal(status.status, "degraded");
+    assert.equal(status.configurationStatus, "ready");
+    assert.match(status.message ?? "", /rejected the worker's credentials/);
+    assert.match(status.message ?? "", /2026-12-01T20:59:00.000Z/);
+    assert.doesNotMatch(JSON.stringify(status), /auth_invalid_username|Invalid username/);
+  });
+
+  it("degrades when no healthy run happened within the stale window, or none ever ran", () => {
+    const stale = assessQuoteIngestion(input({ lastSuccessAt: "2026-12-20T20:00:00.000Z" }));
+    assert.equal(stale.status, "stale");
+    assert.equal(withIngestion(configured, stale).status, "degraded");
+
+    const never = assessQuoteIngestion(input({ latestRun: null, lastSuccessAt: null }));
+    assert.equal(never.status, "never");
+    assert.match(withIngestion(configured, never).message ?? "", /never run/);
+  });
+
+  it("stays ready — message untouched — when ingestion is healthy", () => {
+    const ok = assessQuoteIngestion(input());
+    assert.equal(ok.status, "ok");
+    const status = withIngestion(configured, ok);
+    assert.equal(status.status, "ready");
+    assert.equal(status.message, configured.message);
+  });
+
+  it("never upgrades a mock or misconfigured provider", () => {
+    const failing = assessQuoteIngestion(input({
+      latestRun: { status: "error", finishedAt: NOW.toISOString(), errorMessage: "x" },
+    }));
+    for (const s of ["mock", "misconfigured", "error"] as const) {
+      assert.equal(withIngestion({ ...configured, status: s }, failing).status, s);
+    }
+  });
+});

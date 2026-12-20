@@ -143,14 +143,20 @@ export interface SubredditPulseMetric {
   subreddit: string;
   activityScore: number;
   mentions: number;
-  changePct: number;
-  mood: string;
+  /** Null when the community has no items in the window — nothing to compare. */
+  changePct: number | null;
+  /**
+   * Mood / sentiment / stance / split are MEASUREMENTS of the items in the
+   * window. A community with zero items has none of them: they are null, never
+   * a default "Neutral" that would read as a reading of a quiet crowd.
+   */
+  mood: string | null;
   topTickers: string[];
-  sentiment: SocialSentiment;
-  stance: SocialStance;
+  sentiment: SocialSentiment | null;
+  stance: SocialStance | null;
   /** Bullish/neutral/bearish share (0-100) used by the segment meters. */
-  sentimentSplit: SentimentSplit;
-  /** One-line human explanation of the mood. */
+  sentimentSplit: SentimentSplit | null;
+  /** One-line human explanation of the mood (or of the missing sample). */
   explanation: string;
   recentPosts: SocialPostItem[];
   recentComments: SocialPostItem[];
@@ -201,11 +207,20 @@ export interface SubredditPulseResponse {
   isMock: boolean;
   updatedAt: string;
   warning?: string;
+  /**
+   * `status: "insufficient"` — the selected window holds NO items, so there is
+   * no score, label, description or change to report: all four are null. A
+   * zero-item window used to come back as score 50 "Cautious Retail", which is
+   * the formula's neutral midpoint, not a measurement.
+   */
   overall: {
-    score: number;
-    label: string;
-    description: string;
-    changePct: number;
+    status: "ok" | "insufficient";
+    /** Items (posts + comments) the score was computed from. */
+    sampleSize: number;
+    score: number | null;
+    label: string | null;
+    description: string | null;
+    changePct: number | null;
   };
   subreddits: SubredditPulseMetric[];
   emergingTickers: EmergingTickerMetric[];

@@ -46,6 +46,31 @@ export async function lastCalculationFailed(
   return run?.status === "error" && (!snapshotAt || Number(run.finishedAt) > Date.parse(snapshotAt));
 }
 
+/**
+ * The newest healthy ranking run: when it ran and how many rows it wrote for
+ * `timeframe` (null when the run did not report that timeframe).
+ *
+ * `trending_ticker_snapshots` only ever holds NON-empty batches — a run that
+ * found nothing to rank writes no rows — so the table alone cannot say "the
+ * latest ranking is empty". This run row can (`rowsPerTimeframe[tf] === 0`).
+ */
+export async function readLatestRankingRun(
+  timeframe: string,
+): Promise<{ snapshotAt: string; rows: number | null } | null> {
+  const run = await prisma.workerRuns.findFirst({
+    where: { jobName: "refreshTickerStrip", status: { in: ["success", "success_without_change"] } },
+    orderBy: { createdAt: "desc" },
+    select: { metadata: true },
+  });
+  const meta = run?.metadata as
+    | { snapshotAt?: unknown; rowsPerTimeframe?: Record<string, unknown> }
+    | null
+    | undefined;
+  if (!meta || typeof meta.snapshotAt !== "string") return null;
+  const rows = meta.rowsPerTimeframe?.[timeframe];
+  return { snapshotAt: meta.snapshotAt, rows: typeof rows === "number" ? rows : null };
+}
+
 /** Statuses that mean "the job ran fine", used by the status endpoint. */
 export const HEALTHY_RUN_STATUSES: WorkerRunStatus[] = [
   "success",
@@ -157,6 +182,24 @@ export async function readLatestRunPerJob(): Promise<WorkerRunRow[]> {
 export async function readLastSuccess(jobName: string): Promise<WorkerRunRow | null> {
   const row = await prisma.workerRuns.findFirst({
     where: { jobName, status: { in: HEALTHY_RUN_STATUSES } },
+    select: SELECT_COLUMNS,
+    orderBy: { createdAt: "desc" },
+  });
+  return row ? toRow(row) : null;
+}
+
+/**
+ * The newest run of `jobName` with exactly `status`. For the Reddit sync jobs
+ * `"success"` is the run that STORED new items (`success_without_change` is a
+ * healthy run that stored none), so this answers "when did ingestion last
+ * deliver anything" — which a stream of healthy-but-empty runs hides.
+ */
+export async function readLastRunWithStatus(
+  jobName: string,
+  status: WorkerRunStatus,
+): Promise<WorkerRunRow | null> {
+  const row = await prisma.workerRuns.findFirst({
+    where: { jobName, status },
     select: SELECT_COLUMNS,
     orderBy: { createdAt: "desc" },
   });

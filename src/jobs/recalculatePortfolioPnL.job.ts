@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 
+import { env } from "../config/env.js";
 import { isMainModule } from "../lib/jobRunner.js";
 import { prisma, disconnectPrisma } from "../lib/prisma.js";
 import { virtualRepository } from "../repositories/virtual.repository.js";
@@ -49,7 +50,17 @@ async function main(): Promise<void> {
 
       const symbols = [...new Set(positions.map(symbol))].filter(Boolean);
       const quotes = await getStoredQuotes(symbols);
-      const priceBySymbol = new Map(quotes.map((q) => [q.symbol.toUpperCase(), q.price ?? 0]));
+      // Only a price somebody observed values a position. A missing price used
+      // to become 0 here (`q.price ?? 0`), which also defeated the avg-cost
+      // fallback below; demo values count only in a mock deployment.
+      const priceBySymbol = new Map(
+        quotes
+          .filter(
+            (q): q is typeof q & { price: number } =>
+              q.price != null && (!q.isMock || env.MARKET_DATA_PROVIDER === "mock"),
+          )
+          .map((q) => [q.symbol.toUpperCase(), q.price]),
+      );
 
       let positionsValue = 0;
       for (const p of positions) {

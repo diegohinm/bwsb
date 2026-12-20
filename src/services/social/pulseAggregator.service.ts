@@ -186,6 +186,25 @@ function buildSubredditMetrics(
 
   return raw
     .map(({ name, items, posts, comments, activityRaw }) => {
+      if (items.length === 0) {
+        // No sample → no measurement. `dominantStance([])` would answer
+        // "neutral" with a 0/0/0 split and `explain` would add "no strong
+        // directional tilt": a reading of a crowd nobody observed.
+        return {
+          subreddit: displayName(name),
+          activityScore: 0,
+          mentions: 0,
+          changePct: null,
+          mood: null,
+          topTickers: [],
+          sentiment: null,
+          stance: null,
+          sentimentSplit: null,
+          explanation: "No posts or comments stored for this community in the window.",
+          recentPosts: [],
+          recentComments: [],
+        } satisfies SubredditPulseMetric;
+      }
       const { stance, sentiment, split } = dominantStance(items);
       const activityScore = Math.round(clamp((activityRaw / maxActivity) * 100, 0, 100));
       const topTickers = topTickersOf(items, 4);
@@ -399,6 +418,47 @@ function pulseLabel(score: number): { label: string; description: string } {
 }
 
 /**
+ * The headline score. FORMULA UNCHANGED: each community's bull−bear tilt,
+ * weighted by its activity, around a neutral 50. What changed is the zero-item
+ * case: with no items every tilt is 0 and the formula lands exactly on its
+ * midpoint, 50 "Cautious Retail" — the absence of a sample presented as a
+ * reading. That case is now `insufficient` with every figure null.
+ *
+ * Communities with no items carry no split and an activity of 0, so they never
+ * contributed to the weighted tilt; skipping them changes no non-empty result.
+ */
+function overallPulse(
+  subreddits: SubredditPulseMetric[],
+  sampleSize: number,
+): PulseAggregate["overall"] {
+  if (sampleSize === 0) {
+    return {
+      status: "insufficient",
+      sampleSize: 0,
+      score: null,
+      label: null,
+      description: null,
+      changePct: null,
+    };
+  }
+  const totalActivity = subreddits.reduce((s, r) => s + r.activityScore, 0) || 1;
+  const bullTilt = subreddits.reduce(
+    (s, r) =>
+      r.sentimentSplit
+        ? s + (r.sentimentSplit.bullish - r.sentimentSplit.bearish) * r.activityScore
+        : s,
+    0,
+  ) / totalActivity;
+  const score = clamp(Math.round(50 + bullTilt * 0.5), 0, 100);
+  const { label, description } = pulseLabel(score);
+  // Same average as before, over the same rows: a quiet community counts as 0.
+  const changePct = round1(
+    subreddits.reduce((s, r) => s + (r.changePct ?? 0), 0) / (subreddits.length || 1),
+  );
+  return { status: "ok", sampleSize, score, label, description, changePct };
+}
+
+/**
  * Build the full aggregate from normalized items.
  *
  * `subreddits` restricts EVERY figure — overall score, per-community rows,
@@ -433,20 +493,8 @@ export function buildSubredditPulse(
   const heatmap = buildHeatmap(bySub, emergingTickers, scope);
   const topMentioned = buildTopMentioned(scoped, 25);
 
-  // Weight each community's stance tilt by its activity.
-  const totalActivity = subreddits.reduce((s, r) => s + r.activityScore, 0) || 1;
-  const bullTilt = subreddits.reduce(
-    (s, r) => s + (r.sentimentSplit.bullish - r.sentimentSplit.bearish) * r.activityScore,
-    0,
-  ) / totalActivity;
-  const score = clamp(Math.round(50 + bullTilt * 0.5), 0, 100);
-  const { label, description } = pulseLabel(score);
-  const changePct = round1(
-    subreddits.reduce((s, r) => s + r.changePct, 0) / (subreddits.length || 1),
-  );
-
   return {
-    overall: { score, label, description, changePct },
+    overall: overallPulse(subreddits, scoped.length),
     subreddits,
     emergingTickers,
     divergence,

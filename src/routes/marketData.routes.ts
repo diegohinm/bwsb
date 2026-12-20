@@ -3,9 +3,9 @@ import { Router } from "express";
 import { ok, fail, asyncHandler } from "../lib/response.js";
 import {
   getOptionChain,
-  getMarketProviderStatus,
   getMarketDataDiagnostics,
 } from "../services/market-data/marketData.service.js";
+import { getMarketDataStatusWithIngestion } from "../services/market-data/marketDataAvailability.js";
 import {
   getStoredQuote,
   getStoredQuotes,
@@ -67,14 +67,22 @@ function numOrUndef(value: unknown): number | undefined {
 
 /**
  * GET /api/market-data/status — provider status + diagnostics (no secrets).
- * `?full=1` returns cache TTLs, license flags, and last success/error.
+ *
+ * `status` reflects INGESTION, not just configuration: a configured provider
+ * whose worker quote refresh is failing or stale reads "degraded", with
+ * `configurationStatus` and an `ingestion` block (last run, last success, error
+ * kind, newest stored quote) as evidence. See marketDataAvailability.ts.
+ * `?full=1` adds cache TTLs, license flags and this process's last success/error.
  */
 marketDataRouter.get(
   "/market-data/status",
   asyncHandler(async (req, res) => {
     const full = firstString(req.query.full);
-    if (full === "1" || full === "true") return ok(res, await getMarketDataDiagnostics());
-    return ok(res, await getMarketProviderStatus());
+    const status = await getMarketDataStatusWithIngestion();
+    if (full === "1" || full === "true") {
+      return ok(res, { ...(await getMarketDataDiagnostics()), ...status });
+    }
+    return ok(res, status);
   }),
 );
 

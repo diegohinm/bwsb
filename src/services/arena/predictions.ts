@@ -57,10 +57,14 @@ export async function predictions(req: Request) {
  WHEN source_url LIKE '/r/%' THEN 'https://www.reddit.com'||source_url ELSE source_url END,resolved_at,scoring_version,duration_seconds,created_at_estimated
  FROM wsb_banbets b LEFT JOIN reddit_accounts a
  ON a.verification_status='verified' AND a.reddit_username_normalized=lower(trim(b.display_username))
- AND (b.app_user_id IS NULL OR b.app_user_id=a.user_id)
+ AND a.verified_at IS NOT NULL
  WHERE confirmation='confirmed' AND NOT is_mock
  ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
  SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated,
+ CASE WHEN source='yolopulse' THEN ARRAY(
+   SELECT DISTINCT c.kind FROM championship_bets cb JOIN championships c ON c.id=cb.championship_id
+   WHERE cb.id=moves.id ORDER BY c.kind
+ ) END AS tournaments,
  CASE WHEN source='banbet' AND owner IS NOT NULL THEN handle END AS "redditAuthor"
  FROM moves WHERE ${Prisma.join(filters, " AND ")}
  ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} created DESC,id,source

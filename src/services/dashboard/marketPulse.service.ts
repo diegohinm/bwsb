@@ -5,6 +5,7 @@ import {
 } from "../../repositories/marketPulse.repository.js";
 import type { PulseTimeframe } from "../social/socialData.types.js";
 import { netSentimentLabel } from "../tickers/tickerMentionSentiment.service.js";
+import { readRedditCoverage, utcMinute, type RedditCoverage } from "./redditCoverage.js";
 
 /**
  * MARKET PULSE — the Dashboard's 0..100 crowd-direction gauge.
@@ -205,6 +206,15 @@ export interface MarketPulseResponse {
     /** Mock-provider or provider-less items seen in the window and NOT counted. */
     excludedItems: number;
   };
+  /**
+   * How far INGESTED Reddit content reaches into the snapshot's window (see
+   * services/dashboard/redditCoverage.ts). Null when it was not read.
+   *
+   * Orthogonal to `status`: a fresh snapshot of an uncovered window is
+   * `insufficient` AND `coverage.status = "none"` — the zero is not a
+   * measurement, and the panel must not present it as one.
+   */
+  coverage: RedditCoverage | null;
   warning: string | null;
 }
 
@@ -223,6 +233,8 @@ export interface AssembleMarketPulseInput {
   snapshot: StoredMarketPulse | null;
   now: Date;
   staleAfterSeconds: number;
+  /** Ingested-content coverage of the snapshot's window; omitted → null. */
+  coverage?: RedditCoverage | null;
 }
 
 const WARN_NO_SNAPSHOT =
@@ -260,9 +272,11 @@ export function assembleMarketPulse(input: AssembleMarketPulseInput): MarketPuls
       minClassifiedMentions: MIN_CLASSIFIED_MENTIONS,
       formula,
       source: { provider: null, subreddits: [], excludedItems: 0 },
+      coverage: null,
       warning: WARN_NO_SNAPSHOT,
     };
   }
+  const coverage = input.coverage ?? null;
 
   const s = snapshot;
   const stance: StanceCounts = {
@@ -299,6 +313,16 @@ export function assembleMarketPulse(input: AssembleMarketPulseInput): MarketPuls
       `${sh.bullish}% bullish · ${sh.bearish}% bearish · ${sh.neutral}% neutral ` +
       `across ${fmtInt(classified)} ticker ${plural(classified, "mention", "mentions")} ` +
       `on Reddit in ${windowPhrase}.`;
+  } else if (coverage?.status === "none" && s.itemCount === 0) {
+    // Nothing was INGESTED for the window, so the zero says nothing about
+    // Reddit. Same status (there is no score), honest words.
+    status = "insufficient";
+    label = "No recent Reddit data";
+    tone = null;
+    description = coverage.newestItemAt
+      ? `No Reddit content has been ingested for ${windowPhrase} — the newest stored item ` +
+        `was posted ${utcMinute(coverage.newestItemAt)}. The pulse cannot be measured until ingestion resumes.`
+      : `No Reddit content has been ingested yet — the pulse cannot be measured.`;
   } else {
     status = "insufficient";
     label = "Not enough data";
@@ -313,7 +337,15 @@ export function assembleMarketPulse(input: AssembleMarketPulseInput): MarketPuls
   }
 
   let warning: string | null = null;
-  if (isStale) {
+  if (coverage?.status === "none") {
+    warning = coverage.newestItemAt
+      ? `Reddit ingestion delivered no content for this window; the newest stored item was posted ` +
+        `${utcMinute(coverage.newestItemAt)}. A zero here is not a measurement of Reddit activity.`
+      : "Reddit ingestion has not stored any content yet.";
+  } else if (coverage?.status === "partial" && coverage.newestItemAt) {
+    warning = `Partial data: ingested Reddit content reaches only ${utcMinute(coverage.newestItemAt)}, ` +
+      `before the end of the window.`;
+  } else if (isStale) {
     warning = `Market Pulse last computed ${s.snapshotAt}; the worker has not published a newer snapshot.`;
   } else if (s.excludedItemCount > 0) {
     warning =
@@ -359,6 +391,7 @@ export function assembleMarketPulse(input: AssembleMarketPulseInput): MarketPuls
       subreddits: s.subreddits,
       excludedItems: s.excludedItemCount,
     },
+    coverage,
     warning,
   };
 }
@@ -368,10 +401,21 @@ export async function getDashboardMarketPulse(params: {
   now?: Date;
 }): Promise<MarketPulseResponse> {
   const snapshot = await readLatestMarketPulse(params.timeframe);
+  const staleAfterSeconds = pulseStaleAfterSeconds();
+  // Judged against the SNAPSHOT's own window: the question is whether the
+  // content it counted reached the period it claims to describe.
+  const coverage = snapshot
+    ? await readRedditCoverage({
+        windowStart: snapshot.windowStart,
+        windowEnd: snapshot.windowEnd,
+        toleranceSeconds: staleAfterSeconds,
+      })
+    : null;
   return assembleMarketPulse({
     timeframe: params.timeframe,
     snapshot,
     now: params.now ?? new Date(),
-    staleAfterSeconds: pulseStaleAfterSeconds(),
+    staleAfterSeconds,
+    coverage,
   });
 }

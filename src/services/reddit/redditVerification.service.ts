@@ -316,7 +316,7 @@ export async function adminApproveRedditVerification(
   // leave a request marked verified without the account row that proves it.
   await prisma.$transaction([
     prisma.redditVerificationRequests.update({
-      where: { id: requestId },
+      where: { id: requestId, status: { in: ACTIVE_STATUSES }, expiresAt: { gt: now } },
       data: {
         status: "verified",
         verifiedAt: now,
@@ -325,7 +325,7 @@ export async function adminApproveRedditVerification(
       },
     }),
     prisma.redditAccounts.upsert({
-      where: { redditUsernameNormalized: request.redditUsernameNormalized },
+      where: { redditUsernameNormalized: request.redditUsernameNormalized, userId: request.userId },
       create: {
         userId: request.userId,
         redditUsername: request.redditUsername,
@@ -335,7 +335,6 @@ export async function adminApproveRedditVerification(
         verifiedAt: now,
       },
       update: {
-        userId: request.userId,
         redditUsername: request.redditUsername,
         verificationMethod: "inbound_dm_manual",
         verificationStatus: "verified",
@@ -353,7 +352,7 @@ export async function adminRejectRedditVerification(
 ): Promise<void> {
   const now = new Date();
   const { count } = await prisma.redditVerificationRequests.updateMany({
-    where: { id: requestId },
+    where: { id: requestId, status: { in: ACTIVE_STATUSES } },
     data: {
       status: "rejected",
       rejectedAt: now,
@@ -371,6 +370,12 @@ export async function unlinkRedditAccount(userId: string): Promise<void> {
   const now = new Date();
 
   await prisma.$transaction([
+    prisma.$executeRaw`UPDATE reddit_verification_requests SET updated_at=${now},
+      admin_notes=concat_ws(E'\\n',admin_notes,'Unlinked ' || ${now.toISOString()}::text)
+      WHERE user_id=${userId}::uuid AND status='verified' AND EXISTS (
+        SELECT FROM reddit_accounts a WHERE a.user_id=reddit_verification_requests.user_id
+        AND a.reddit_username_normalized=reddit_verification_requests.reddit_username_normalized
+        AND a.verified_at=reddit_verification_requests.verified_at)`,
     prisma.redditAccounts.deleteMany({ where: { userId } }),
     prisma.redditVerificationRequests.updateMany({
       where: { userId, status: { in: ACTIVE_STATUSES } },
