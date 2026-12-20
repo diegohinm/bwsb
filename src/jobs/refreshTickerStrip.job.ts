@@ -1,3 +1,7 @@
+import { stripStaleAfterSeconds } from "../services/dashboard/tickerStrip.service.js";
+import { prisma } from "../lib/prisma.js";
+import { DEFAULT_ACTIVE_COMMUNITY } from "../config/redditCommunities.js";
+import { readCoverage, tapeConfig, type TapeWindow } from "../services/dashboard/tapeMomentum.js";
 import { WORKER_PULSE_TIMEFRAMES } from "../config/ingestion.js";
 import { ACTIVE_REDDIT_COMMUNITIES, isActiveCommunity } from "../config/redditCommunities.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
@@ -10,7 +14,7 @@ import {
   saveTrendingTickers,
   type TrendingTickerInput,
 } from "../repositories/socialSnapshots.repository.js";
-import { buildSubredditPulse } from "../services/social/pulseAggregator.service.js";
+import { buildTopMentioned, buildSubredditPulse } from "../services/social/pulseAggregator.service.js";
 import {
   PULSE_TIMEFRAME_MS,
   type PulseTimeframe,
@@ -84,19 +88,20 @@ export function rankTrending(items: SocialPostItem[], timeframe: PulseTimeframe)
  * which is what `price: null` / `providerMarket: "none"` record.
  */
 export function buildTrendingRows(
-  ranking: TrendingRanking,
+  ranking: TrendingRanking | { providers: string; top: TopMentionedTicker[] },
   quotes: StoredQuote[],
   timeframe: PulseTimeframe,
 ): TrendingTickerInput[] {
-  const { real, top } = ranking;
-  if (real.length === 0 || top.length === 0) return [];
+  const { top } = ranking;
+  const providerSocial = "providers" in ranking ? ranking.providers : socialProviderLabel(ranking.real);
+  if (!providerSocial || top.length === 0) return [];
 
   const realQuotes = new Map(
     quotes
       .filter((q) => !q.isMock && q.provider !== "mock" && q.price != null)
       .map((q) => [q.symbol.toUpperCase(), q]),
   );
-  const providerSocial = socialProviderLabel(real);
+
 
   return top.map((t) => {
     const q = realQuotes.get(t.symbol.toUpperCase());
@@ -115,13 +120,58 @@ export function buildTrendingRows(
   });
 }
 
+type Mention = { postedAt: Date | null; tickers: string[]; stance: string | null; confidence: unknown };
+
+export function rankWindows(rows: Mention[], end: number, complete: boolean) {
+  const period = tapeConfig.period;
+  const items = rows.filter(r => r.postedAt && +r.postedAt > end - 2 * period && +r.postedAt <= end)
+    .map(r => ({ at: +r.postedAt!, tickers: r.tickers,
+      confidence: Number(r.confidence ?? 0.5), stance: (r.stance ?? "neutral") as SocialStance }));
+  const top = buildTopMentioned(items.filter(r => r.at > end - period), MAX_TICKERS_PER_TIMEFRAME);
+  if (!complete) return { top, previous: null };
+  // No rank cutoff in the preceding window, including symbols outside its top 20.
+  const history = buildTopMentioned(items.filter(r => r.at <= end - period), Infinity);
+  const counts = new Map(history.map(t => [t.symbol, t.mentionCount]));
+  return { top, previous: Object.fromEntries(top.map(t => [t.symbol, counts.get(t.symbol) ?? 0])) };
+}
+
+async function rollingRanking(now: number) {
+  const { end, complete } = await readCoverage(now);
+  const fresh = end > 0 && now - end <= stripStaleAfterSeconds() * 1000;
+  const reference = fresh ? end : now;
+  const query = {
+    where: { postedAt: { gt: new Date(reference - 2 * tapeConfig.period), lte: new Date(reference) },
+      provider: { not: "mock" }, subreddit: DEFAULT_ACTIVE_COMMUNITY, tickers: { isEmpty: false } },
+    select: { postedAt: true, tickers: true, confidence: true, stance: true, provider: true },
+  };
+  const [posts, comments] = await Promise.all([
+    prisma.socialPosts.findMany(query), prisma.socialComments.findMany(query),
+  ]);
+  const items = [...posts, ...comments];
+  const { top, previous } = rankWindows(items, reference, fresh && complete);
+  const tape: TapeWindow = { asOf: fresh ? new Date(end).toISOString() : null, previous, empty: !top.length };
+  const providers = [...new Set(items.filter(r => +r.postedAt! > reference - tapeConfig.period)
+    .map(r => r.provider))].sort().join("+");
+  return { top, tape, providers };
+}
+
 export async function refreshTickerStrip(): Promise<JobMetadata> {
   const snapshotAt = new Date().toISOString();
   const perTimeframe: Record<string, number> = {};
   const mockItemsExcluded: Record<string, number> = {};
   let totalRows = 0;
+  let tape: TapeWindow | undefined;
 
   for (const timeframe of WORKER_PULSE_TIMEFRAMES as readonly PulseTimeframe[]) {
+    if (timeframe === "24h" && isActiveCommunity(DEFAULT_ACTIVE_COMMUNITY)) {
+      const result = await rollingRanking(Date.parse(snapshotAt));
+      tape = result.tape;
+      const quotes = await readLatestQuotes(result.top.map(t => t.symbol));
+      const rows = buildTrendingRows(result, quotes, timeframe);
+      perTimeframe[timeframe] = await saveTrendingTickers(rows, snapshotAt);
+      totalRows += rows.length;
+      continue;
+    }
     const sinceIso = new Date(Date.now() - PULSE_TIMEFRAME_MS[timeframe]).toISOString();
     const items = await readSocialItems({ sinceIso, limit: 2_000 });
     const ranking = rankTrending(items, timeframe);
@@ -144,13 +194,13 @@ export async function refreshTickerStrip(): Promise<JobMetadata> {
     totalRows += rows.length;
   }
 
-  if (totalRows === 0) {
+  if (totalRows === 0 && !tape?.asOf) {
     throw new Error(
       "No real social items in any timeframe window — previous strip snapshots kept.",
     );
   }
 
-  return { snapshotAt, rowsPerTimeframe: perTimeframe, mockItemsExcluded, totalRows };
+  return { snapshotAt, tape, rowsPerTimeframe: perTimeframe, mockItemsExcluded, totalRows };
 }
 
 // Manual run: npm run strip:refresh

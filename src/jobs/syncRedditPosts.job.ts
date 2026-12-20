@@ -77,6 +77,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   const failed: string[] = [];
   const paused: string[] = [];
   const sources: string[] = [];
+  const coverage = [];
   const policy = primaryFailurePolicy();
 
   for (const community of communities) {
@@ -128,6 +129,8 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
 
     attempts += pages.length;
     for (const result of pages) {
+      if (decision.source === PRIMARY_SOURCE && result.coverage && !result.error)
+        coverage.push({ community, ...result.coverage });
       logSync("posts", market.isRegularSessionOpen, result);
       rowsReceived += result.rowsReceived;
       newItems += result.newItems;
@@ -152,6 +155,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,
+    coverage,
     ...(paused.length > 0 ? { paused } : {}),
     marketOpen: market.isRegularSessionOpen,
     rowsReceived,

@@ -2,7 +2,7 @@ import { env, extendedHoursEnabled } from "../../config/env.js";
 import { memoryCache } from "../cache/memoryCache.js";
 import { increment } from "../../lib/metrics.js";
 import { getMarketDataProvider, mockMarketDataProvider } from "./marketDataProvider.factory.js";
-import { currentSession, isRegularSession, round2 } from "./marketData.util.js";
+import { currentSession, isRegularSession, round2, regularChangePct } from "./marketData.util.js";
 import { isExtendedHoursSession } from "./marketData.types.js";
 import type {
   CandleTimeframe,
@@ -341,8 +341,7 @@ export async function getDelayedQuotesForIngestion(
     const previousClose = previousCloses.get(symbol) ?? null;
     const price = bar.close;
     const change = price != null && previousClose != null ? round2(price - previousClose) : null;
-    const changePct =
-      price != null && previousClose ? round2(((price - previousClose) / previousClose) * 100) : null;
+    const changePct = regularChangePct(price, previousClose);
 
     const barMs = Date.parse(bar.observedAt);
     const ageMinutes = Math.max(0, Math.round((nowMs - barMs) / 60_000));

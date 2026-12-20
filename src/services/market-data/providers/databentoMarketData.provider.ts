@@ -1,10 +1,10 @@
-import { env } from "../../../config/env.js";
+import { env, extendedHoursEnabled } from "../../../config/env.js";
 import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
 import { backoffDelayMs } from "../../../lib/backoff.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../../lib/leaseFence.js";
 import type { MarketDataProvider } from "../marketData.provider.js";
 import { DATABENTO_CONFIG } from "./databento.config.js";
-import { currentSession, round2 } from "../marketData.util.js";
+import { currentSession, regularBarCutoff, round2 } from "../marketData.util.js";
 import type {
   AssetType,
   CandleTimeframe,
@@ -334,7 +334,8 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     // never request data fresher than the published delay.
     const availableEnd = await this.datasetAvailableEnd(schema);
     const availableEndMs = availableEnd ? Date.parse(availableEnd) : cutoffMs;
-    const effectiveEndMs = Math.min(cutoffMs, availableEndMs);
+    const availableMs = Math.min(cutoffMs, availableEndMs);
+    const effectiveEndMs = extendedHoursEnabled ? availableMs : regularBarCutoff(availableMs);
     const effectiveEnd = new Date(effectiveEndMs).toISOString();
 
     // EQUS.MINI does not support stype_out=raw_symbol, so records come back keyed
@@ -383,7 +384,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
         const bar = toDelayedBar(r, symbolById);
         if (!bar) continue;
         if (!symbols.includes(bar.symbol)) continue;
-        if (Date.parse(bar.observedAt) > effectiveEndMs) continue; // never past the cutoff
+        if (Date.parse(bar.observedAt) >= effectiveEndMs) continue; // never past the cutoff
         const current = latestBySymbol.get(bar.symbol);
         if (!current || Date.parse(bar.observedAt) > Date.parse(current.observedAt)) {
           latestBySymbol.set(bar.symbol, bar);

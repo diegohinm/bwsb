@@ -93,8 +93,8 @@ championships.get(
  FROM championship_ranks r JOIN app_users u ON u.id=r.user_id JOIN community_profiles p ON p.user_id=r.user_id WHERE championship_id::text=${req.params.id}
  )
  SELECT user_id as owner,rank,handle,avatar_url AS avatar,me,total,wins,losses,score::float FROM ranked
- WHERE (NOT ${mine} OR me) AND strpos(lower(handle),lower(${search}))>0
- ORDER BY rank NULLS LAST,user_id LIMIT 26 OFFSET ${offset(req.query.page)}`,
+ WHERE (NOT ${req.query.preview === "1"} OR rank IS NOT NULL) AND (NOT ${mine} OR me) AND strpos(lower(handle),lower(${search}))>0
+ ORDER BY rank NULLS LAST,user_id LIMIT ${req.query.preview === "1" ? 10 : 26} OFFSET ${offset(req.query.page)}`,
       ),
     );
   }),

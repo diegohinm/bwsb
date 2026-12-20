@@ -1,3 +1,5 @@
+import { momentum, readTapeWindow, tapeConfig } from "./tapeMomentum.js";
+import { readTapePrices, type tapePrice } from "./tapeMarket.js";
 import {
   tickersRepository,
   type ListingName,
@@ -35,6 +37,7 @@ import {
 export interface TrendingTickerRow {
   /** 1-based. Equal mention counts share a rank (1, 2, 3, 3, 5). */
   rank: number;
+  tape?: ReturnType<typeof momentum> & { asOf: string | null; quote: ReturnType<typeof tapePrice> };
   symbol: string;
   /** Display form of the directory name, e.g. "NVIDIA Corporation". Null when unknown. */
   companyName: string | null;
@@ -152,6 +155,22 @@ export async function getDashboardTrendingTickers(params: {
   now?: Date;
 }): Promise<TrendingTickersResponse> {
   const strip = assembleTickerStrip(await loadTickerStripInput(params));
-  const names = await tickersRepository.listingNames(strip.data.map((d) => d.symbol));
-  return assembleTrendingTickers(strip, names);
+  const symbols = strip.data.map(d => d.symbol);
+  const tape = params.timeframe === "24h" && params.limit === tapeConfig.limit && strip.meta.snapshotAt;
+  const [names, window, prices] = await Promise.all([
+    tickersRepository.listingNames(symbols),
+    tape ? readTapeWindow(tape) : undefined,
+    tape ? readTapePrices(symbols, params.now ?? new Date()) : undefined,
+  ]);
+  const result = assembleTrendingTickers(strip, names);
+  if (tape) {
+    for (const row of result.data) {
+      row.tape = {
+        asOf: window?.empty ? null : window?.asOf ?? null,
+        ...momentum(row.mentionCount, window?.previous?.[row.symbol] ?? null),
+        quote: prices?.get(row.symbol) ?? null,
+      };
+    }
+  }
+  return result;
 }

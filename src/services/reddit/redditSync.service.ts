@@ -494,6 +494,8 @@ export function checkSyncAttempts(stream: StreamKind, attempts: number, failures
 }
 
 export type SyncResult = {
+  /** Persisted community-wide page, bounded by its actual pagination frontier. */
+  coverage?: { start: number; end: number; complete: boolean };
   community: string;
   threadId: string;
   /** Which upstream actually answered. Exactly one per cycle, always. */
@@ -783,6 +785,12 @@ async function runSync(params: {
 
   return {
     ...base,
+    coverage: {
+      start: window.after?.getTime() ?? window.before.getTime(),
+      end: fetched.hasMore ? fetched.newestSeenAt?.getTime() ?? 0 :
+        window.before.getTime() - Math.max(0, fetched.lagSeconds ?? 0) * 1000,
+      complete: fetched.hasMore === false,
+    },
     lagSeconds: fetched.lagSeconds,
     hasMore: fetched.hasMore ?? false,
     newestSeenAt: fetched.newestSeenAt ?? null,

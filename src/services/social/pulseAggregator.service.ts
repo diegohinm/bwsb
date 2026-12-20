@@ -47,7 +47,7 @@ function isComment(item: SocialPostItem): boolean {
 }
 
 /** Dominant stance across a set of items, weighted by classifier confidence. */
-function dominantStance(items: SocialPostItem[]): {
+function dominantStance(items: Pick<SocialPostItem, 'stance' | 'confidence'>[]): {
   stance: SocialStance;
   sentiment: SocialSentiment;
   split: SentimentSplit;
@@ -331,8 +331,8 @@ function buildDivergence(
  * right now". Symbols are already allowlist-filtered upstream by the ticker
  * extractor, so no junk-symbol pass is needed here.
  */
-function buildTopMentioned(items: SocialPostItem[], limit: number): TopMentionedTicker[] {
-  const byTicker = new Map<string, SocialPostItem[]>();
+export function buildTopMentioned(items: Pick<SocialPostItem, "tickers" | "stance" | "confidence">[], limit: number): TopMentionedTicker[] {
+  const byTicker = new Map<string, typeof items>();
   for (const it of items) {
     // De-dupe tickers within a single item so one post counts once per symbol.
     for (const t of new Set(it.tickers)) {
@@ -347,7 +347,7 @@ function buildTopMentioned(items: SocialPostItem[], limit: number): TopMentioned
       mentionCount: its.length,
       stance: dominantStance(its).stance,
     }))
-    .sort((a, b) => b.mentionCount - a.mentionCount)
+    .sort((a, b) => b.mentionCount - a.mentionCount || a.symbol.localeCompare(b.symbol))
     .slice(0, limit);
 }
 

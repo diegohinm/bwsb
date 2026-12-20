@@ -215,6 +215,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   let lagSeconds: number | null = null;
   const touchedThreads: string[] = [];
   const sources: string[] = [];
+  const coverage = [];
   const paused: string[] = [];
   const policy = primaryFailurePolicy();
 
@@ -273,6 +274,8 @@ export async function syncRedditComments(): Promise<JobMetadata> {
 
       let storedAny = false;
       for (const result of pages) {
+        if (decision.source === PRIMARY_SOURCE && result.coverage && !result.error)
+          coverage.push({ community, ...result.coverage });
         logSync("comments", market.isRegularSessionOpen, result);
         if (result.lagSeconds !== null) lagSeconds = result.lagSeconds;
         rowsReceived += result.rowsReceived;
@@ -368,6 +371,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,
+    coverage,
     ...(paused.length > 0 ? { paused } : {}),
     ...(lagSeconds !== null ? { archiveLagSeconds: lagSeconds } : {}),
     marketOpen: market.isRegularSessionOpen,

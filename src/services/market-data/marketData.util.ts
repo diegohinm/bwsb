@@ -1,6 +1,6 @@
 import { extendedHoursEnabled } from "../../config/env.js";
 import type { MarketSession } from "./marketData.types.js";
-import { getUsMarketSessionStatus } from "../market/usMarketCalendar.js";
+import { getUsMarketSessionStatus, latestRegularSessionOpen } from "../market/usMarketCalendar.js";
 
 /**
  * Shared market-data helpers: US market session detection and a deterministic
@@ -91,4 +91,17 @@ export function extendedSession(now: Date = new Date()): MarketSession {
 export function currentSession(now: Date = new Date()): MarketSession {
   if (!extendedHoursEnabled) return isRegularSession(now) ? "regular" : "closed";
   return extendedSession(now);
+}
+
+export function regularChangePct(price: number | null, previousClose: number | null) {
+  return price != null && previousClose ? round2(((price - previousClose) / previousClose) * 100) : null;
+}
+
+// Bound the existing minute-bar request by the exchange close. Otherwise a
+// more recent extended-hours print can displace the final regular bar before
+// the worker rejects that print, leaving no close in the snapshot history.
+export function regularBarCutoff(availableMs: number): number {
+  const open = latestRegularSessionOpen(new Date(availableMs));
+  const end = open && getUsMarketSessionStatus(open).sessionClose;
+  return end ? Math.min(Date.parse(end), availableMs) : availableMs;
 }
