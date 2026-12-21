@@ -35,6 +35,39 @@ import { recoverBanbetBettors } from "../services/wsb/banbetParentRecovery.servi
  * cadence; banbets now have their own loop and resolveYoloBets no longer
  * touches them, so no two jobs write the same lifecycle fields.
  */
+/** An upstream HTML error page reduced to its status line, for the run log. */
+function brief(message: string): string {
+  return message.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+/**
+ * The run's status. A failed collection request or a failed write is an ERROR.
+ *
+ * It used to fall through to the default "success": the quiet case excluded
+ * errors from `success_without_change`, so a run whose only request failed was
+ * recorded as a plain success — a STRONGER claim than a quiet run. On
+ * 2026-12-21 every tick logged `success` with `providerErrors: ["arctic shift
+ * 530: <!doctype html>…"]`, newConfirmedBanbets 0, botCommentsFetched 0.
+ * Pure — exported for tests.
+ */
+export function banbetRunVerdict(input: {
+  quiet: boolean;
+  collectionErrors: string[];
+  databaseErrors: number;
+}): { status: "success" | "success_without_change" } | { status: "error"; message: string } {
+  const problems: string[] = [];
+  if (input.collectionErrors.length > 0) {
+    problems.push(
+      `bot comment collection failed (${brief(input.collectionErrors[0])}); checkpoint not advanced`,
+    );
+  }
+  if (input.databaseErrors > 0) problems.push(`${input.databaseErrors} database write error(s)`);
+  if (problems.length > 0) {
+    return { status: "error", message: `WSB banbet sync: ${problems.join("; ")}.` };
+  }
+  return { status: input.quiet ? "success_without_change" : "success" };
+}
+
 export async function syncWsbBanbets(): Promise<JobMetadata> {
   if (!env.WSB_BANBET_ENABLED) {
     return { status: "skipped", reason: "WSB_BANBET_ENABLED=false" };
@@ -66,12 +99,26 @@ export async function syncWsbBanbets(): Promise<JobMetadata> {
     bettors.resolvedFromArchive + bettors.resolvedFromDatabase === 0 &&
     ingest.resolvedWon + ingest.resolvedLost + ingest.resolvedExpired === 0;
 
+  const verdict = banbetRunVerdict({
+    quiet,
+    collectionErrors: stream.errors,
+    databaseErrors: ingest.databaseErrors + reconcile.databaseErrors,
+  });
+  if (verdict.status === "error") {
+    // The work on STORED messages above is committed; what failed is named.
+    const resolved =
+      ingest.resolvedWon + ingest.resolvedLost + ingest.resolvedExpired +
+      reconcile.resolvedWon + reconcile.resolvedLost + reconcile.resolvedExpired;
+    throw new Error(
+      `${verdict.message} Stored-message ingest still ran: ${ingest.newConfirmedBanbets} new ` +
+        `confirmed, ${resolved} resolved; bot stream checkpoint ${stream.checkpointAfter ?? "unset"}.`,
+    );
+  }
+
   return {
     // "Nothing new" is reported distinctly from "something went wrong", so a
     // quiet hour does not read like a broken pipeline.
-    ...(quiet && stream.errors.length === 0 && ingest.databaseErrors === 0
-      ? { status: "success_without_change" as const }
-      : {}),
+    status: verdict.status,
 
     // ── collection ──
     providerRequests: stream.providerRequests,

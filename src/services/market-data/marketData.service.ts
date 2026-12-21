@@ -636,13 +636,38 @@ export async function getOptionChain(params: {
       recordSuccess(false);
     } catch (err) {
       const msg = recordError(err);
-      result = await mockMarketDataProvider.getOptionChain({ ...params, underlying });
-      result.warning = /not configured/i.test(msg) ? WARN_MISCONFIGURED : WARN_OPTIONS;
-      recordSuccess(true);
+      // A real provider is configured and did not answer: an EMPTY chain that
+      // says so. Demo contracts (strikes, premiums, Greeks) used to be served
+      // here under a delayed-data caveat — on the API process, where the
+      // provider guard always refuses, that meant every chain was invented
+      // (QA-001, 2026-12-20: /api/options/RDDT/chain provider "mock").
+      // Labeled demo chains remain for MARKET_DATA_PROVIDER=mock only (above).
+      result = unavailableOptionChain(
+        underlying,
+        /not configured/i.test(msg)
+          ? "Options provider is not configured. No option chain is shown."
+          : "The options provider did not return a chain for this request. No option chain is shown.",
+      );
     }
   }
   memoryCache.set(key, result, OPTIONS_TTL);
   return result;
+}
+
+/** No chain observed: no contracts, no expirations, nothing that reads as a quote. */
+export function unavailableOptionChain(underlying: string, warning: string): OptionChainResponse {
+  return {
+    underlying,
+    provider: env.MARKET_DATA_PROVIDER as OptionChainResponse["provider"],
+    source: env.MARKET_DATA_PROVIDER,
+    displayMode: optionsDisplayMode(),
+    expirationDates: [],
+    contracts: [],
+    isMock: false,
+    isDelayed: true,
+    warning,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 export function clearMarketDataCache(): void {

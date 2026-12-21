@@ -14,7 +14,13 @@ import { describeSocialIngestion } from "../socialIngestionStatus.js";
 const NOW = new Date("2026-12-20T23:20:00Z");
 const ROUTING = { primary: "arctic_shift", fallback: "mindcase", scope: "api_process" as const };
 
-function run(jobName: string, status: string, finishedAt: string, sources?: string[]): WorkerRunRow {
+function run(
+  jobName: string,
+  status: string,
+  finishedAt: string,
+  sources?: string[],
+  extra: Record<string, unknown> = {},
+): WorkerRunRow {
   return {
     jobName,
     workerName: "bwsb-worker",
@@ -23,7 +29,7 @@ function run(jobName: string, status: string, finishedAt: string, sources?: stri
     finishedAt,
     durationMs: 100,
     errorMessage: null,
-    metadata: sources ? { sources } : {},
+    metadata: sources ? { sources, ...extra } : { ...extra },
   };
 }
 
@@ -107,6 +113,64 @@ describe("describeSocialIngestion", () => {
     assert.equal(s.lastSyncWithNewItemsAt, "2026-12-17T18:12:00Z");
     assert.match(s.warning ?? "", /none has stored a new item since 2026-12-17T18:12:00Z/);
     assert.match(s.warning ?? "", /2026-12-17T18:06:45Z/);
+  });
+
+  it("takes no provider from a run that made no upstream request", () => {
+    // worker_runs 2026-12-21: the comment fallback had no thread to fetch and
+    // still logged sources ["mindcase"] with attempts 0, every minute.
+    const s = describeSocialIngestion({
+      ...base,
+      routing: { ...ROUTING, fallback: null },
+      latestRuns: [
+        run("syncRedditComments", "success_without_change", "2026-12-21T20:25:30Z", ["mindcase"], {
+          attempts: 0,
+        }),
+      ],
+      lastRunsWithNewItems: [null, run("syncRedditComments", "success", "2026-12-17T18:07:28Z")],
+      newestStoredItemAt: "2026-12-17T18:06:45Z",
+      now: new Date("2026-12-21T20:26:00Z"),
+    });
+    assert.deepEqual(s.observedProviders, []);
+    assert.deepEqual(s.evidence[0].sources, []);
+    assert.equal(s.evidence[0].requests, 0);
+    assert.equal(s.provider, "arctic_shift", "falls back to the snapshot's provider");
+    assert.equal(s.consistent, true, "a zero-request claim is not a disagreement");
+  });
+
+  it("reports a failing sync and a request-less 'success' instead of a healthy pipeline", () => {
+    // The 2026-12-21 state: posts sync errors (Arctic Shift HTTP 530), the
+    // comment sync logs success_without_change without requesting anything.
+    const s = describeSocialIngestion({
+      ...base,
+      latestRuns: [
+        run("syncRedditPosts", "error", "2026-12-21T20:23:10Z"),
+        run("syncRedditComments", "success_without_change", "2026-12-21T20:25:30Z", ["mindcase"], {
+          attempts: 0,
+        }),
+      ],
+      lastRunsWithNewItems: [
+        run("syncRedditPosts", "success", "2026-12-17T18:12:50Z"),
+        run("syncRedditComments", "success", "2026-12-17T18:07:28Z"),
+      ],
+      newestStoredItemAt: "2026-12-17T18:06:45Z",
+      now: new Date("2026-12-21T20:26:00Z"),
+    });
+    const w = s.warning ?? "";
+    assert.match(w, /Reddit sync is failing: syncRedditPosts last run failed at 2026-12-21T20:23:10Z/);
+    assert.match(w, /syncRedditComments reported success without making any upstream request/);
+    assert.match(w, /No Reddit sync has stored a new item since 2026-12-17T18:12:50Z/);
+    assert.match(w, /newest stored item was posted 2026-12-17T18:06:45Z/);
+  });
+
+  it("names a failing latest run even inside the stale window", () => {
+    const s = describeSocialIngestion({
+      ...base,
+      latestRuns: [run("syncRedditPosts", "error", "2026-12-20T23:19:00Z")],
+      lastRunsWithNewItems: [run("syncRedditPosts", "success", "2026-12-20T23:10:00Z")],
+      newestStoredItemAt: "2026-12-20T23:09:00Z",
+    });
+    assert.match(s.warning ?? "", /syncRedditPosts last run failed/);
+    assert.doesNotMatch(s.warning ?? "", /has stored a new item since/);
   });
 
   it("does not warn inside the stale window", () => {

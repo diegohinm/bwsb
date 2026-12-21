@@ -217,6 +217,8 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   const sources: string[] = [];
   const coverage = [];
   const paused: string[] = [];
+  /** Communities routed to the fallback with no thread due: no request made. */
+  const idleFallback: string[] = [];
   const policy = primaryFailurePolicy();
 
   for (const community of communities) {
@@ -234,9 +236,10 @@ export async function syncRedditComments(): Promise<JobMetadata> {
       paused.push(community);
       continue;
     }
-    sources.push(decision.source);
 
     if (decision.source === PRIMARY_SOURCE) {
+      // The primary path always makes at least one request (runSyncUntilCurrent).
+      sources.push(decision.source);
       // ── FREE, COMMUNITY-WIDE ────────────────────────────────────────────
       // One ascending request from the checkpoint returns every new comment in
       // the community. No thread selection, no per-thread cursors, no priority
@@ -315,6 +318,17 @@ export async function syncRedditComments(): Promise<JobMetadata> {
       FALLBACK_SOURCE,
     );
 
+    // `sources` lists the providers this run actually REQUESTED. The fallback
+    // picks threads from posts stored in the last 24h; with none due (or none
+    // stored — posts ingestion down too) it makes no request at all, and naming
+    // it here made a run that asked nobody read as "collected via mindcase"
+    // (worker_runs 2026-12-21: sources ["mindcase"], attempts 0, every minute).
+    if (targets.length === 0) {
+      idleFallback.push(community);
+      continue;
+    }
+    sources.push(decision.source);
+
     for (const target of targets) {
       const resource = {
         community: target.community,
@@ -373,6 +387,9 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     sources,
     coverage,
     ...(paused.length > 0 ? { paused } : {}),
+    ...(idleFallback.length > 0
+      ? { fallbackWithoutTargets: idleFallback, fallbackSource: FALLBACK_SOURCE }
+      : {}),
     ...(lagSeconds !== null ? { archiveLagSeconds: lagSeconds } : {}),
     marketOpen: market.isRegularSessionOpen,
     marketHoliday: market.holiday,

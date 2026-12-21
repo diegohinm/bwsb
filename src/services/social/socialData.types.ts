@@ -67,8 +67,13 @@ export interface SocialProviderStatus {
    *  mock         → the mock provider is intentionally selected
    *  misconfigured→ a real provider is selected but missing credentials
    *  error        → the provider errored and mock is being served as fallback
+   *  degraded     → configured, but the worker's own runs show ingestion failing
+   *                 or storing nothing (only on /api/ingestion/status, which has
+   *                 that evidence; `configurationStatus` keeps "ready")
    */
-  status: "ready" | "mock" | "misconfigured" | "error";
+  status: "ready" | "mock" | "misconfigured" | "error" | "degraded";
+  /** The configuration-only verdict, when `status` also weighs ingestion evidence. */
+  configurationStatus?: "ready" | "mock" | "misconfigured" | "error";
   source: string;
   networkAccess: boolean;
   message?: string;

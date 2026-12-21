@@ -241,7 +241,19 @@ export async function getIngestionStatus() {
         warning: pulseMetas[i]?.warning ?? null,
       })),
     },
-    social,
+    // `ready` describes CONFIGURATION. Next to evidence that ingestion is failing
+    // or has stored nothing for longer than the sync jobs' stale window, it read
+    // as "serving live data" — the same contradiction /api/market-data/status
+    // had (marketDataAvailability.ts). The configuration verdict is kept.
+    social:
+      social.status === "ready" && socialIngestion.warning && socialIngestion.consistent !== false
+        ? {
+            ...social,
+            status: "degraded" as const,
+            configurationStatus: "ready" as const,
+            message: `${socialIngestion.warning} ${social.message ?? ""}`.trim(),
+          }
+        : social,
   };
 }
 

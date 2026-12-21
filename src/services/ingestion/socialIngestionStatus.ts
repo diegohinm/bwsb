@@ -38,8 +38,14 @@ export interface SocialIngestionEvidence {
   job: string;
   status: string;
   finishedAt: string | null;
-  /** Providers the run says it used (`metadata.sources`). */
+  /**
+   * Providers the run says it used (`metadata.sources`) — empty when the run
+   * made no upstream request (`requests === 0`): a run that asked nobody is no
+   * evidence of any provider.
+   */
   sources: string[];
+  /** Upstream requests the run made (`metadata.attempts`). Null when not reported. */
+  requests: number | null;
 }
 
 export interface SocialIngestionStatus {
@@ -64,7 +70,20 @@ export interface SocialIngestionStatus {
   warning: string | null;
 }
 
+/** `metadata.attempts` — the requests the sync made. Null when not reported. */
+function requestsOf(run: WorkerRunRow): number | null {
+  const raw = run.metadata?.attempts;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+/**
+ * The providers a run USED. Workers before 2026-12-21 named the routed source
+ * even when no request was made — the comment fallback with no thread to fetch
+ * logged `sources: ["mindcase"], attempts: 0` every minute — so a run that
+ * reports zero requests contributes no provider, whatever it names.
+ */
 function sourcesOf(run: WorkerRunRow): string[] {
+  if (requestsOf(run) === 0) return [];
   const raw = run.metadata?.sources;
   return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string" && s.length > 0) : [];
 }
@@ -91,6 +110,7 @@ export function describeSocialIngestion(input: {
     status: r.status,
     finishedAt: r.finishedAt,
     sources: sourcesOf(r),
+    requests: requestsOf(r),
   }));
 
   const allowed = [routing.primary, ...(routing.fallback ? [routing.fallback] : [])];
@@ -108,7 +128,7 @@ export function describeSocialIngestion(input: {
 
   const lastSyncWithNewItemsAt = newestOf(input.lastRunsWithNewItems.map((r) => r?.finishedAt));
 
-  let warning: string | null = null;
+  let warning: string | null;
   if (consistent === false) {
     warning =
       `Provider evidence disagrees with this API process's routing: sync runs report ` +
@@ -123,21 +143,41 @@ export function describeSocialIngestion(input: {
       ...REDDIT_SYNC_JOBS.map((j) => input.staleAfterSecondsByJob.get(j) ?? 0),
     );
     const lastNew = lastSyncWithNewItemsAt ? Date.parse(lastSyncWithNewItemsAt) : NaN;
+    const stalled =
+      staleAfter > 0 && (!Number.isFinite(lastNew) || now.getTime() - lastNew > staleAfter * 1000);
+    // A run that made no request is not a healthy fetch — it fetched nothing.
     const healthyRecently = syncRuns.some(
-      (r) => r.status === "success" || r.status === "success_without_change",
+      (r) =>
+        (r.status === "success" || r.status === "success_without_change") && requestsOf(r) !== 0,
     );
-    if (
-      healthyRecently &&
-      staleAfter > 0 &&
-      (!Number.isFinite(lastNew) || now.getTime() - lastNew > staleAfter * 1000)
-    ) {
-      warning =
-        `Reddit sync runs report success, but none has stored a new item since ` +
-        `${lastSyncWithNewItemsAt ?? "the start of the run history"}` +
-        (input.newestStoredItemAt
-          ? `; the newest stored item was posted ${input.newestStoredItemAt}.`
-          : ".");
+    const failing = syncRuns.filter((r) => r.status === "error");
+    const idle = syncRuns.filter(
+      (r) => (r.status === "success" || r.status === "success_without_change") && requestsOf(r) === 0,
+    );
+
+    const parts: string[] = [];
+    if (failing.length > 0) {
+      parts.push(
+        `Reddit sync is failing: ` +
+          failing.map((r) => `${r.jobName} last run failed at ${r.finishedAt ?? "an unknown time"}`).join("; ") +
+          ".",
+      );
     }
+    if (idle.length > 0 && stalled) {
+      parts.push(
+        `${idle.map((r) => r.jobName).join(", ")} reported success without making any upstream request.`,
+      );
+    }
+    if (stalled && (healthyRecently || failing.length > 0 || idle.length > 0)) {
+      parts.push(
+        `${failing.length > 0 || idle.length > 0 ? "No Reddit sync" : "Reddit sync runs report success, but none"} ` +
+          `has stored a new item since ${lastSyncWithNewItemsAt ?? "the start of the run history"}` +
+          (input.newestStoredItemAt
+            ? `; the newest stored item was posted ${input.newestStoredItemAt}.`
+            : "."),
+      );
+    }
+    warning = parts.length > 0 ? parts.join(" ") : null;
   }
 
   return {

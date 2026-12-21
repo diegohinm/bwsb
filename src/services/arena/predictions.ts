@@ -43,7 +43,8 @@ export async function predictions(req: Request) {
  WITH bets AS (
  SELECT b.id,'yolopulse' AS source,b.user_id AS owner,
  'Trader'::text AS handle,NULL::text AS avatar,
- b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated
+ b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated,
+ NULL::text AS result_url
  FROM yolo_bets b JOIN app_users u ON u.id=b.user_id
  UNION ALL
  SELECT b.id,'banbet',a.user_id,
@@ -54,13 +55,19 @@ export async function predictions(req: Request) {
  WHEN status='open' THEN 'active' WHEN status='awaiting_outcome' THEN 'pending' ELSE status END,b.created_at,expires_at,CASE WHEN status IN ('won','lost') THEN score_delta END,
  CASE WHEN reddit_post_id IS NOT NULL AND reddit_comment_id IS NOT NULL THEN
  'https://www.reddit.com/r/wallstreetbets/comments/'||replace(reddit_post_id,'t3_','')||'/_/'||replace(reddit_comment_id,'t1_','')||'/'
- WHEN source_url LIKE '/r/%' THEN 'https://www.reddit.com'||source_url ELSE source_url END,resolved_at,scoring_version,duration_seconds,created_at_estimated
+ WHEN source_url LIKE '/r/%' THEN 'https://www.reddit.com'||source_url ELSE source_url END,resolved_at,scoring_version,duration_seconds,created_at_estimated,
+ -- THE OFFICIAL VERDICT'S PROVENANCE: the WSB bot's outcome comment, stored by
+ -- the comment sync. A won/lost/expired row links to the message that decided
+ -- it; a row with no outcome comment has no verdict to link (UNRESOLVED).
+ CASE WHEN b.outcome_comment_id IS NOT NULL THEN oc.url END
  FROM wsb_banbets b LEFT JOIN reddit_accounts a
  ON a.verification_status='verified' AND a.reddit_username_normalized=lower(trim(b.display_username))
  AND a.verified_at IS NOT NULL
- WHERE confirmation='confirmed' AND NOT is_mock
+ LEFT JOIN social_comments oc ON oc.external_id=b.outcome_comment_id
+ WHERE confirmation='confirmed' AND NOT b.is_mock
  ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
  SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated,
+ result_url AS "resultUrl",
  CASE WHEN source='yolopulse' THEN ARRAY(
    SELECT DISTINCT c.kind FROM championship_bets cb JOIN championships c ON c.id=cb.championship_id
    WHERE cb.id=moves.id ORDER BY c.kind

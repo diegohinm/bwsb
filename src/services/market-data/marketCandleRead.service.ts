@@ -49,6 +49,20 @@ export type CandleReadResult = {
 
 const WARN_NOT_CACHED =
   "These bars have not been downloaded yet. A refresh has been queued; showing demo data meanwhile.";
+const WARN_NO_BARS =
+  "No stored price history for this range: the market-data worker has not published these bars. " +
+  "A refresh has been queued. No prices are shown.";
+
+/**
+ * Demo bars may stand in for missing ones only in a mock deployment — the same
+ * rule quotes follow (marketRead.service#demoFallbackAllowed). With a real
+ * provider configured, demo prices were a plausible-looking chart nobody
+ * observed (QA-001, 2026-12-20: RDDT charted mock bars while Databento
+ * ingestion was failing).
+ */
+function demoBarsAllowed(): boolean {
+  return env.MARKET_DATA_PROVIDER === "mock";
+}
 const WARN_PARTIAL =
   "Part of this range has not been downloaded yet. A refresh has been queued.";
 
@@ -117,10 +131,14 @@ export async function readCandles(params: {
     pendingRanges: gaps.map((g) => ({ from: g.from.toISOString(), to: g.to.toISOString() })),
   };
 
-  // NOTHING STORED AT ALL. Demo bars, labeled — the same contract quotes use,
-  // and for the same reason: a chart that renders obviously-fake data the user
-  // is warned about is more honest than an empty panel that looks like a bug,
-  // and far more honest than fake data presented as real.
+  // NOTHING STORED AT ALL, real provider configured: an empty series that says
+  // why. The chart renders its empty state with this warning.
+  if (candles.length === 0 && !demoBarsAllowed()) {
+    return { ...base, candles: [], isMock: false, warning: WARN_NO_BARS };
+  }
+
+  // NOTHING STORED AT ALL, mock deployment. Demo bars, labeled — the same
+  // contract quotes use there.
   if (candles.length === 0) {
     const mock = await mockMarketDataProvider.getCandles({ ...params, symbol });
     return {
