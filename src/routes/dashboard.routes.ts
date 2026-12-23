@@ -140,11 +140,10 @@ dashboardRouter.get(
     const ticker = req.params.symbol.toUpperCase();
     if (!/^[A-Z0-9][A-Z0-9.\-^]{0,14}$/.test(ticker)) return fail(res, "Invalid symbol", 400);
     const now = Date.now();
-    const items = await readSocialItems({
-      ticker, sinceIso: new Date(now - 86_400_000).toISOString(), limit: 200,
-    });
-    const mentions = items
-      .filter(item => item.provider !== "mock" && Date.parse(item.createdAt) <= now)
+    const since = new Date(now - 86_400_000).toISOString();
+    const items = await readSocialItems({ ticker, sinceIso: since, limit: 200 });
+    const real = items.filter(item => item.provider !== "mock" && Date.parse(item.createdAt) <= now);
+    const mentions = real
       .map(item => ({
         subreddit: item.subreddit,
         excerpt: (item.title?.trim() || item.text?.trim() || "").slice(0, 200),
@@ -154,6 +153,21 @@ dashboardRouter.get(
       .filter(item => item.excerpt && !/^\[(deleted|removed)\]$/i.test(item.excerpt))
       .sort((a,b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))
       .slice(0, 2);
-    return ok(res, mentions);
+    // Provenance for the panel's tooltip: the window, who supplied the items,
+    // how many real items were read and the newest one's post time. `score` is
+    // Reddit's NET score as stored at fetch time — not an exact upvote count.
+    const newest = real.reduce<string | null>(
+      (max, item) => (!max || item.createdAt > max ? item.createdAt : max), null);
+    return res.json({
+      data: mentions,
+      meta: {
+        timeframe: "24h",
+        window: { start: since, end: new Date(now).toISOString() },
+        providers: [...new Set(real.map(item => item.provider))].sort(),
+        itemsInWindow: real.length,
+        newestItemAt: newest,
+        score: "reddit_net_score_at_fetch",
+      },
+    });
   }),
 );

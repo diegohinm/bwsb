@@ -44,7 +44,8 @@ export async function predictions(req: Request) {
  SELECT b.id,'yolopulse' AS source,b.user_id AS owner,
  'Trader'::text AS handle,NULL::text AS avatar,
  b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated,
- NULL::text AS result_url
+ NULL::text AS result_url,
+ 'yolopulse_entry'::text AS published_source
  FROM yolo_bets b JOIN app_users u ON u.id=b.user_id
  UNION ALL
  SELECT b.id,'banbet',a.user_id,
@@ -59,7 +60,11 @@ export async function predictions(req: Request) {
  -- THE OFFICIAL VERDICT'S PROVENANCE: the WSB bot's outcome comment, stored by
  -- the comment sync. A won/lost/expired row links to the message that decided
  -- it; a row with no outcome comment has no verdict to link (UNRESOLVED).
- CASE WHEN b.outcome_comment_id IS NOT NULL THEN oc.url END
+ CASE WHEN b.outcome_comment_id IS NOT NULL THEN oc.url END,
+ -- WHERE THE PUBLICATION TIME COMES FROM. created_at is the posted_at of the
+ -- bot's Reddit confirmation (banbetIngest: never the fetch time), or, for a
+ -- record rebuilt from an outcome alone, resolution minus the bot's duration.
+ CASE WHEN b.created_at_estimated THEN 'estimated_from_outcome' ELSE 'reddit_confirmation' END
  FROM wsb_banbets b LEFT JOIN reddit_accounts a
  ON a.verification_status='verified' AND a.reddit_username_normalized=lower(trim(b.display_username))
  AND a.verified_at IS NOT NULL
@@ -67,6 +72,7 @@ export async function predictions(req: Request) {
  WHERE confirmation='confirmed' AND NOT b.is_mock
  ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
  SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated,
+ created AS "publishedAt",published_source AS "publishedAtSource",
  result_url AS "resultUrl",
  CASE WHEN source='yolopulse' THEN ARRAY(
    SELECT DISTINCT c.kind FROM championship_bets cb JOIN championships c ON c.id=cb.championship_id
@@ -74,7 +80,7 @@ export async function predictions(req: Request) {
  ) END AS tournaments,
  CASE WHEN source='banbet' AND owner IS NOT NULL THEN handle END AS "redditAuthor"
  FROM moves WHERE ${Prisma.join(filters, " AND ")}
- ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} created DESC,id,source
+ ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} "publishedAt" DESC,id,source
  LIMIT ${q.preview === "1" ? 5 : 26} OFFSET ${offset(q.page)}`,
   );
 }

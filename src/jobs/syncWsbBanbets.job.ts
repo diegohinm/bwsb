@@ -140,6 +140,7 @@ export async function syncWsbBanbets(): Promise<JobMetadata> {
     parseFailures: ingest.parseFailures,
     nonProtocolMessages: ingest.nonProtocolMessages,
     invalidDeadlines: ingest.invalidDeadlines,
+    missingPublishedAt: ingest.missingPublishedAt,
     newConfirmedBanbets: ingest.newConfirmedBanbets,
     existingConfirmedBanbets: ingest.existingConfirmedBanbets,
     historicalBanbetsRecovered: ingest.historicalBanbetsRecovered,

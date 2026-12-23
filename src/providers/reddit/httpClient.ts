@@ -97,6 +97,41 @@ async function readErrorBody(response: Response): Promise<unknown> {
   }
 }
 
+/** Longest upstream reason appended to a 5xx message (cursor messages cap at 500). */
+const MAX_SERVER_REASON_CHARS = 160;
+
+/**
+ * A short, single-line, credential-free reason from a 5xx body — or null.
+ *
+ * WHY. The Arctic Shift cursors recorded only `GET <url> -> 500` for days
+ * (2026-12-21/22, 47 and 85 consecutive failures) and the body was never read,
+ * so nothing stored could tell an upstream outage from a request the archive
+ * refuses to serve. A JSON `error`/`message`/`detail` string is used as is;
+ * anything else is reduced to its text (HTML tags dropped). Credential-shaped
+ * fragments are masked. Pure — exported for tests.
+ */
+export function serverErrorReason(body: unknown): string | null {
+  let text: string | null = null;
+  if (typeof body === "string") text = body;
+  else if (body && typeof body === "object") {
+    const record = body as Record<string, unknown>;
+    const field = [record.error, record.message, record.detail].find(
+      (v): v is string => typeof v === "string" && v.trim().length > 0,
+    );
+    text = field ?? (Object.keys(record).length > 0 ? JSON.stringify(body) : null);
+  }
+  if (!text) return null;
+  const clean = text
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 ***")
+    .replace(/((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^"'\s&,}]+/gi, "$1***")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return null;
+  return clean.length > MAX_SERVER_REASON_CHARS ? clean.slice(0, MAX_SERVER_REASON_CHARS) + "…" : clean;
+}
+
 /**
  * 2s → 4s → 8s … (capped), based on the caller's configured base delay, plus up
  * to 25% jitter so jobs that failed together do not retry together.
@@ -203,11 +238,16 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
       }
 
       if (response.status >= 500) {
+        // The reason travels in the message so the ingestion cursor (which
+        // stores only the message) can say WHY the upstream failed.
+        const details = await readErrorBody(response);
+        const reason = serverErrorReason(details);
         lastError = new RedditProviderError(
           provider,
           "server",
-          `${method} ${safeUrl} -> ${response.status}`,
+          `${method} ${safeUrl} -> ${response.status}` + (reason ? ` (upstream: ${reason})` : ""),
           response.status,
+          details !== undefined ? { details } : {},
         );
         if (isLastAttempt || !retryAmbiguous) throw lastError;
         await sleepUnderLease(backoffMs(retryDelayMs, attempt));

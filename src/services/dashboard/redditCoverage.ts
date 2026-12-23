@@ -43,6 +43,105 @@ export interface RedditCoverage {
   window: { start: string; end: string };
   /** Content older than `end − toleranceSeconds` makes the window partial. */
   toleranceSeconds: number;
+  /**
+   * How far the worker VERIFIED ingestion: the end of gap-free, fully paginated
+   * sync pages of BOTH posts and comments (services/dashboard/tapeMomentum
+   * `coverage`, recorded by refreshTickerStrip). Null = not verified at all.
+   * Absent = not judged for this window (only the rolling 24h ranking is).
+   */
+  verifiedThrough?: string | null;
+  /** Real items stored INSIDE the window, by kind. Absent when not read. */
+  sample?: { posts: number; comments: number } | null;
+}
+
+/**
+ * Fold the worker's verified sync frontier (and the in-window sample) into a
+ * coverage verdict. Pure — exported for tests.
+ *
+ * The newest-item test alone cannot see a hole: a fallback that stores a few
+ * recent POSTS while comment ingestion fails makes the newest item recent and
+ * the window look "complete". If the frontier is missing, or stops before the
+ * window's end by more than the tolerance, the window is at best `partial`.
+ * `none` stays `none` — nothing stored is still nothing stored.
+ */
+export function withIngestionEvidence(
+  coverage: RedditCoverage,
+  evidence: { verifiedThrough?: string | null; sample?: { posts: number; comments: number } | null },
+): RedditCoverage {
+  const out: RedditCoverage = { ...coverage };
+  if (evidence.sample !== undefined) out.sample = evidence.sample;
+  if (evidence.verifiedThrough === undefined) return out;
+
+  out.verifiedThrough = evidence.verifiedThrough;
+  const verified = evidence.verifiedThrough ? Date.parse(evidence.verifiedThrough) : NaN;
+  const end = Date.parse(coverage.window.end);
+  const unverified =
+    !Number.isFinite(verified) ||
+    (Number.isFinite(end) && verified < end - coverage.toleranceSeconds * 1000);
+  if (unverified && out.status === "complete") out.status = "partial";
+  return out;
+}
+
+/**
+ * The reader-facing reason a window is partial, naming each gap that applies.
+ * Null unless the status is `partial`.
+ */
+export function partialCoverageWarning(coverage: RedditCoverage | null | undefined): string | null {
+  if (coverage?.status !== "partial") return null;
+  const reasons: string[] = [];
+  const end = Date.parse(coverage.window.end);
+  const newest = coverage.newestItemAt ? Date.parse(coverage.newestItemAt) : NaN;
+  if (coverage.newestItemAt && Number.isFinite(newest) && newest < end - coverage.toleranceSeconds * 1000) {
+    reasons.push(`ingested Reddit content reaches only ${utcMinute(coverage.newestItemAt)}, before the end of the window`);
+  }
+  if (coverage.verifiedThrough === null) {
+    reasons.push("no gap-free sync of posts and comments has been verified for this window");
+  } else if (coverage.verifiedThrough) {
+    const verified = Date.parse(coverage.verifiedThrough);
+    if (Number.isFinite(verified) && verified < end - coverage.toleranceSeconds * 1000) {
+      reasons.push(`ingestion is verified only through ${utcMinute(coverage.verifiedThrough)}`);
+    }
+  }
+  if (coverage.sample) {
+    reasons.push(`${coverage.sample.posts} post(s) and ${coverage.sample.comments} comment(s) are stored for the window`);
+  }
+  return reasons.length ? `Partial data: ${reasons.join("; ")}.` : "Partial data.";
+}
+
+/**
+ * Real items stored inside `(start, end]` for the active communities, by kind.
+ * Two counts over the `(subreddit, posted_at)` index range. Cached briefly per
+ * window — the three Dashboard panels share one ranking request.
+ */
+async function countWindowSample(window: { start: string; end: string }) {
+  const communities = [...ACTIVE_REDDIT_COMMUNITIES];
+  if (communities.length === 0) return { posts: 0, comments: 0 };
+  const scope = Prisma.join(communities);
+  const start = new Date(window.start);
+  const end = new Date(window.end);
+  const rows = await prisma.$queryRaw<{ posts: number; comments: number }[]>(Prisma.sql`
+    SELECT
+      (SELECT count(*) FROM social_posts p
+        WHERE p.subreddit IN (${scope}) AND p.posted_at > ${start} AND p.posted_at <= ${end}
+          AND p.provider IS NOT NULL AND p.provider <> 'mock')::int AS posts,
+      (SELECT count(*) FROM social_comments m
+        WHERE m.subreddit IN (${scope}) AND m.posted_at > ${start} AND m.posted_at <= ${end}
+          AND m.provider IS NOT NULL AND m.provider <> 'mock')::int AS comments`);
+  return { posts: Number(rows[0]?.posts ?? 0), comments: Number(rows[0]?.comments ?? 0) };
+}
+
+const sampleCache = new Map<string, { at: number; value: Promise<{ posts: number; comments: number }> }>();
+
+export function readWindowSample(window: { start: string; end: string }) {
+  const key = `${window.start}|${window.end}`;
+  const now = Date.now();
+  const hit = sampleCache.get(key);
+  if (hit && now - hit.at < 30_000) return hit.value;
+  const value = countWindowSample(window);
+  sampleCache.clear(); // one window at a time is all the Dashboard asks for
+  sampleCache.set(key, { at: now, value });
+  value.catch(() => sampleCache.delete(key)); // a failure is never cached
+  return value;
 }
 
 /** Pure — exported for tests. */

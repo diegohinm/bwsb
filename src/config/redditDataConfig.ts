@@ -10,7 +10,8 @@ import type {
  * variables into a validated, typed description of WHICH upstream(s) the
  * ingestion worker may talk to.
  *
- * Switching providers is an `.env` change and nothing else:
+ * The process-wide collector is Arctic Shift only. Explicit provider
+ * configurations remain supported for isolated adapter tests:
  *
  *   REDDIT_DATA_MODE=mindcase      only Mindcase, Arctic Shift is never called
  *   REDDIT_DATA_MODE=arctic_shift  only Arctic Shift, Mindcase is never called
@@ -359,7 +360,13 @@ let cached: RedditDataConfig | undefined;
  * tests that mutate `process.env`.
  */
 export function getRedditDataConfig(): RedditDataConfig {
-  if (!cached) cached = buildRedditDataConfig();
+  // Keep paid requests in redditSourceRouter, which checks health and budget.
+  if (!cached) cached = buildRedditDataConfig({
+    ...process.env,
+    REDDIT_DATA_MODE: "arctic_shift",
+    REDDIT_PRIMARY_PROVIDER: "arctic_shift",
+    REDDIT_ENABLE_MINDCASE: "false",
+  });
   return cached;
 }
 

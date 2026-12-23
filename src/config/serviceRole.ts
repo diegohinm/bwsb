@@ -44,5 +44,8 @@ export class ProviderRoleError extends Error {
  */
 export function assertProviderCallsAllowed(provider: string): void {
   if (!providerCallsAllowed) throw new ProviderRoleError(provider);
+  if (provider === "Mindcase" && !env.MINDCASE_FALLBACK_ENABLED) {
+    throw new Error("Mindcase disabled. Paid fallback requires explicit spending approval.");
+  }
   assertJobLeaseHeld();
 }

@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+
+import express from "express";
+
+import { tickersRouter } from "../tickers.routes.js";
+import { tickersRepository } from "../../repositories/tickers.repository.js";
+import { marketRepository } from "../../repositories/market.repository.js";
+import { metricsRepository } from "../../repositories/metrics.repository.js";
+import { mentionsRepository } from "../../repositories/mentions.repository.js";
+import { alertsRepository } from "../../repositories/alerts.repository.js";
+
+/**
+ * Regression (audit 2026-12-21, QA-004): `GET /api/tickers/:t/overview?timeframe=24h`
+ * returned `mentions_over_time` for the previous 14 days — the route computed
+ * the social window and then called `dailyMetrics(symbol, 14)` without it.
+ * Every windowed social field must be bounded by the requested timeframe.
+ *
+ * No database: every repository the route reads is stubbed.
+ */
+
+type Stubbed = Record<string, unknown>;
+const originals: Array<[Stubbed, string, unknown]> = [];
+function stub(target: object, key: string, fn: unknown) {
+  const t = target as Stubbed;
+  originals.push([t, key, t[key]]);
+  t[key] = fn;
+}
+
+let dailyCalls: Array<unknown> = [];
+let stanceSince: string[] = [];
+
+describe("GET /tickers/:ticker/overview — social window", () => {
+  let server: Server;
+  let baseUrl: string;
+
+  before(async () => {
+    stub(tickersRepository, "findByTicker", async (symbol: string) => ({ ticker: symbol, company_name: "Test" }));
+    stub(tickersRepository, "narratives", async () => []);
+    stub(tickersRepository, "ddQuality", async () => []);
+    stub(tickersRepository, "dailyMetrics", async (_symbol: string, window: unknown) => {
+      dailyCalls.push(window);
+      return [];
+    });
+    stub(marketRepository, "latestSnapshot", async () => null);
+    stub(marketRepository, "shortInterest", async () => null);
+    stub(marketRepository, "catalystsForTicker", async () => []);
+    stub(metricsRepository, "latest5mForTicker", async () => null);
+    stub(metricsRepository, "positioningForTicker", async () => null);
+    stub(metricsRepository, "pumpForTicker", async () => null);
+    stub(mentionsRepository, "stanceSplit", async (_symbol: string, since: string) => {
+      stanceSince.push(since);
+      return [];
+    });
+    stub(alertsRepository, "forTicker", async () => []);
+
+    const app = express();
+    app.use(tickersRouter);
+    server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  after(async () => {
+    for (const [target, key, value] of originals.reverse()) target[key] = value;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  for (const [timeframe, hours] of [["24h", 24], ["1h", 1], ["7d", 168], ["bogus", 24]] as const) {
+    it(`bounds mentions_over_time to the ${timeframe} window`, async () => {
+      dailyCalls = [];
+      stanceSince = [];
+      const before = Date.now();
+      const res = await fetch(`${baseUrl}/tickers/RDDT/overview?timeframe=${timeframe}`);
+      const after = Date.now();
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { data: { social_window: Record<string, string> } };
+
+      assert.equal(dailyCalls.length, 1);
+      const window = dailyCalls[0] as { since: Date; until: Date };
+      assert.ok(window && typeof window === "object", "a {since, until} window, not a day count");
+      const span = window.until.getTime() - window.since.getTime();
+      assert.equal(span, hours * 3_600_000);
+      assert.ok(window.until.getTime() >= before && window.until.getTime() <= after);
+
+      // The same window is used for the stance split and stated in the contract.
+      assert.equal(stanceSince[0], window.since.toISOString());
+      const declared = body.data.social_window;
+      assert.equal(declared.timeframe, timeframe === "bogus" ? "24h" : timeframe);
+      assert.equal(declared.since, window.since.toISOString());
+      assert.equal(declared.until, window.until.toISOString());
+      assert.equal(declared.bucket, "utc_day");
+    });
+  }
+});

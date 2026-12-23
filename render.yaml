@@ -110,7 +110,11 @@ services:
 
       # ── Social ingestion (Mindcase) ──────────────────────────────────────
       - key: SOCIAL_DATA_PROVIDER
-        value: mindcase
+        value: "off"
+      - key: MINDCASE_FALLBACK_ENABLED
+        value: "false"
+      - key: MINDCASE_SPENDING_APPROVED
+        value: "false"
       - key: MINDCASE_API_KEY
         sync: false
       - key: MINDCASE_BASE_URL
@@ -129,21 +133,19 @@ services:
         value: "300"
 
       # ── Reddit ingestion (Mindcase / Arctic Shift) ───────────────────────
-      # Feeds reddit_posts / reddit_comments. Changing REDDIT_DATA_MODE is the
-      # ONLY thing needed to switch upstream: mindcase | arctic_shift | hybrid |
-      # fallback. Worker-only, like every other provider setting here.
+      # Arctic Shift only. The budgeted router handles approved fallback.
       - key: REDDIT_INGESTION_ENABLED
         value: "false"
       - key: REDDIT_INGESTION_REFRESH_SECONDS
         value: "900"
       - key: REDDIT_DATA_MODE
-        value: hybrid
+        value: arctic_shift
       - key: REDDIT_PRIMARY_PROVIDER
         value: arctic_shift
       - key: REDDIT_FALLBACK_PROVIDER
         value: mindcase
       - key: REDDIT_ENABLE_MINDCASE
-        value: "true"
+        value: "false"
       - key: REDDIT_ENABLE_ARCTIC_SHIFT
         value: "true"
       - key: REDDIT_PROVIDER_TIMEOUT_MS

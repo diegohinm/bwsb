@@ -13,7 +13,16 @@ import type { MarketDataDisplayMode } from "../market-data/marketData.types.js";
 import { latestRegularSessionOpen } from "../market/usMarketCalendar.js";
 import { PULSE_TIMEFRAME_MS, type PulseTimeframe, type SocialStance } from "../social/socialData.types.js";
 import { readLatestRankingRun } from "../../repositories/workerRuns.repository.js";
-import { readRedditCoverage, utcMinute, type RedditCoverage } from "./redditCoverage.js";
+import {
+  getMarketDataStatusWithIngestion,
+  type QuoteIngestion,
+} from "../market-data/marketDataAvailability.js";
+import {
+  partialCoverageWarning,
+  readRedditCoverage,
+  utcMinute,
+  type RedditCoverage,
+} from "./redditCoverage.js";
 
 /**
  * Dashboard ticker strip: the moving tape at the top of the Dashboard.
@@ -63,6 +72,22 @@ export interface TickerStripQuote {
   isStale: boolean;
 }
 
+/** The quote worker's state plus the configured provider's name. */
+export type QuoteFeedInput = QuoteIngestion & { provider?: string | null };
+
+/** The public subset of the quote worker's state (no error message, no secrets). */
+export type MarketQuoteFeed = Pick<
+  QuoteIngestion,
+  "status" | "lastRunAt" | "lastSuccessAt" | "lastErrorKind" | "latestQuoteAt"
+> & { provider: string | null };
+
+/** Pure — exported for tests. */
+export function toQuoteFeed(ingestion: QuoteFeedInput | null | undefined): MarketQuoteFeed | null {
+  if (!ingestion) return null;
+  const { status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt } = ingestion;
+  return { provider: ingestion.provider ?? null, status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt };
+}
+
 export interface TickerStripItem {
   symbol: string;
   /** Reddit items mentioning the symbol in the window. Always ≥ 1. */
@@ -107,6 +132,14 @@ export interface TickerStripMeta {
     missing: number;
     /** Quoted symbols whose price predates the latest regular session. */
     stale: number;
+    /**
+     * What the QUOTE WORKER recorded (services/market-data/marketDataAvailability):
+     * whether quote refreshes are succeeding at all. A configured provider is
+     * not a working one — Databento was "configured, delayed 15m" while every
+     * refresh failed authentication — so a view that shows "—" can say why.
+     * Error KIND only, never the worker's message. Null when it could not be read.
+     */
+    ingestion: MarketQuoteFeed | null;
   };
   /**
    * How far INGESTED Reddit content reaches into the ranking's window
@@ -215,6 +248,8 @@ export interface AssembleInput {
   /** Omitted/null → judged from the stored batch alone, as before. */
   latestRun?: LatestRankingRun | null;
   coverage?: RedditCoverage | null;
+  /** The quote worker's recorded state. Omitted/null → reported as null. */
+  quoteIngestion?: QuoteFeedInput | null;
 }
 
 /**
@@ -295,9 +330,8 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
       : snapshotAt ? WARN_NO_VERIFIED_ROWS : WARN_NO_SNAPSHOT;
   } else if (status === "stale") {
     warning = `Ranking last refreshed ${snapshotAt}; the ingestion worker has not published a newer one.`;
-  } else if (coverage?.status === "partial" && coverage.newestItemAt) {
-    warning = `Partial data: ingested Reddit content reaches only ${utcMinute(coverage.newestItemAt)}, ` +
-      `before the end of the window.`;
+  } else if (coverage?.status === "partial") {
+    warning = partialCoverageWarning(coverage);
   } else if (missing > 0) {
     warning = `${missing} symbol(s) have no stored quote yet — mentions only.`;
   }
@@ -321,6 +355,7 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
         quoted: served.length,
         missing,
         stale: staleQuotes,
+        ingestion: toQuoteFeed(input.quoteIngestion),
       },
       coverage,
       lastRankingAt,
@@ -355,9 +390,17 @@ export async function loadTickerStripInput(params: {
   // computed (or ending now, when there is no ranking at all).
   const windowEnd = current.snapshotAt ?? now.toISOString();
   const windowStart = new Date(Date.parse(windowEnd) - PULSE_TIMEFRAME_MS[timeframe]).toISOString();
-  const [quotes, coverage] = await Promise.all([
+  const [quotes, coverage, quoteIngestion] = await Promise.all([
     readLatestQuotes(symbols),
     readRedditCoverage({ windowStart, windowEnd, toleranceSeconds: staleAfterSeconds }),
+    // SECONDARY evidence: if it cannot be read the ranking and its quotes are
+    // still served, with `market.ingestion: null` ("not read"), never a guess.
+    getMarketDataStatusWithIngestion()
+      .then((status): QuoteFeedInput => ({ ...status.ingestion, provider: status.provider }))
+      .catch((err: unknown) => {
+        console.warn("[ticker-strip] quote ingestion state unavailable:", (err as Error)?.message);
+        return null;
+      }),
   ]);
 
   return {
@@ -370,6 +413,7 @@ export async function loadTickerStripInput(params: {
     staleAfterSeconds,
     latestRun,
     coverage,
+    quoteIngestion,
   };
 }
 

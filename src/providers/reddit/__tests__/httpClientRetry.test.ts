@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 
-import { requestJson } from "../httpClient.js";
+import { requestJson, serverErrorReason } from "../httpClient.js";
 import { RedditProviderError } from "../providerErrors.js";
 
 /**
@@ -118,5 +118,41 @@ describe("requestJson retries", () => {
     stubFetch([{ status: 500 }]);
     await assert.rejects(requestJson({ ...base, method: "GET" }));
     assert.equal(calls.length, 3, "first attempt + 2 retries");
+  });
+});
+
+/**
+ * Arctic Shift cursors stored only `GET <url> -> 500` for days (2026-12-21/22):
+ * the 5xx body was never read, so an upstream outage could not be told apart
+ * from a request the archive refuses. The reason now travels in the message.
+ */
+describe("5xx reason in the error message", () => {
+  it("appends the upstream's JSON error to the final 5xx error", async () => {
+    stubFetch([{ status: 500, body: { error: "Timeout. Maybe slow down a bit" } }]);
+    await assert.rejects(
+      requestJson({ ...base, provider: "arctic_shift" as const, url: "https://archive.test/api/posts/search?subreddit=x", method: "GET" }),
+      (err: unknown) =>
+        err instanceof RedditProviderError &&
+        err.kind === "server" &&
+        err.status === 500 &&
+        err.message.endsWith("-> 500 (upstream: Timeout. Maybe slow down a bit)"),
+    );
+  });
+
+  it("keeps the bare message when the body says nothing", async () => {
+    stubFetch([{ status: 502 }]);
+    await assert.rejects(
+      requestJson({ ...base, method: "GET" }),
+      (err: unknown) => err instanceof RedditProviderError && err.message.endsWith("-> 502"),
+    );
+  });
+
+  it("reduces HTML to text, caps the length and masks credentials", () => {
+    assert.equal(serverErrorReason("<html><body><h1>502 Bad Gateway</h1><hr>nginx</body></html>"), "502 Bad Gateway nginx");
+    assert.equal(serverErrorReason({ message: "bad key api_key=abc123 Bearer xyz.789" }), "bad key api_key=*** Bearer ***");
+    assert.equal(serverErrorReason({}), null);
+    assert.equal(serverErrorReason(undefined), null);
+    const long = serverErrorReason("x".repeat(500))!;
+    assert.ok(long.length <= 161 && long.endsWith("…"));
   });
 });

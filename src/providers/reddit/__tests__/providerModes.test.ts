@@ -1,3 +1,4 @@
+import "../../../services/__tests__/providerRetryEnv.js";
 import {
   captureConsole,
   makePost,

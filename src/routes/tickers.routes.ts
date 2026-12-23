@@ -157,8 +157,9 @@ tickersRouter.get(
     // it — the social selector must not silently reinterpret a price.
     const rawTf = typeof req.query.timeframe === "string" ? req.query.timeframe : "24h";
     const socialTimeframe = isPulseTimeframe(rawTf) ? rawTf : "24h";
+    const socialUntil = new Date();
     const socialSince = new Date(
-      Date.now() - PULSE_TIMEFRAME_MS[socialTimeframe],
+      socialUntil.getTime() - PULSE_TIMEFRAME_MS[socialTimeframe],
     ).toISOString();
 
     // Resolve from the DB; fall back to the centralized catalog so well-known
@@ -203,7 +204,12 @@ tickersRouter.get(
       safe(metricsRepository.pumpForTicker(symbol), null),
       safe(tickersRepository.narratives(symbol), [] as unknown[]),
       safe(tickersRepository.ddQuality(symbol), [] as unknown[]),
-      safe(tickersRepository.dailyMetrics(symbol, 14), [] as unknown[]),
+      // The SAME window as every other social aggregate here: only items posted
+      // inside [socialSince, socialUntil], bucketed by UTC day.
+      safe(
+        tickersRepository.dailyMetrics(symbol, { since: new Date(socialSince), until: socialUntil }),
+        [] as unknown[],
+      ),
       safe(alertsRepository.forTicker(symbol), [] as unknown[]),
       safe(marketRepository.shortInterest(symbol), null),
       safe(marketRepository.catalystsForTicker(symbol), [] as unknown[]),
@@ -219,6 +225,16 @@ tickersRouter.get(
       narratives,
       dd_quality: dd,
       mentions_over_time: daily,
+      // Contract for every windowed social field above (stance_split,
+      // mentions_over_time): items posted inside [since, until]. Daily buckets
+      // are UTC days; the first and last may be partial days — they count only
+      // the window's share of the day, nothing outside it.
+      social_window: {
+        timeframe: socialTimeframe,
+        since: socialSince,
+        until: socialUntil.toISOString(),
+        bucket: "utc_day",
+      },
       alerts,
       short_interest: shortInterest,
       catalysts,

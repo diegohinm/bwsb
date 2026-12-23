@@ -203,11 +203,26 @@ export const tickersRepository = {
     );
   },
 
-  /** Daily metrics for the trailing `days` days, oldest first. */
-  async dailyMetrics(ticker: string, days = 14) {
-    const since = new Date();
-    since.setUTCHours(0, 0, 0, 0);
-    since.setUTCDate(since.getUTCDate() - days);
+  /**
+   * Daily (UTC) metrics, oldest first.
+   *
+   * `window` is either a number of trailing whole UTC days (the historical
+   * series), or an exact `{ since, until }` window: then ONLY items posted
+   * inside it are counted, so a bucket for a day the window merely touches holds
+   * just the window's part of that day — never the rest of it. That is what the
+   * ticker overview uses, so a 24h request cannot return two weeks of history.
+   */
+  async dailyMetrics(ticker: string, window: number | { since: Date; until: Date } = 14) {
+    let since: Date;
+    let until: Date;
+    if (typeof window === "number") {
+      since = new Date();
+      since.setUTCHours(0, 0, 0, 0);
+      since.setUTCDate(since.getUTCDate() - window);
+      until = new Date();
+    } else {
+      ({ since, until } = window);
+    }
 
     // Legacy daily rollups have no community attribution. Count active items
     // directly so a mixed historical day cannot enter the General chart.
@@ -215,10 +230,12 @@ export const tickersRepository = {
     return prisma.$queryRaw(Prisma.sql`
       WITH items AS (
         SELECT posted_at, author_hash, stance, tickers FROM social_posts
-        WHERE posted_at >= ${since} AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+        WHERE posted_at >= ${since} AND posted_at <= ${until}
+          AND subreddit IN (${scope}) AND cardinality(tickers) > 0
         UNION ALL
         SELECT posted_at, author_hash, stance, tickers FROM social_comments
-        WHERE posted_at >= ${since} AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+        WHERE posted_at >= ${since} AND posted_at <= ${until}
+          AND subreddit IN (${scope}) AND cardinality(tickers) > 0
       ), daily AS (
         SELECT (posted_at AT TIME ZONE 'UTC')::date AS day,
                count(*) FILTER (WHERE matched)::int AS mentions,

@@ -10,6 +10,8 @@ import { assertCommunityIsActive } from "../../reddit/redditRuntimeConfig.js";
 import { resolveEffectiveRedditCommunities } from "../../../config/redditCommunities.js";
 import { classifySocialItem } from "../socialClassifier.service.js";
 import { extractTickersFrom } from "../tickerExtractor.service.js";
+import { extractValidationMessage } from "../../../providers/reddit/mindcaseRedditRequest.js";
+import { sanitizeText } from "../../../providers/reddit/providerErrors.js";
 import {
   assemblePulseResponse,
   assembleTickerFeed,
@@ -522,7 +524,14 @@ export class MindcaseSocialDataProvider implements SocialDataProvider {
             await sleepUnderLease(backoffMs(attempt));
             continue;
           }
-          throw new MindcaseHttpError(`Mindcase ${method} ${redactPath(path)} -> ${res.status}`);
+          // A 422 names the field the agent refused. Without it the cursor
+          // only ever said "-> 422" — for every thread-comments call since
+          // 2026-11-26 — and nobody could tell which part of the payload was
+          // wrong. One sanitized, bounded line; no alternative payload is sent.
+          const detail = res.status === 422 ? await validationDetail(res, this.apiKey) : null;
+          throw new MindcaseHttpError(
+            `Mindcase ${method} ${redactPath(path)} -> ${res.status}${detail ? `: ${detail}` : ""}`,
+          );
         }
 
         return (await res.json()) as T;
@@ -600,6 +609,34 @@ class MindcaseHttpError extends Error {
     super(message);
     this.name = "MindcaseHttpError";
   }
+}
+
+/**
+ * The validation complaint in a 422 body, scrubbed of anything credential-like
+ * (and of our own key, should the upstream echo it), capped at 300 characters.
+ * Null when the body is unreadable. Exported for tests.
+ */
+export async function validationDetail(
+  res: { text(): Promise<string> },
+  apiKey: string | undefined,
+): Promise<string | null> {
+  let raw: string;
+  try {
+    raw = await res.text();
+  } catch {
+    return null;
+  }
+  let body: unknown = raw;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    /* plain-text body */
+  }
+  const message = extractValidationMessage(body);
+  if (!message) return null;
+  let scrubbed = sanitizeText(message.replace(/\s+/g, " ").trim());
+  if (apiKey) scrubbed = scrubbed.split(apiKey).join("***");
+  return scrubbed.slice(0, 300) || null;
 }
 
 /**

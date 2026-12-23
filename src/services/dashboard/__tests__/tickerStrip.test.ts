@@ -290,3 +290,48 @@ describe("ticker strip — stale", () => {
     assert.equal(stripStaleAfterSeconds(60), 900);
   });
 });
+
+/**
+ * A configured provider is not a working one: Databento was "configured,
+ * delayed 15m" while every quote refresh failed authentication (2026-12-20/22).
+ * The ranking carries the quote worker's recorded state beside its prices so
+ * every "—" can say why — error kind only, never the worker's message.
+ */
+describe("ticker strip — quote worker state", () => {
+  const failing = {
+    job: "refreshMarketQuotes" as const,
+    status: "failing" as const,
+    lastRunAt: "2026-11-10T15:59:00.000Z",
+    lastRunStatus: "error",
+    lastSuccessAt: null,
+    lastErrorKind: "auth" as const,
+    latestQuoteAt: "2026-11-01T20:59:00.000Z",
+    storedSymbols: 159,
+    staleAfterSeconds: 900,
+  };
+
+  it("reports the failing quote feed's public fields", () => {
+    const { meta } = assembleTickerStrip(
+      input({ quotes: [], quoteIngestion: { ...failing, provider: "databento" } }),
+    );
+    assert.deepEqual(meta.market.ingestion, {
+      provider: "databento",
+      status: "failing",
+      lastRunAt: "2026-11-10T15:59:00.000Z",
+      lastSuccessAt: null,
+      lastErrorKind: "auth",
+      latestQuoteAt: "2026-11-01T20:59:00.000Z",
+    });
+    assert.equal(meta.market.quoted, 0);
+    assert.equal(meta.market.missing, 1);
+    assert.ok(!("errorMessage" in (meta.market.ingestion ?? {})));
+  });
+
+  it("says 'not read' (null) rather than guessing when the state is unavailable", () => {
+    const { data, meta } = assembleTickerStrip(input({ quoteIngestion: null }));
+    assert.equal(meta.market.ingestion, null);
+    // Primary data is still served.
+    assert.equal(data.length, 1);
+    assert.equal(data[0]!.quote?.price, 196.1);
+  });
+});

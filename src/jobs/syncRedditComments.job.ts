@@ -74,6 +74,55 @@ type CommentTarget = {
   isProtected: boolean;
 };
 
+/** Why a candidate thread was or was not requested this tick. */
+export type ThreadCursorState = "due" | "retired" | "failure_backoff" | "cadence";
+
+/**
+ * What the selection saw, so a tick that requests nothing can say WHY.
+ *
+ * A tick with no due thread is normal on the cadence (every candidate synced
+ * fine and is simply not due yet). It is NOT normal when every candidate is
+ * waiting out the backoff of its own failed requests: then no comment can be
+ * collected at all, and recording that tick as a quiet success hid a comment
+ * stream that had failed on every thread (worker_runs 2026-12-21/22: 8 of 8
+ * candidate threads failing Mindcase 422, never once synced, while every idle
+ * minute in between read `success_without_change`).
+ */
+export interface TargetSelectionReport {
+  /** Distinct recent threads considered (before the per-tick limit). */
+  candidates: number;
+  /** Not due because their last attempt(s) failed and the retry backoff is running. */
+  inFailureBackoff: number;
+  /** Not due on the normal cadence after a healthy sync. */
+  notDueYet: number;
+  retired: number;
+  /** Error text recorded on a backed-off cursor (provider message, no secrets). */
+  sampleError: string | null;
+}
+
+export function emptySelectionReport(): TargetSelectionReport {
+  return { candidates: 0, inFailureBackoff: 0, notDueYet: 0, retired: 0, sampleError: null };
+}
+
+/** Pure — exported for tests. */
+export function classifyThreadCursor(
+  cursor: { nextSyncAt: Date | null; isActive: boolean; consecutiveFailures: number } | undefined,
+  now: Date,
+): ThreadCursorState {
+  if (!cursor) return "due"; // never synced — always due
+  if (!cursor.isActive) return "retired"; // retired for going quiet
+  if (!cursor.nextSyncAt || cursor.nextSyncAt <= now) return "due";
+  return cursor.consecutiveFailures > 0 ? "failure_backoff" : "cadence";
+}
+
+/**
+ * True when a tick requested nothing because EVERY candidate thread is backing
+ * off after failures — comment collection is blocked, not quiet. Pure.
+ */
+export function selectionBlockedByFailures(report: TargetSelectionReport): boolean {
+  return report.candidates > 0 && report.inFailureBackoff === report.candidates;
+}
+
 /**
  * Which threads to spend on this tick.
  *
@@ -82,13 +131,15 @@ type CommentTarget = {
  *
  * Threads whose cursor says they are not due yet, or have been retired, are
  * excluded here rather than fetched and discarded — the cheapest request is the
- * one never made.
+ * one never made. `report`, when passed, is filled with why each candidate was
+ * or was not selected.
  */
 export async function selectCommentTargets(
   community: string,
   limit: number,
   now = new Date(),
   provider: string = FALLBACK_SOURCE,
+  report?: TargetSelectionReport,
 ): Promise<CommentTarget[]> {
   const since = new Date(now.getTime() - DAILY_DISCUSSION_WINDOW_HOURS * 3_600_000);
 
@@ -120,17 +171,17 @@ export async function selectCommentTargets(
     }),
     prisma.redditIngestionCursor.findMany({
       where: { provider, subreddit: community, contentType: "COMMENTS" },
-      select: { threadId: true, nextSyncAt: true, isActive: true },
+      select: {
+        threadId: true,
+        nextSyncAt: true,
+        isActive: true,
+        consecutiveFailures: true,
+        lastErrorMessage: true,
+      },
     }),
   ]);
 
   const state = new Map(cursors.map((c) => [c.threadId, c]));
-  const due = (threadId: string): boolean => {
-    const cursor = state.get(threadId);
-    if (!cursor) return true; // never synced — always due
-    if (!cursor.isActive) return false; // retired for going quiet
-    return !cursor.nextSyncAt || cursor.nextSyncAt <= now;
-  };
 
   const seen = new Set<string>();
   const targets: CommentTarget[] = [];
@@ -139,7 +190,17 @@ export async function selectCommentTargets(
     const threadId = bareRedditId(redditId);
     if (!threadId || seen.has(threadId)) return;
     seen.add(threadId);
-    if (!due(threadId)) return;
+    const cursor = state.get(threadId);
+    const verdict = classifyThreadCursor(cursor, now);
+    if (report) {
+      report.candidates += 1;
+      if (verdict === "failure_backoff") {
+        report.inFailureBackoff += 1;
+        report.sampleError ??= cursor?.lastErrorMessage?.slice(0, 200) ?? null;
+      } else if (verdict === "cadence") report.notDueYet += 1;
+      else if (verdict === "retired") report.retired += 1;
+    }
+    if (verdict !== "due") return;
     targets.push({ community, threadId, priority, isProtected });
   };
 
@@ -186,6 +247,31 @@ async function inheritThreadTypes(threadIds: string[]): Promise<number> {
        AND c.discussion_thread_type IS DISTINCT FROM p.discussion_thread_type`;
 }
 
+/**
+ * Throws when a run made no request at all because every candidate thread of
+ * every routed (non-paused) community is backing off after failures. A run in
+ * which any community was merely idle on the cadence is not blocked. Pure —
+ * exported for tests.
+ */
+export function assertCommentCollectionNotBlocked(
+  attempted: number,
+  blocked: (TargetSelectionReport & { community: string })[],
+  routedCommunities: number,
+): void {
+  if (attempted > 0 || blocked.length === 0 || blocked.length < routedCommunities) return;
+  const detail = blocked
+    .map(
+      (b) =>
+        `${b.community}: ${b.inFailureBackoff} of ${b.candidates} candidate thread(s) in failure backoff` +
+        (b.sampleError ? ` (last error: ${b.sampleError})` : ""),
+    )
+    .join("; ");
+  throw new Error(
+    `Reddit COMMENTS: no request made — every candidate thread is waiting out the backoff of ` +
+      `its own failed requests, so no comment can be collected. ${detail}. Check ingestion cursor errors.`,
+  );
+}
+
 export async function syncRedditComments(): Promise<JobMetadata> {
   const market = getUsMarketSessionStatus();
   const intervalMs = commentIntervalMs(market.isRegularSessionOpen);
@@ -219,6 +305,10 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   const paused: string[] = [];
   /** Communities routed to the fallback with no thread due: no request made. */
   const idleFallback: string[] = [];
+  /** …of which every candidate thread is backing off after failed requests. */
+  const blocked: (TargetSelectionReport & { community: string })[] = [];
+  /** …of which no recent post was stored to take threads from at all. */
+  const withoutCandidates: string[] = [];
   const policy = primaryFailurePolicy();
 
   for (const community of communities) {
@@ -311,11 +401,13 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     // Retained unchanged: this agent takes a thread URL and bills per row, so
     // the rotation and its priority scaling are what keep the fallback from
     // costing more than the outage it is covering.
+    const selection = emptySelectionReport();
     const targets = await selectCommentTargets(
       community,
       env.REDDIT_COMMENT_THREADS_PER_SYNC,
       new Date(),
       FALLBACK_SOURCE,
+      selection,
     );
 
     // `sources` lists the providers this run actually REQUESTED. The fallback
@@ -325,6 +417,8 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     // (worker_runs 2026-12-21: sources ["mindcase"], attempts 0, every minute).
     if (targets.length === 0) {
       idleFallback.push(community);
+      if (selectionBlockedByFailures(selection)) blocked.push({ community, ...selection });
+      else if (selection.candidates === 0) withoutCandidates.push(community);
       continue;
     }
     sources.push(decision.source);
@@ -379,9 +473,18 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     console.error("[reddit/comments sync] thread-type inheritance failed:", err);
   }
 
+  const attempted = threadsSynced + failures;
+  const attempts = checkSyncAttempts("COMMENTS", attempted, failures);
+  // NOTHING REQUESTED BECAUSE EVERYTHING IS FAILING is a failure, not a quiet
+  // tick. Thrown (recorded as `error`) exactly like "all attempts failed": the
+  // two are the same state seen one minute apart — the failing threads are
+  // merely waiting out their backoff. A tick whose threads are simply not due
+  // on the cadence still records success_without_change.
+  assertCommentCollectionNotBlocked(attempted, blocked, communities.length - paused.length);
+
   const quiet = newItems === 0;
   return {
-    ...checkSyncAttempts("COMMENTS", threadsSynced + failures, failures),
+    ...attempts,
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,
@@ -389,6 +492,9 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     ...(paused.length > 0 ? { paused } : {}),
     ...(idleFallback.length > 0
       ? { fallbackWithoutTargets: idleFallback, fallbackSource: FALLBACK_SOURCE }
+      : {}),
+    ...(withoutCandidates.length > 0
+      ? { reason: "no stored post from the last 24h to collect comments from", withoutCandidates }
       : {}),
     ...(lagSeconds !== null ? { archiveLagSeconds: lagSeconds } : {}),
     marketOpen: market.isRegularSessionOpen,

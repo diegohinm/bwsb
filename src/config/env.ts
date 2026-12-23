@@ -640,7 +640,9 @@ const envSchema = z.object({
    * everything already in Postgres either way, so the cost of pausing is
    * staleness, never an error.
    */
-  MINDCASE_FALLBACK_ENABLED: boolFromString(true),
+  MINDCASE_FALLBACK_ENABLED: boolFromString(false),
+  // A pre-existing fallback setting and key do not authorize spending.
+  MINDCASE_SPENDING_APPROVED: boolFromString(false),
 
   // ── Budget guard ───────────────────────────────────────────────────────────
   // SAFETY LIMITS, NOT SPEND TARGETS. They exist so a bug cannot produce an
@@ -858,6 +860,7 @@ const FRONTEND_ORIGIN =
 
 export const env = {
   ...settings,
+  MINDCASE_FALLBACK_ENABLED: settings.MINDCASE_FALLBACK_ENABLED && settings.MINDCASE_SPENDING_APPROVED,
   // Connection settings are getters so that a missing one fails where it is
   // first USED, by name — not at import (outside production; see above).
   get DATABASE_URL(): string {

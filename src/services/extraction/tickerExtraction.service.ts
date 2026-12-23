@@ -166,7 +166,59 @@ const STOPWORDS = new Set([
   "Q1", "Q2", "Q3", "Q4", "YTD", "QOQ", "YOY", "CAGR", "ROI", "ROE", "EBITDA",
   "GAAP", "SPAC", "REIT", "LLC", "INC", "LTD", "CORP", "NFT", "API", "CPU",
   "GPU", "RAM", "DRAM", "SSD", "HDD", "LLM", "ML", "AR", "VR", "EPS",
+  // Options / accounting shorthand, observed as false tickers in stored
+  // r/wallstreetbets posts (audit 2026-12-21): "3.8x OI" (open interest →
+  // O-I Glass), "7 DTE" (days to expiry → DTE Energy), "10-Q Note 5 FV" (fair
+  // value), "moved its HQ to Houston". `$OI`, `$DTE`… still count.
+  "OI", "DTE", "FV", "HQ",
 ]);
+
+/**
+ * Time-zone abbreviations. Directly after a clock time ("3:57 PM ET",
+ * "4pm ET") they are the zone, not a security — ET is Energy Transfer only when
+ * it is not telling the reader what time it was.
+ */
+const TIME_ZONES = new Set(["ET", "EST", "EDT", "CT", "CST", "CDT", "MT", "MST", "MDT", "PT", "PST", "PDT", "UTC", "GMT"]);
+const CLOCK_TIME_BEFORE = /\b\d{1,2}(?::\d{2})?\s*(?:[ap]\.?\s?m\.?)?\s*\(?\s*$/i;
+
+/** Two-letter US state codes: after "City, " they are an address, not a ticker. */
+const US_STATES = new Set([
+  "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
+  "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
+  "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+  "WI", "WY", "DC",
+]);
+// A Capitalized proper noun ("Houston", "Cameron County") — NOT an all-caps
+// token, so a ticker list like "GS, MS, MA" is never read as an address.
+const CITY_COMMA_BEFORE = /\b[A-Z][a-z][A-Za-z.'-]*(?:\s+[A-Z][a-z][A-Za-z.'-]*)*,\s*$/;
+
+/**
+ * The few HTML entities Reddit and its archives leave in titles and bodies.
+ * Undecoded, "AT&amp;T" tokenizes to AT · amp · T and AT became a ticker.
+ */
+const ENTITIES: Record<string, string> = {
+  "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'", "&nbsp;": " ",
+};
+export function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(?:amp|lt|gt|quot|nbsp|#39|#x27);/gi, (e) => ENTITIES[e.toLowerCase()] ?? e);
+}
+
+/**
+ * A bare token that is only PART of a larger name or a non-security usage:
+ *   - joined by "&" to letters ("AT&T", "S&P", "M&A", "P&L");
+ *   - a time zone right after a clock time ("4:00 PM ET");
+ *   - a state code right after "City, " ("Cameron County, TX").
+ * Only the bare-symbol path consults this — a `$` cashtag is the author's word.
+ */
+function isNonSecurityUsage(text: string, start: number, symbol: string): boolean {
+  const end = start + symbol.length;
+  if (text[start - 1] === "&" && /[A-Za-z]/.test(text[start - 2] ?? "")) return true;
+  if (text[end] === "&" && /[A-Za-z]/.test(text[end + 1] ?? "")) return true;
+  const before = text.slice(Math.max(0, start - 24), start);
+  if (TIME_ZONES.has(symbol) && CLOCK_TIME_BEFORE.test(before)) return true;
+  if (US_STATES.has(symbol) && CITY_COMMA_BEFORE.test(text.slice(Math.max(0, start - 60), start))) return true;
+  return false;
+}
 
 /**
  * Words whose presence makes a sentence recognizably about markets.
@@ -284,10 +336,11 @@ function insideBlockedPhrase(lowerText: string, start: number, length: number): 
  * NVDA at cashtag confidence.
  */
 export function extractTickerMatches(
-  text: string | null | undefined,
+  rawText: string | null | undefined,
   catalog: TickerCatalog,
 ): TickerMatch[] {
-  if (!text) return [];
+  if (!rawText) return [];
+  const text = decodeHtmlEntities(rawText);
 
   const best = new Map<string, TickerMatch>();
 
@@ -332,6 +385,7 @@ export function extractTickerMatches(
     if (!entry) continue;
 
     const position = m.index ?? 0;
+    if (isNonSecurityUsage(text, position, symbol)) continue;
     const nearby = hasNearbyContext(text, position);
 
     if (entry.isCommonWord) {

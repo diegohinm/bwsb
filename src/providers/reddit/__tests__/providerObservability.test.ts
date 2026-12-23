@@ -1,3 +1,4 @@
+import "../../../services/__tests__/providerRetryEnv.js";
 import { stubFetch, testConfig, TEST_API_KEY } from "./helpers.js";
 
 import assert from "node:assert/strict";

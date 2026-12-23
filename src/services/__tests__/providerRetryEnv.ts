@@ -14,6 +14,8 @@ Object.assign(process.env, {
   SUPABASE_URL: "https://test.supabase.co",
   SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key",
   MINDCASE_API_KEY: "mc-test-key",
+  MINDCASE_FALLBACK_ENABLED: "true",
+  MINDCASE_SPENDING_APPROVED: "true",
   MINDCASE_BASE_URL: "https://api.mindcase.test/api/v1",
   MINDCASE_MAX_RETRIES: "2",
   // Pinned so a developer .env cannot shorten the poll wait the lease test cuts short.

@@ -1,4 +1,4 @@
-import { momentum, readTapeWindow, tapeConfig } from "./tapeMomentum.js";
+import { momentum, readTapeWindow, tapeConfig, type TapeWindow } from "./tapeMomentum.js";
 import { readTapePrices, type tapePrice } from "./tapeMarket.js";
 import {
   tickersRepository,
@@ -7,11 +7,14 @@ import {
 import type { PulseTimeframe, SocialStance } from "../social/socialData.types.js";
 import {
   assembleTickerStrip,
+  currentRanking,
   loadTickerStripInput,
   type TickerStripMeta,
   type TickerStripQuote,
   type TickerStripResponse,
 } from "./tickerStrip.service.js";
+import { readWindowSample, withIngestionEvidence } from "./redditCoverage.js";
+import { MIN_CLASSIFIED_MENTIONS } from "./marketPulse.service.js";
 
 /**
  * Dashboard Trending Tickers: the ranked table beside Market Pulse.
@@ -51,6 +54,12 @@ export interface TrendingTickerRow {
 }
 
 export interface TrendingTickersMeta extends TickerStripMeta {
+  /**
+   * Fewer mentions than this and a row's dominant stance is a description of
+   * a handful of items, not a sentiment reading. It is the Market Pulse's
+   * existing minimum (MIN_CLASSIFIED_MENTIONS) — no new threshold.
+   */
+  minStanceSample?: number;
   names: {
     /** Directories that supplied the served names, e.g. NASDAQ_TRADER_NASDAQ_LISTED. */
     sources: string[];
@@ -149,24 +158,54 @@ export function assembleTrendingTickers(
   };
 }
 
+/**
+ * The verified sync frontier the worker recorded for THIS 24h ranking, or null
+ * when it recorded none (sync pages missing, gapped or unfinished — e.g. a
+ * fallback that stored posts without page coverage while comments failed).
+ * Pure — exported for tests.
+ */
+export function verifiedFrontier(window: TapeWindow | undefined): string | null {
+  return window && !window.empty ? window.asOf ?? null : null;
+}
+
 export async function getDashboardTrendingTickers(params: {
   timeframe: PulseTimeframe;
   limit: number;
   now?: Date;
 }): Promise<TrendingTickersResponse> {
-  const strip = assembleTickerStrip(await loadTickerStripInput(params));
+  const input = await loadTickerStripInput(params);
+
+  // ONE coverage verdict for every view of this ranking (tape, Trending, Ticker
+  // Insight). The rolling 24h ranking also carries the worker's verified sync
+  // frontier: without it the window is at best partial, and both views say so
+  // instead of one hiding the rows and the other calling them complete.
+  const rollingAt = params.timeframe === "24h" ? currentRanking(input.rows, input.latestRun).snapshotAt : null;
+  const [window, sample] = await Promise.all([
+    rollingAt ? readTapeWindow(rollingAt) : undefined,
+    input.coverage ? readWindowSample(input.coverage.window) : null,
+  ]);
+  if (input.coverage) {
+    input.coverage = withIngestionEvidence(input.coverage, {
+      verifiedThrough: rollingAt ? verifiedFrontier(window) : undefined,
+      sample,
+    });
+  }
+
+  const strip = assembleTickerStrip(input);
   const symbols = strip.data.map(d => d.symbol);
-  const tape = params.timeframe === "24h" && params.limit === tapeConfig.limit && strip.meta.snapshotAt;
-  const [names, window, prices] = await Promise.all([
+  const tape = rollingAt && params.limit === tapeConfig.limit && strip.meta.snapshotAt;
+  const [names, prices] = await Promise.all([
     tickersRepository.listingNames(symbols),
-    tape ? readTapeWindow(tape) : undefined,
     tape ? readTapePrices(symbols, params.now ?? new Date()) : undefined,
   ]);
   const result = assembleTrendingTickers(strip, names);
+  result.meta.minStanceSample = MIN_CLASSIFIED_MENTIONS;
   if (tape) {
     for (const row of result.data) {
       row.tape = {
-        asOf: window?.empty ? null : window?.asOf ?? null,
+        // The verified frontier, or null: the tape states "unverified" rather
+        // than hiding mentions that were genuinely counted.
+        asOf: verifiedFrontier(window),
         ...momentum(row.mentionCount, window?.previous?.[row.symbol] ?? null),
         quote: prices?.get(row.symbol) ?? null,
       };

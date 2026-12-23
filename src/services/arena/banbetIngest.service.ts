@@ -228,6 +228,8 @@ export interface BanbetIngestResult {
   nonProtocolMessages: number;
   /** Confirmations whose deadline could not be read — see parseBotDeadline. */
   invalidDeadlines: number;
+  /** Confirmations with no Reddit publication time — never dated by fetch time. */
+  missingPublishedAt: number;
   newConfirmedBanbets: number;
   existingConfirmedBanbets: number;
   resolvedWon: number;
@@ -599,7 +601,21 @@ export async function ingestBanbetsFromBot(
 
   // ── Phase 1: confirmations ──────────────────────────────────────────────
   for (const { row, parsed } of confirmations) {
-    const createdAt = row.postedAt ?? row.fetchedAt;
+    // THE BET'S TIME IS THE BOT'S PUBLICATION TIME, never our fetch time. The
+    // feed orders by it and the deadline ("Fri 4:00 PM") is resolved relative
+    // to it, so a confirmation with no Reddit posted_at was previously dated by
+    // when WE stored it — an insertion time passed off as a publication time,
+    // and a deadline computed from it. Skipped and counted, like an unreadable
+    // deadline; the stored comment is untouched and no bet is given a guessed
+    // time. (2026-12-22: 0 of 906 confirmed rows had been dated this way.)
+    if (!row.postedAt) {
+      r.missingPublishedAt += 1;
+      console.warn(
+        `[banbet-ingest] confirmation ${row.externalId} has no Reddit publication time; skipped`,
+      );
+      continue;
+    }
+    const createdAt = row.postedAt;
     const expiresAt = parseBotDeadline(parsed.expiresAtRaw, createdAt);
     if (expiresAt === null) {
       // No deadline, no falsifiable bet. Skipped rather than given an invented
@@ -1090,6 +1106,7 @@ function emptyResult(): BanbetIngestResult {
     parseFailures: 0,
     nonProtocolMessages: 0,
     invalidDeadlines: 0,
+    missingPublishedAt: 0,
     newConfirmedBanbets: 0,
     existingConfirmedBanbets: 0,
     resolvedWon: 0,

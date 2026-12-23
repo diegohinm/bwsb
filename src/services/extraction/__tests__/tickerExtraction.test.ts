@@ -264,3 +264,50 @@ describe("catalog integrity", () => {
     assert.equal(m?.source, "cashtag");
   });
 });
+
+/**
+ * Regressions from stored r/wallstreetbets posts (dashboard audit 2026-12-21).
+ * Each excerpt below is quoted from a real post that put a false ticker into
+ * the Trending ranking; the genuine mention in the same text must survive.
+ */
+describe("non-security usages of listed symbols (audit 2026-12-21)", () => {
+  const listed = buildCatalog([
+    { ticker: "ANT" }, { ticker: "ET" }, { ticker: "OI" }, { ticker: "AT" }, { ticker: "ASTS" },
+    { ticker: "T" , isCommonWord: true }, { ticker: "TX" }, { ticker: "HQ" }, { ticker: "FV" },
+    { ticker: "DTE" }, { ticker: "MS" }, { ticker: "MA" }, { ticker: "GS" }, { ticker: "NVDA" },
+  ]);
+  const found = (text: string) => displayable(extractTickerMatches(text, listed)).map((m) => m.symbol);
+
+  it("reads 'AT&amp;T' as AT&T, not as the symbol AT", () => {
+    assert.deepEqual(
+      found("AT&amp;T, T-Mobile, and Verizon Joint Venture Selects ASTS as First Strategic Partner"),
+      ["ASTS"],
+    );
+    assert.deepEqual(found("AT&T and S&P news"), []);
+  });
+
+  it("drops a time zone after a clock time, keeps the ticker", () => {
+    assert.deepEqual(
+      found("As of 3:57 PM ET (15 min delayed), ANT Dec 24 calls traded. Closed at 4:00 PM ET."),
+      ["ANT"],
+    );
+    assert.deepEqual(found("ET calls are cheap, 4pm ET close"), ["ET"]);
+  });
+
+  it("drops options and accounting shorthand unless cashtagged", () => {
+    assert.deepEqual(found("volume was about 3.8x OI on 7 DTE contracts"), []);
+    assert.deepEqual(found("10-Q Note 5 FV, and they moved the HQ to Houston"), []);
+    assert.deepEqual(found("bought $OI and $DTE"), ["OI", "DTE"]);
+  });
+
+  it("drops a state code after 'City, ' but not a ticker list", () => {
+    assert.deepEqual(found("AI campus in Cameron County, TX hired a new CFO"), []);
+    assert.deepEqual(found("Bought GS, MS, MA and NVDA"), ["GS", "MS", "MA", "NVDA"]);
+  });
+
+  it("keeps positions comparable when entities are decoded", () => {
+    const [m] = extractTickerMatches("Q&amp;A on NVDA", listed);
+    assert.equal(m?.symbol, "NVDA");
+    assert.equal(m?.matchedText, "NVDA");
+  });
+});
