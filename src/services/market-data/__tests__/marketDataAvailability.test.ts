@@ -42,6 +42,21 @@ function input(overrides: Partial<QuoteIngestionInput> = {}): QuoteIngestionInpu
 }
 
 describe("quote ingestion evidence", () => {
+  it("distinguishes a successful request from a current session quote", () => {
+    const now = new Date("2026-12-24T00:13:40Z");
+    const finishedAt = "2026-12-24T00:13:36Z";
+    for (const latestQuoteAt of [null, "2026-12-22T20:59:00Z"]) {
+      const state = assessQuoteIngestion(input({
+        now, latestQuoteAt, lastSuccessAt: finishedAt,
+        providerDataAvailableUntil: "2026-12-23T05:00:00Z",
+        latestRun: { status: "success_without_change", finishedAt, errorMessage: null },
+      }));
+      assert.equal(state.status, "outdated");
+      assert.equal(state.providerDataAvailableUntil, "2026-12-23T05:00:00.000Z");
+      assert.equal(state.lastErrorKind, null);
+      assert.equal(withIngestion(configured, state).status, "degraded");
+    }
+  });
   it("classifies the observed Databento auth failure as auth, never echoing it", () => {
     const msg =
       'Databento metadata.get_dataset_range failed: 400 {"detail":{"case":"auth_invalid_username_in_basic_auth","message":"Invalid username in ***';

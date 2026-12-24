@@ -303,6 +303,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   const sources: string[] = [];
   const coverage = [];
   const paused: string[] = [];
+  const pauses: string[] = [];
   /** Communities routed to the fallback with no thread due: no request made. */
   const idleFallback: string[] = [];
   /** …of which every candidate thread is backing off after failed requests. */
@@ -324,6 +325,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
           `No upstream request made; the API keeps serving stored data.`,
       );
       paused.push(community);
+      pauses.push(`${community}: ${decision.reason}, next probe after ${decision.retryAt ?? "cooldown"}`);
       continue;
     }
 
@@ -474,7 +476,7 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   }
 
   const attempted = threadsSynced + failures;
-  const attempts = checkSyncAttempts("COMMENTS", attempted, failures);
+  const attempts = checkSyncAttempts("COMMENTS", attempted, failures, pauses);
   // NOTHING REQUESTED BECAUSE EVERYTHING IS FAILING is a failure, not a quiet
   // tick. Thrown (recorded as `error`) exactly like "all attempts failed": the
   // two are the same state seen one minute apart — the failing threads are

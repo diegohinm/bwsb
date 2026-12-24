@@ -76,6 +76,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   let attempts = 0;
   const failed: string[] = [];
   const paused: string[] = [];
+  const pauses: string[] = [];
   const sources: string[] = [];
   const coverage = [];
   const policy = primaryFailurePolicy();
@@ -93,6 +94,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
           `No upstream request made; the API keeps serving stored data.`,
       );
       paused.push(community);
+      pauses.push(`${community}: ${decision.reason}, next probe after ${decision.retryAt ?? "cooldown"}`);
       continue;
     }
     sources.push(decision.source);
@@ -151,7 +153,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   // a failure — and it is the cheap outcome, which is the point.
   const quiet = newItems === 0;
   return {
-    ...checkSyncAttempts("POSTS", attempts, failed.length),
+    ...checkSyncAttempts("POSTS", attempts, failed.length, pauses),
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,

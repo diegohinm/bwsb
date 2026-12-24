@@ -492,7 +492,8 @@ function toEpochSeconds(date: Date): string {
 function extractRecords(response: ArcticShiftResponse | unknown[]): unknown[] {
   if (Array.isArray(response)) return response;
   const data = (response as ArcticShiftResponse)?.data;
-  return Array.isArray(data) ? data : [];
+  if (!Array.isArray(data)) throw new Error("Arctic Shift search returned an invalid data envelope");
+  return data;
 }
 
 function recordId(record: unknown): string | undefined {

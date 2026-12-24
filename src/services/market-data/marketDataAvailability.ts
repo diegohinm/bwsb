@@ -1,4 +1,6 @@
 import { prisma } from "../../lib/prisma.js";
+import { env } from "../../config/env.js";
+import { latestRegularSessionOpen } from "../market/usMarketCalendar.js";
 import { sharedResult } from "../../lib/sharedResult.js";
 import { WORKER_JOB_INTERVAL_SECONDS, jobStaleAfterSeconds } from "../../config/workerSchedule.js";
 import { HEALTHY_RUN_STATUSES } from "../../repositories/workerRuns.repository.js";
@@ -33,7 +35,7 @@ import type { MarketDataProviderStatus } from "./marketData.types.js";
 
 export const QUOTE_JOB = "refreshMarketQuotes";
 
-export type QuoteIngestionStatus = "ok" | "failing" | "stale" | "never";
+export type QuoteIngestionStatus = "ok" | "failing" | "stale" | "outdated" | "never";
 export type QuoteErrorKind = "auth" | "rate_limit" | "network" | "provider";
 
 export interface QuoteIngestion {
@@ -47,6 +49,8 @@ export interface QuoteIngestion {
   lastErrorKind: QuoteErrorKind | null;
   /** Newest bar time among real (non-mock) stored quotes. */
   latestQuoteAt: string | null;
+  /** Exclusive historical dataset boundary reported by the last successful refresh. */
+  providerDataAvailableUntil?: string;
   /** Real (non-mock) symbols with a stored quote. */
   storedSymbols: number;
   staleAfterSeconds: number;
@@ -70,6 +74,7 @@ export function quoteErrorKind(message: string | null | undefined): QuoteErrorKi
 }
 
 export interface QuoteIngestionInput {
+  providerDataAvailableUntil?: unknown;
   latestRun: { status: string; finishedAt: string | null; errorMessage: string | null } | null;
   lastSuccessAt: string | null;
   latestQuoteAt: string | null;
@@ -81,12 +86,15 @@ export interface QuoteIngestionInput {
 /** Pure — exported for tests. */
 export function assessQuoteIngestion(input: QuoteIngestionInput): QuoteIngestion {
   const { latestRun, lastSuccessAt, now, staleAfterSeconds } = input;
+  const end = typeof input.providerDataAvailableUntil === "string"
+    ? Date.parse(input.providerDataAvailableUntil) : NaN;
   const base = {
     job: QUOTE_JOB,
     lastRunAt: latestRun?.finishedAt ?? null,
     lastRunStatus: latestRun?.status ?? null,
     lastSuccessAt,
     latestQuoteAt: input.latestQuoteAt,
+    ...(Number.isFinite(end) ? { providerDataAvailableUntil: new Date(end).toISOString() } : {}),
     storedSymbols: input.storedSymbols,
     staleAfterSeconds,
   } as const;
@@ -96,9 +104,17 @@ export function assessQuoteIngestion(input: QuoteIngestionInput): QuoteIngestion
     return { ...base, status: "failing", lastErrorKind: quoteErrorKind(latestRun.errorMessage) };
   }
   const age = lastSuccessAt ? (now.getTime() - Date.parse(lastSuccessAt)) / 1000 : Infinity;
+  if (!Number.isFinite(age) || age < 0 || age > staleAfterSeconds)
+    return { ...base, status: "stale", lastErrorKind: null };
+  // An authenticated historical request can repeatedly return yesterday's bars.
+  // Use the same session boundary as the tape, including weekends and holidays.
+  const session = latestRegularSessionOpen(new Date(now.getTime() - env.MARKET_DATA_DELAY_MINUTES * 60_000));
+  const observed = Date.parse(input.latestQuoteAt ?? "");
+  const usable = input.storedSymbols > 0 && Number.isFinite(observed) && observed <= now.getTime()
+    && (!session || observed >= session.getTime());
   return {
     ...base,
-    status: Number.isFinite(age) && age <= staleAfterSeconds ? "ok" : "stale",
+    status: usable ? "ok" : "outdated",
     lastErrorKind: null,
   };
 }
@@ -121,6 +137,8 @@ export function withIngestion(
     ? config.message
     : ingestion.status === "failing"
       ? `Provider configured, but quote ingestion is failing: ${KIND_TEXT[ingestion.lastErrorKind ?? "provider"]}.` + since
+      : ingestion.status === "outdated"
+        ? "Quote refresh succeeded, but no usable quote is stored for the latest regular session." + since
       : ingestion.status === "never"
         ? "Provider configured, but the quote worker has never run." + since
         : `Provider configured, but no quote refresh has succeeded since ${ingestion.lastSuccessAt ?? "the lookback window began"}.` + since;
@@ -147,7 +165,7 @@ async function readQuoteIngestion(now: Date): Promise<QuoteIngestion> {
     prisma.workerRuns.findFirst({
       where: { jobName: QUOTE_JOB, status: { in: HEALTHY_RUN_STATUSES }, createdAt: { gte: since } },
       orderBy: { createdAt: "desc" },
-      select: { finishedAt: true },
+      select: { finishedAt: true, metadata: true },
     }),
     prisma.marketQuotesLatest.aggregate({
       where: { isMock: false, provider: { not: "mock" }, price: { not: null } },
@@ -165,6 +183,8 @@ async function readQuoteIngestion(now: Date): Promise<QuoteIngestion> {
         }
       : null,
     lastSuccessAt: lastSuccess?.finishedAt?.toISOString() ?? null,
+    providerDataAvailableUntil: lastSuccess?.metadata && typeof lastSuccess.metadata === "object"
+      && !Array.isArray(lastSuccess.metadata) ? lastSuccess.metadata.providerDataAvailableUntil : undefined,
     latestQuoteAt: stored._max.observedAt?.toISOString() ?? null,
     storedSymbols: stored._count._all,
     now,

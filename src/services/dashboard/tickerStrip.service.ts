@@ -78,14 +78,18 @@ export type QuoteFeedInput = QuoteIngestion & { provider?: string | null };
 /** The public subset of the quote worker's state (no error message, no secrets). */
 export type MarketQuoteFeed = Pick<
   QuoteIngestion,
-  "status" | "lastRunAt" | "lastSuccessAt" | "lastErrorKind" | "latestQuoteAt"
+  "status" | "lastRunAt" | "lastSuccessAt" | "lastErrorKind" | "latestQuoteAt" | "providerDataAvailableUntil"
 > & { provider: string | null };
 
 /** Pure — exported for tests. */
 export function toQuoteFeed(ingestion: QuoteFeedInput | null | undefined): MarketQuoteFeed | null {
   if (!ingestion) return null;
   const { status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt } = ingestion;
-  return { provider: ingestion.provider ?? null, status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt };
+  const { providerDataAvailableUntil } = ingestion;
+  return {
+    provider: ingestion.provider ?? null, status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt,
+    ...(providerDataAvailableUntil ? { providerDataAvailableUntil } : {}),
+  };
 }
 
 export interface TickerStripItem {

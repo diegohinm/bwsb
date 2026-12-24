@@ -77,6 +77,14 @@ describe("lease fence", () => {
     });
   });
 
+  it("does not mistake archive failures for an empty Banbet page", async () => {
+    for (const status of [404, 500, 200]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({data:null,error:"Technical difficulties"}), {status});
+      await assert.rejects(() => searchComments({author:"VisualMod"},newRequestStats()),
+        status === 200 ? /invalid data envelope/ : new RegExp(status+" at /api/comments/search"));
+    }
+  });
+
   it("stops the archive client before it sends a request once the lease is lost", async () => {
     let requests = 0;
     globalThis.fetch = (async () => {

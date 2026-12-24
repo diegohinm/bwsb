@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+it("reports a paused archive without counting a quiet poll as an outage", () => {
+  for (const stream of ["POSTS", "COMMENTS"] as const) {
+    assert.throws(() => checkSyncAttempts(stream, 0, 0, ["fallback-disabled, next probe after 00:25Z"]),
+      /cooldown.*no requests.*fallback-disabled.*00:25Z/);
+    assert.equal(checkSyncAttempts(stream, 1, 0).attempts, 1);
+    assert.equal(checkSyncAttempts(stream, 0, 0).attempts, 0);
+  }
+});
+
 import { env } from "../../../config/env.js";
 import { buildRedditConfig } from "../../../config/reddit.config.js";
 import { ACTIVE_REDDIT_COMMUNITIES } from "../../../config/redditCommunities.js";

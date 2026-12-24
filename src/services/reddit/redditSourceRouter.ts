@@ -53,6 +53,7 @@ export type RedditResource = {
 };
 
 export type SourceDecision = {
+  retryAt?: string;
   source: RedditSource;
   /**
    * Why. Carried so the log line can explain a switch without the reader
@@ -169,11 +170,14 @@ export async function resolveSourceFor(
   const withinBudget =
     benched && env.MINDCASE_FALLBACK_ENABLED ? (await budgetAllowsSpending()).allowed : false;
 
-  return decideSource(
+  const decision = decideSource(
     health,
     { enabled: env.MINDCASE_FALLBACK_ENABLED, withinBudget },
     now,
   );
+  return decisionIsPaused(decision) && cursor.cooldownUntil
+    ? { ...decision, retryAt: cursor.cooldownUntil.toISOString() }
+    : decision;
 }
 
 /**

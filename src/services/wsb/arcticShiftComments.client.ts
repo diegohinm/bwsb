@@ -115,10 +115,11 @@ async function getJson(
         continue;
       }
 
-      if (!res.ok) throw new Error(`arctic shift ${res.status}: ${text.slice(0, 160)}`);
+      if (!res.ok) throw new Error(`arctic shift ${res.status} at ${new URL(url).pathname}`);
 
       const body = JSON.parse(text) as { data?: unknown };
-      return Array.isArray(body.data) ? (body.data as ArcticShiftComment[]) : [];
+      if (!Array.isArray(body?.data)) throw new Error("Arctic Shift comments returned an invalid data envelope");
+      return body.data as ArcticShiftComment[];
     } catch (err) {
       assertJobLeaseHeld();
       throw err;

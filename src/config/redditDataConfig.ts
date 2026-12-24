@@ -268,7 +268,8 @@ export function buildRedditDataConfig(
     },
 
     arcticShift: {
-      baseUrl: url(source, "ARCTIC_SHIFT_BASE_URL", DEFAULT_ARCTIC_SHIFT_BASE_URL),
+      // Both archive clients append /api/... themselves.
+      baseUrl: url(source, "ARCTIC_SHIFT_BASE_URL", DEFAULT_ARCTIC_SHIFT_BASE_URL).replace(/\/api$/i, ""),
       requestDelayMs: int(source, "ARCTIC_SHIFT_REQUEST_DELAY_MS", 1_000, 0, 60_000),
     },
 
