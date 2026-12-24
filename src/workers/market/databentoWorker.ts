@@ -235,12 +235,36 @@ async function runCandleJobs(jobs: MarketDataJobRow[]): Promise<BatchOutcome> {
 }
 
 /**
+ * The run error for a pass in which EVERY claimed job failed, or null.
+ *
+ * That is a failed run, not "nothing changed". It used to be recorded as
+ * success_without_change, which is how 841 runs and 12,852 failed job attempts
+ * in one day (2026-12-23, Databento rejecting the key) read as a quiet queue.
+ * A partial failure is still a successful run that reports retrying/gaveUp.
+ * Pure — exported for tests.
+ */
+export function queuePassFailure(pass: {
+  done: number;
+  failed: number;
+  givenUp: number;
+  error: string;
+}): string | null {
+  if (pass.failed === 0 || pass.done > 0) return null;
+  return (
+    `Market data queue: all ${pass.failed} claimed job(s) failed ` +
+    `(${pass.failed - pass.givenUp} will retry, ${pass.givenUp} given up): ${pass.error}`
+  );
+}
+
+/**
  * Drain one pass of the queue.
  *
- * Returns job metadata rather than throwing on provider failure: a Databento
- * outage is an expected state for this worker, recorded in worker_runs and
- * retried on the next tick, not an incident that should take the process down —
- * and certainly not one that should stop the Reddit jobs sharing the process.
+ * A Databento outage is an expected state for this worker, retried on the next
+ * tick, not an incident that should take the process down — and certainly not
+ * one that should stop the Reddit jobs sharing the process. A PARTIAL failure
+ * returns metadata (retrying / gaveUp). A pass where every claimed job failed
+ * throws AFTER the rows are handed back, so worker_runs records `error` with
+ * the provider's message; runJobOnce records it and never rethrows.
  */
 export async function runMarketDataQueue(): Promise<JobMetadata> {
   if (!env.MARKET_DATA_QUEUE_ENABLED) {
@@ -277,8 +301,13 @@ export async function runMarketDataQueue(): Promise<JobMetadata> {
       `done=${done.length} retrying=${failed.length - givenUp} gaveUp=${givenUp} reclaimed=${reclaimed}`,
   );
 
+  // The rows above are already back in the queue with backoff; throwing only
+  // makes worker_runs say what happened. runJobOnce never rethrows, so the
+  // process and the other jobs are unaffected.
+  const failure = queuePassFailure({ done: done.length, failed: failed.length, givenUp, error });
+  if (failure) throw new Error(failure);
+
   return {
-    ...(failed.length > 0 && done.length === 0 ? { status: "success_without_change" } : {}),
     reclaimed,
     claimed: jobs.length,
     uniqueSymbols,

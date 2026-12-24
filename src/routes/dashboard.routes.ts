@@ -36,8 +36,10 @@ function firstString(value: unknown): string | undefined {
  * There is NO mock fallback on either side. A symbol without a real stored
  * quote ships with `quote: null`; a missing or unverifiable ranking returns an
  * empty list with `meta.status = "empty"`; an old ranking is served with
- * `meta.status = "stale"` and its `snapshotAt`. A database failure is a 500, so
- * the client shows an error rather than a plausible-looking tape.
+ * `meta.status = "stale"` and its `snapshotAt`; current rows whose window
+ * ingestion did not fully cover are served with `meta.status = "partial"` (see
+ * `meta.coverage`), never as "ok". A database failure is a 500, so the client
+ * shows an error rather than a plausible-looking tape.
  */
 dashboardRouter.get(
   "/dashboard/ticker-strip",
@@ -73,8 +75,9 @@ const TRENDING_DEFAULT_LIMIT = 5;
  *
  * No curated symbol list and no fallback: an unknown name is `companyName:
  * null`, a missing price is `quote: null`, no ranking is `meta.status =
- * "empty"`, an old one is `"stale"` with its `snapshotAt`. A database failure
- * is a 500, so the panel shows an error instead of a plausible table.
+ * "empty"`, an old one is `"stale"` with its `snapshotAt`, an incompletely
+ * ingested window is `"partial"`. A database failure is a 500, so the panel
+ * shows an error instead of a plausible table.
  */
 dashboardRouter.get(
   "/dashboard/trending-tickers",

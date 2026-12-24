@@ -272,6 +272,8 @@ export interface DelayedQuoteIngestion {
   delayMinutes: number;
   /** How far the provider's historical data reaches, when known. */
   availableEnd: string | null;
+  /** Symbols served from an earlier paid request for the same window end. */
+  symbolsFromMemory: number;
   /**
    * Bars discarded because they printed outside 09:30–16:00 ET while
    * ENABLE_EXTENDED_HOURS was off. Always 0 when the flag is on.
@@ -392,6 +394,7 @@ export async function getDelayedQuotesForIngestion(
     marketOpen,
     delayMinutes,
     availableEnd: bars.availableEnd ?? null,
+    symbolsFromMemory: bars.symbolsFromMemory ?? 0,
     extendedHoursBarsDropped,
     barAgeMinutes:
       newestBarMs === null ? null : Math.max(0, Math.round((nowMs - newestBarMs) / 60_000)),

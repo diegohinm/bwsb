@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { chunk, readCandleParams } from "../databentoWorker.js";
+import { chunk, queuePassFailure, readCandleParams } from "../databentoWorker.js";
 import { MARKET_PRIORITY, MAX_ATTEMPTS } from "../../../services/market-data/marketDataQueue.service.js";
 
 /**
@@ -77,5 +77,21 @@ describe("queue priorities", () => {
 
   it("gives up eventually, so a symbol the provider cannot serve stops costing slots", () => {
     assert.ok(MAX_ATTEMPTS >= 2 && MAX_ATTEMPTS <= 10);
+  });
+});
+
+describe("a queue pass in which every job failed", () => {
+  const error = 'Databento metadata.get_dataset_range failed: 400 {"detail":{"case":"auth_invalid_username_in_basic_auth"}}';
+
+  it("is a failed run with the provider's reason, not success_without_change", () => {
+    const message = queuePassFailure({ done: 0, failed: 20, givenUp: 3, error });
+    assert.ok(message);
+    assert.match(message, /all 20 claimed job\(s\) failed \(17 will retry, 3 given up\)/);
+    assert.match(message, /auth_invalid_username_in_basic_auth/);
+  });
+
+  it("is not a failure when anything was completed, or nothing failed", () => {
+    assert.equal(queuePassFailure({ done: 1, failed: 19, givenUp: 0, error }), null);
+    assert.equal(queuePassFailure({ done: 0, failed: 0, givenUp: 0, error }), null);
   });
 });

@@ -102,7 +102,7 @@ describe("verifiedFrontier", () => {
 });
 
 describe("one verdict for tape and Trending", () => {
-  it("rows from an unverified window are served with partial coverage and a warning, not hidden or called complete", () => {
+  it("rows from an unverified window are served as status partial with a warning, not hidden or called ok", () => {
     const coverage = withIngestionEvidence(coverageAt("2026-12-21T23:59:00.000Z"), {
       verifiedThrough: null, sample: { posts: 14, comments: 0 },
     });
@@ -111,10 +111,41 @@ describe("one verdict for tape and Trending", () => {
       now: new Date(END), marketOpen: false, staleAfterSeconds: 900, coverage,
     });
     const trending = assembleTrendingTickers(strip, []);
-    assert.equal(trending.meta.status, "ok");
+    assert.equal(strip.meta.status, "partial");
+    assert.equal(trending.meta.status, "partial");
     assert.equal(trending.meta.coverage?.status, "partial");
     assert.match(trending.meta.warning ?? "", /no gap-free sync/);
     // Mentions are real and still served — the counts are not altered.
     assert.deepEqual(trending.data.map(d => [d.symbol, d.mentionCount, d.rank]), [["ANT", 2, 1], ["ASTS", 1, 2]]);
+  });
+
+  const strip = (coverage: ReturnType<typeof coverageAt> | null, now = END, rows = [row("ANT", 2)]) =>
+    assembleTickerStrip({
+      timeframe: "24h", limit: 20, rows, quotes: [],
+      now: new Date(now), marketOpen: false, staleAfterSeconds: 900, coverage,
+    });
+
+  it("is ok only when the window's coverage is complete", () => {
+    const complete = strip(coverageAt("2026-12-21T23:59:00.000Z"));
+    assert.equal(complete.meta.coverage?.status, "complete");
+    assert.equal(complete.meta.status, "ok");
+  });
+
+  it("never pairs status ok with partial coverage, and serves fewer than 20 rows as they are", () => {
+    const partial = strip(withIngestionEvidence(coverageAt("2026-12-21T21:52:38.000Z"), { verifiedThrough: null }));
+    assert.equal(partial.meta.coverage?.status, "partial");
+    assert.equal(partial.meta.status, "partial");
+    assert.equal(partial.data.length, 1);
+  });
+
+  it("keeps stale ahead of partial: an old ranking is stale whatever its coverage", () => {
+    const later = new Date(Date.parse(END) + 3_600_000).toISOString();
+    const old = strip(withIngestionEvidence(coverageAt("2026-12-21T21:52:38.000Z"), { verifiedThrough: null }), later);
+    assert.equal(old.meta.status, "stale");
+  });
+
+  it("is empty with no rows, and about freshness only when coverage was not read", () => {
+    assert.equal(strip(coverageAt("2026-12-21T21:52:38.000Z"), END, []).meta.status, "empty");
+    assert.equal(strip(null).meta.status, "ok");
   });
 });

@@ -11,6 +11,7 @@ import {
   getQuotes,
   liveIngestionEnabled,
 } from "../services/market-data/marketData.service.js";
+import { providerPublishedLatestSession } from "../services/market-data/marketDataAvailability.js";
 import { DATABENTO_CONFIG } from "../services/market-data/providers/databento.config.js";
 import type { MarketDataDisplayMode, MarketQuote } from "../services/market-data/marketData.types.js";
 
@@ -106,6 +107,7 @@ async function refreshViaDelayedBars(symbols: string[]): Promise<JobMetadata> {
     delayMinutes,
     availableEnd,
     barAgeMinutes,
+    symbolsFromMemory,
   } = ingestion;
 
   const base = {
@@ -122,8 +124,15 @@ async function refreshViaDelayedBars(symbols: string[]): Promise<JobMetadata> {
     // The feed's own limit. When it trails the cutoff, IT is what bounds
     // freshness — worth recording so a stale strip is explainable.
     providerDataAvailableUntil: availableEnd,
+    // "No change" is ambiguous on its own: a quiet market, or a provider that
+    // has not published the session a current quote would come from. False
+    // here is the second one, so a run row says why the price did not move.
+    latestSessionPublished: providerPublishedLatestSession(availableEnd, new Date()),
     barAgeMinutes,
     symbolsRequested: symbols.length,
+    // Answered from an earlier paid request for the same window end: equal to
+    // symbolsRequested means this run bought nothing from the provider.
+    symbolsFromMemory,
   };
 
   if (quotes.length === 0) {

@@ -37,6 +37,29 @@ export const QUOTE_JOB = "refreshMarketQuotes";
 
 export type QuoteIngestionStatus = "ok" | "failing" | "stale" | "outdated" | "never";
 export type QuoteErrorKind = "auth" | "rate_limit" | "network" | "provider";
+/**
+ * Why an `outdated` feed is outdated.
+ *   provider_not_published  the provider's own data ends before the latest
+ *                           regular session opened — nothing to fetch yet
+ *   not_stored              the provider has that session, our store does not
+ *   unknown                 the provider's availability end was not recorded
+ */
+export type QuoteOutdatedReason = "provider_not_published" | "not_stored" | "unknown";
+
+/**
+ * Has the provider published any of the regular session a current quote would
+ * come from (the latest one opened by `now − delay`)? Null when either side is
+ * unknown. Pure — exported for tests and for the quote job's run metadata.
+ */
+export function providerPublishedLatestSession(
+  availableUntil: string | null | undefined,
+  now: Date,
+): boolean | null {
+  const end = Date.parse(availableUntil ?? "");
+  if (!Number.isFinite(end)) return null;
+  const session = latestRegularSessionOpen(new Date(now.getTime() - env.MARKET_DATA_DELAY_MINUTES * 60_000));
+  return session ? end > session.getTime() : null;
+}
 
 export interface QuoteIngestion {
   job: typeof QUOTE_JOB;
@@ -51,6 +74,10 @@ export interface QuoteIngestion {
   latestQuoteAt: string | null;
   /** Exclusive historical dataset boundary reported by the last successful refresh. */
   providerDataAvailableUntil?: string;
+  /** Present only when `status` is "outdated". */
+  outdatedReason?: QuoteOutdatedReason;
+  /** Open of the regular session a current quote would belong to. Present with `outdatedReason`. */
+  latestSessionOpen?: string;
   /** Real (non-mock) symbols with a stored quote. */
   storedSymbols: number;
   staleAfterSeconds: number;
@@ -112,10 +139,17 @@ export function assessQuoteIngestion(input: QuoteIngestionInput): QuoteIngestion
   const observed = Date.parse(input.latestQuoteAt ?? "");
   const usable = input.storedSymbols > 0 && Number.isFinite(observed) && observed <= now.getTime()
     && (!session || observed >= session.getTime());
+  if (usable) return { ...base, status: "ok", lastErrorKind: null };
+  // A healthy run that keeps storing yesterday's bars is either the provider
+  // not having published today's session yet, or our ingestion missing it.
+  // Only the first is "nothing to fix here"; say which one it is.
+  const published = providerPublishedLatestSession(base.providerDataAvailableUntil, now);
   return {
     ...base,
-    status: usable ? "ok" : "outdated",
+    status: "outdated",
     lastErrorKind: null,
+    outdatedReason: published === false ? "provider_not_published" : published ? "not_stored" : "unknown",
+    ...(session ? { latestSessionOpen: session.toISOString() } : {}),
   };
 }
 
@@ -137,6 +171,9 @@ export function withIngestion(
     ? config.message
     : ingestion.status === "failing"
       ? `Provider configured, but quote ingestion is failing: ${KIND_TEXT[ingestion.lastErrorKind ?? "provider"]}.` + since
+      : ingestion.status === "outdated" && ingestion.outdatedReason === "provider_not_published"
+        ? `Quote refresh succeeded, but the provider has published data only through ${ingestion.providerDataAvailableUntil}; ` +
+          `the regular session that opened ${ingestion.latestSessionOpen ?? "most recently"} is not available from it yet.` + since
       : ingestion.status === "outdated"
         ? "Quote refresh succeeded, but no usable quote is stored for the latest regular session." + since
       : ingestion.status === "never"

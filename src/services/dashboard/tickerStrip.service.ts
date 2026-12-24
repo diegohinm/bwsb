@@ -78,17 +78,19 @@ export type QuoteFeedInput = QuoteIngestion & { provider?: string | null };
 /** The public subset of the quote worker's state (no error message, no secrets). */
 export type MarketQuoteFeed = Pick<
   QuoteIngestion,
-  "status" | "lastRunAt" | "lastSuccessAt" | "lastErrorKind" | "latestQuoteAt" | "providerDataAvailableUntil"
+  | "status" | "lastRunAt" | "lastSuccessAt" | "lastErrorKind" | "latestQuoteAt" | "providerDataAvailableUntil"
+  | "outdatedReason"
 > & { provider: string | null };
 
 /** Pure — exported for tests. */
 export function toQuoteFeed(ingestion: QuoteFeedInput | null | undefined): MarketQuoteFeed | null {
   if (!ingestion) return null;
   const { status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt } = ingestion;
-  const { providerDataAvailableUntil } = ingestion;
+  const { providerDataAvailableUntil, outdatedReason } = ingestion;
   return {
     provider: ingestion.provider ?? null, status, lastRunAt, lastSuccessAt, lastErrorKind, latestQuoteAt,
     ...(providerDataAvailableUntil ? { providerDataAvailableUntil } : {}),
+    ...(outdatedReason ? { outdatedReason } : {}),
   };
 }
 
@@ -103,12 +105,22 @@ export interface TickerStripItem {
 }
 
 /**
- *   ok     a ranking exists and is younger than `staleAfterSeconds`
- *   stale  a ranking exists but the worker has not refreshed it in time
- *   empty  no usable ranking — the worker never published one, or every row
- *          in the newest batch was unverifiable
+ * Three questions, kept apart: are there rows, is the ranking current, and did
+ * ingestion cover its window.
+ *
+ *   ok       current rows, and `coverage` says the window is complete
+ *   partial  current rows that ARE served, but `coverage` says ingestion did
+ *            not reach the whole window (partial, or nothing verified) — the
+ *            counts are real but a lower bound, and growth is not comparable
+ *   stale    rows exist but the worker has not refreshed them in time
+ *   empty    no usable ranking — the worker never published one, or every row
+ *            in the newest batch was unverifiable
+ *
+ * `ok` with `coverage.status = "partial"` cannot happen. When a caller did not
+ * read coverage (`coverage: null`), completeness was not judged and the
+ * status is about freshness only.
  */
-export type TickerStripStatus = "ok" | "stale" | "empty";
+export type TickerStripStatus = "ok" | "partial" | "stale" | "empty";
 
 export interface TickerStripMeta {
   timeframe: PulseTimeframe;
@@ -315,7 +327,13 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
   const ageSeconds = snapshotAt ? (now.getTime() - Date.parse(snapshotAt)) / 1000 : null;
 
   const status: TickerStripStatus =
-    data.length === 0 ? "empty" : ageSeconds != null && ageSeconds > staleAfterSeconds ? "stale" : "ok";
+    data.length === 0
+      ? "empty"
+      : ageSeconds != null && ageSeconds > staleAfterSeconds
+        ? "stale"
+        : coverage && coverage.status !== "complete"
+          ? "partial"
+          : "ok";
 
   const missing = data.length - served.length;
   const staleQuotes = served.filter((q) => q.isStale).length;
@@ -334,8 +352,9 @@ export function assembleTickerStrip(input: AssembleInput): TickerStripResponse {
       : snapshotAt ? WARN_NO_VERIFIED_ROWS : WARN_NO_SNAPSHOT;
   } else if (status === "stale") {
     warning = `Ranking last refreshed ${snapshotAt}; the ingestion worker has not published a newer one.`;
-  } else if (coverage?.status === "partial") {
-    warning = partialCoverageWarning(coverage);
+  } else if (status === "partial" && coverage) {
+    warning = partialCoverageWarning(coverage) ??
+      "Partial data: ingested Reddit content does not cover this window.";
   } else if (missing > 0) {
     warning = `${missing} symbol(s) have no stored quote yet — mentions only.`;
   }

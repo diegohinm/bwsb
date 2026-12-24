@@ -90,6 +90,81 @@ const rangeCache = new Map<
 /** Per-day symbology cache: instrument_id → raw symbol. */
 const symbologyCache = new Map<string, { map: Map<number, string>; expiresAt: number }>();
 
+/**
+ * PAID ANSWERS THAT CANNOT HAVE CHANGED ARE NOT BOUGHT AGAIN.
+ *
+ * Every tier of `getDelayedBars` is measured back from `effectiveEnd`, and
+ * `effectiveEnd` is fixed by the dataset's availability end (a free metadata
+ * call) and the regular close. While that end does not move, the same
+ * `timeseries.get_range` request returns the same bars. Measured 2026-12-24:
+ * EQUS.MINI published through 2026-12-23T05:00Z, so the scheduled job and the
+ * demand queue re-bought the identical 19:30–21:00Z Dec 22 window (1,402
+ * records) every minute for a day, and Databento answered one of them with
+ * 402 `account_insufficient_funds`.
+ *
+ * So results are remembered per dataset and window end. A new end — the
+ * dataset published more, or a live window moved — starts a fresh entry, which
+ * means one real request per symbol per publication instead of one per minute.
+ * Entries also age out, so a publisher correction to the same window is still
+ * picked up within hours, and a symbol that had no bar is asked again sooner.
+ * Module scope: one worker process; a restart costs one request.
+ */
+const PAID_RESULT_MAX_AGE_MS = 6 * 60 * 60_000;
+const PAID_MISS_MAX_AGE_MS = 60 * 60_000;
+
+interface PaidResultMemo<T> {
+  key: string;
+  createdAt: number;
+  found: Map<string, T>;
+  /** Symbols the provider had nothing for, with when that was learned. */
+  missing: Map<string, number>;
+  windowStart?: string;
+  widened?: boolean;
+}
+
+const delayedBarMemo = new Map<string, PaidResultMemo<DelayedBar>>();
+const previousCloseMemo = new Map<string, PaidResultMemo<number>>();
+
+/** The entry for `key`, replacing one for an older window or past its age. */
+function paidMemo<T>(
+  store: Map<string, PaidResultMemo<T>>,
+  dataset: string,
+  key: string,
+  now: number,
+): PaidResultMemo<T> {
+  const entry = store.get(dataset);
+  if (entry && entry.key === key && now - entry.createdAt < PAID_RESULT_MAX_AGE_MS) return entry;
+  const fresh: PaidResultMemo<T> = { key, createdAt: now, found: new Map(), missing: new Map() };
+  store.set(dataset, fresh);
+  return fresh;
+}
+
+/** Split `symbols` into answers already paid for and the ones still to ask. */
+function recall<T>(memo: PaidResultMemo<T>, symbols: string[], now: number) {
+  const known = new Map<string, T>();
+  const ask: string[] = [];
+  let knownMissing = 0;
+  for (const symbol of symbols) {
+    const value = memo.found.get(symbol);
+    if (value !== undefined) known.set(symbol, value);
+    else if (now - (memo.missing.get(symbol) ?? -Infinity) < PAID_MISS_MAX_AGE_MS) knownMissing += 1;
+    else ask.push(symbol);
+  }
+  return { known, ask, knownMissing };
+}
+
+/**
+ * Test hook: forget the free metadata caches and, unless kept, every
+ * remembered paid answer (keeping it simulates a dataset publishing more).
+ */
+export function __resetDatabentoCachesForTests(options: { keepPaidMemo?: boolean } = {}): void {
+  rangeCache.clear();
+  symbologyCache.clear();
+  if (options.keepPaidMemo) return;
+  delayedBarMemo.clear();
+  previousCloseMemo.clear();
+}
+
 type DbRecord = Record<string, unknown>;
 
 function num(v: unknown): number | null {
@@ -338,9 +413,26 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     const effectiveEndMs = extendedHoursEnabled ? availableMs : regularBarCutoff(availableMs);
     const effectiveEnd = new Date(effectiveEndMs).toISOString();
 
+    // Same window end as an earlier request: those bars are already paid for.
+    const nowMs = Date.now();
+    const memo = paidMemo(delayedBarMemo, this.equitiesDataset, `${schema}|${effectiveEnd}`, nowMs);
+    const recalled = recall(memo, symbols, nowMs);
+    if (recalled.ask.length === 0) {
+      return {
+        latestBySymbol: recalled.known,
+        windowStart: memo.windowStart ?? effectiveEnd,
+        windowEnd: effectiveEnd,
+        recordsFetched: 0,
+        widened: memo.widened ?? false,
+        availableEnd,
+        symbolsFromMemory: symbols.length,
+      };
+    }
+    const requested = recalled.ask;
+
     // EQUS.MINI does not support stype_out=raw_symbol, so records come back keyed
     // by instrument_id and have to be mapped back through symbology.resolve.
-    const symbolById = await this.resolveInstrumentIds(symbols, effectiveEnd);
+    const symbolById = await this.resolveInstrumentIds(requested, effectiveEnd);
 
     /**
      * TIERED LOOKBACK, narrow → wide, and only for the symbols still missing.
@@ -364,7 +456,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     let tiersUsed = 0;
 
     for (const tier of tiers) {
-      const pending = symbols.filter((s) => !latestBySymbol.has(s));
+      const pending = requested.filter((s) => !latestBySymbol.has(s));
       if (pending.length === 0) break;
 
       tiersUsed += 1;
@@ -383,7 +475,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       for (const r of rows) {
         const bar = toDelayedBar(r, symbolById);
         if (!bar) continue;
-        if (!symbols.includes(bar.symbol)) continue;
+        if (!requested.includes(bar.symbol)) continue;
         if (Date.parse(bar.observedAt) >= effectiveEndMs) continue; // never past the cutoff
         const current = latestBySymbol.get(bar.symbol);
         if (!current || Date.parse(bar.observedAt) > Date.parse(current.observedAt)) {
@@ -392,6 +484,19 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       }
     }
 
+    // Remember only after every tier answered: a request that threw above left
+    // nothing behind, so the next tick asks again rather than trusting half.
+    for (const symbol of requested) {
+      const bar = latestBySymbol.get(symbol);
+      if (bar) memo.found.set(symbol, bar);
+      else memo.missing.set(symbol, nowMs);
+    }
+    if (memo.windowStart === undefined || Date.parse(widestStart) < Date.parse(memo.windowStart)) {
+      memo.windowStart = widestStart;
+    }
+    memo.widened = (memo.widened ?? false) || tiersUsed > 1;
+    for (const [symbol, bar] of recalled.known) latestBySymbol.set(symbol, bar);
+
     return {
       latestBySymbol,
       windowStart: widestStart,
@@ -399,6 +504,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       recordsFetched,
       widened: tiersUsed > 1,
       availableEnd,
+      symbolsFromMemory: recalled.known.size + recalled.knownMissing,
     };
   }
 
@@ -493,10 +599,18 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       Date.parse(beforeIso),
       availableEnd ? Date.parse(availableEnd) : Date.parse(beforeIso),
     );
-    const symbolById = await this.resolveInstrumentIds(upper, new Date(beforeMs).toISOString());
+
+    // Same daily range as an earlier request: those closes are already paid for.
+    const nowMs = Date.now();
+    const memo = paidMemo(previousCloseMemo, this.equitiesDataset, new Date(beforeMs).toISOString(), nowMs);
+    const recalled = recall(memo, upper, nowMs);
+    if (recalled.ask.length === 0) return recalled.known;
+    const requested = recalled.ask;
+
+    const symbolById = await this.resolveInstrumentIds(requested, new Date(beforeMs).toISOString());
     const rows = await this.request({
       dataset: this.equitiesDataset,
-      symbols: upper.join(","),
+      symbols: requested.join(","),
       schema: "ohlcv-1d",
       start: new Date(beforeMs - DAILY_LOOKBACK_DAYS * 24 * 60 * 60_000).toISOString(),
       end: new Date(beforeMs).toISOString(),
@@ -515,10 +629,17 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
 
     const out = new Map<string, number>();
     for (const [symbol, bars] of bySymbol) {
+      if (!requested.includes(symbol)) continue;
       bars.sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
       const previous = bars[1] ?? bars[0];
       if (previous?.close != null) out.set(symbol, previous.close);
     }
+    for (const symbol of requested) {
+      const close = out.get(symbol);
+      if (close !== undefined) memo.found.set(symbol, close);
+      else memo.missing.set(symbol, nowMs);
+    }
+    for (const [symbol, close] of recalled.known) out.set(symbol, close);
     return out;
   }
 

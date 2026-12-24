@@ -57,6 +57,52 @@ describe("quote ingestion evidence", () => {
       assert.equal(withIngestion(configured, state).status, "degraded");
     }
   });
+
+  // 2026-12-24 pass: Databento's own metadata said EQUS.MINI ended at
+  // 2026-12-23T05:00Z, before the Dec 23 session opened (14:30Z). That is the
+  // provider not having published the session — not a worker bug — and the
+  // status has to say which of the two it is.
+  it("says when the provider has not published the latest session yet", () => {
+    const now = new Date("2026-12-24T00:58:00Z");
+    const state = assessQuoteIngestion(input({
+      now, latestQuoteAt: "2026-12-22T20:59:00Z", lastSuccessAt: "2026-12-24T00:57:00Z",
+      providerDataAvailableUntil: "2026-12-23T05:00:00.000Z",
+      latestRun: { status: "success_without_change", finishedAt: "2026-12-24T00:57:00Z", errorMessage: null },
+    }));
+    assert.equal(state.status, "outdated");
+    assert.equal(state.outdatedReason, "provider_not_published");
+    assert.equal(state.latestSessionOpen, "2026-12-23T14:30:00.000Z");
+    const message = withIngestion(configured, state).message ?? "";
+    assert.match(message, /published data only through 2026-12-23T05:00:00.000Z/);
+    assert.match(message, /opened 2026-12-23T14:30:00.000Z is not available from it yet/);
+  });
+
+  it("calls it not_stored when the provider HAS the session and our store does not", () => {
+    const now = new Date("2026-12-24T00:58:00Z");
+    const state = assessQuoteIngestion(input({
+      now, latestQuoteAt: "2026-12-22T20:59:00Z", lastSuccessAt: "2026-12-24T00:57:00Z",
+      providerDataAvailableUntil: "2026-12-24T00:30:00.000Z",
+      latestRun: { status: "success_without_change", finishedAt: "2026-12-24T00:57:00Z", errorMessage: null },
+    }));
+    assert.equal(state.outdatedReason, "not_stored");
+    assert.match(withIngestion(configured, state).message ?? "", /no usable quote is stored for the latest regular session/);
+  });
+
+  it("does not guess a reason without the provider's availability end, and adds none when ok", () => {
+    const now = new Date("2026-12-24T00:58:00Z");
+    const unknown = assessQuoteIngestion(input({
+      now, latestQuoteAt: "2026-12-22T20:59:00Z", lastSuccessAt: "2026-12-24T00:57:00Z",
+      latestRun: { status: "success_without_change", finishedAt: "2026-12-24T00:57:00Z", errorMessage: null },
+    }));
+    assert.equal(unknown.outdatedReason, "unknown");
+    const ok = assessQuoteIngestion(input({
+      now, latestQuoteAt: "2026-12-23T20:59:00Z", lastSuccessAt: "2026-12-24T00:57:00Z",
+      providerDataAvailableUntil: "2026-12-24T05:00:00.000Z",
+      latestRun: { status: "success", finishedAt: "2026-12-24T00:57:00Z", errorMessage: null },
+    }));
+    assert.equal(ok.status, "ok");
+    assert.equal("outdatedReason" in ok, false);
+  });
   it("classifies the observed Databento auth failure as auth, never echoing it", () => {
     const msg =
       'Databento metadata.get_dataset_range failed: 400 {"detail":{"case":"auth_invalid_username_in_basic_auth","message":"Invalid username in ***';

@@ -118,6 +118,13 @@ export interface DelayedBarsResult {
    * limits freshness, and callers must report the real bar age.
    */
   availableEnd?: string | null;
+  /**
+   * Symbols answered from an earlier PAID request for the same window end,
+   * without asking the provider again (bars, or a known "no bar"). When it
+   * equals the symbols asked, no paid request was made and `recordsFetched`
+   * is 0. Absent for providers that do not remember.
+   */
+  symbolsFromMemory?: number;
 }
 
 export interface MarketCandle {
