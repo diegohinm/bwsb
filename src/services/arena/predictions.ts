@@ -43,7 +43,10 @@ export async function predictions(req: Request) {
  WITH bets AS (
  SELECT b.id,'yolopulse' AS source,b.user_id AS owner,
  'Trader'::text AS handle,NULL::text AS avatar,
- b.ticker,b.entry_price AS entry,b.target_price AS target,b.status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated,
+ b.ticker,b.entry_price AS entry,b.target_price AS target,
+ -- Past its deadline and still active = the resolver could not prove the
+ -- outcome yet (see betResolution.service): shown as such, never as running.
+ CASE WHEN b.status='active' AND b.expires_at<=now() THEN 'pending_verification' ELSE b.status END AS status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated,
  NULL::text AS result_url,
  'yolopulse_entry'::text AS published_source
  FROM yolo_bets b JOIN app_users u ON u.id=b.user_id

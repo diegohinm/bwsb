@@ -320,3 +320,31 @@ export function latestRegularSessionOpen(at: Date = new Date()): Date | null {
   }
   return null;
 }
+
+/**
+ * The regular sessions that overlap [from, to), each clipped to it, oldest
+ * first, as half-open epoch-millisecond spans.
+ *
+ * Bet resolution asks this to know which minutes of a window the market could
+ * have printed a regular-session price in: an hour after 16:00 or a Saturday is
+ * not a gap in the evidence, it is time no regular-session bar can exist for.
+ * Half-day probes like `latestRegularSessionOpen`, so a DST day cannot skip a
+ * civil date; each session is counted once.
+ */
+export function regularSessionSpans(from: Date, to: Date): { start: number; end: number }[] {
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  const out: { start: number; end: number }[] = [];
+  if (!(toMs > fromMs)) return out;
+  const seen = new Set<string>();
+  // Start a day early: the session in progress at `from` opened before it.
+  for (let probe = fromMs - 2 * PROBE_STEP_MS; probe < toMs + PROBE_STEP_MS; probe += PROBE_STEP_MS) {
+    const { sessionOpen, sessionClose } = getUsMarketSessionStatus(new Date(probe));
+    if (!sessionOpen || !sessionClose || seen.has(sessionOpen)) continue;
+    seen.add(sessionOpen);
+    const start = Math.max(fromMs, Date.parse(sessionOpen));
+    const end = Math.min(toMs, Date.parse(sessionClose));
+    if (end > start) out.push({ start, end });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
