@@ -22,8 +22,9 @@ readme.md
 PRODUCTION_READINESS_REPORT.md
 render.yaml
 
-# Playwright browser-validation output (screenshots, traces)
-e2e/.artifacts/
+# Browser-E2E fixtures (synthetic rows for a local test database only) and
+# Playwright output: neither belongs in an image.
+e2e/
 playwright-report/
 test-results/
 
