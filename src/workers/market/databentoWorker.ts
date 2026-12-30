@@ -277,7 +277,7 @@ export async function runMarketDataQueue(): Promise<JobMetadata> {
   // NO REQUEST OUTSIDE MARKET HOURS, same rule as refreshMarketQuotes. Nothing
   // is claimed: pending jobs stay pending and drain at the next session (the
   // queue's dedup keeps them to one per symbol and type meanwhile).
-  const gate = await marketSyncGate();
+  const gate = await marketSyncGate({ scope: "queue" });
   if (!gate.allowed) {
     return {
       status: "skipped_market_closed",

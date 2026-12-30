@@ -56,3 +56,37 @@ export function marketSyncPlan(params: {
   }
   return { kind: "none", reason: "market closed; final close already stored", sessionClose: close.toISOString() };
 }
+
+/**
+ * OFF-HOURS PUBLICATION CATCH-UP. Pure.
+ *
+ * A delayed historical dataset can publish a session hours after it closed
+ * (measured: EQUS.MINI publishes session D at about 05:07Z on D+1). The time
+ * rule above would then wait for the next open — Friday's close until Monday.
+ * So outside the session the worker may still sync when the provider has
+ * published a regular session that a stored symbol does not have yet.
+ *
+ * `storedAt` is the newest stored bar per relevant symbol. A symbol with no
+ * stored row at all (null) does not open the gate: never-fetched symbols wait
+ * for the session, so an unknown ticker cannot cause hourly retries all night.
+ */
+export function publicationCatchUp(params: {
+  publishedThrough: Date | null;
+  storedAt: ReadonlyArray<Date | null>;
+}): { due: boolean; lagging: number; sessionOpen: string | null; reason: string } {
+  if (!params.publishedThrough) {
+    return { due: false, lagging: 0, sessionOpen: null, reason: "provider publication end unknown" };
+  }
+  const open = latestRegularSessionOpen(params.publishedThrough);
+  if (!open) return { due: false, lagging: 0, sessionOpen: null, reason: "no published session" };
+  const lagging = params.storedAt.filter((d) => d !== null && d.getTime() < open.getTime()).length;
+  return {
+    due: lagging > 0,
+    lagging,
+    sessionOpen: open.toISOString(),
+    reason:
+      lagging > 0
+        ? `${lagging} stored symbol(s) predate the latest published session (${open.toISOString()})`
+        : "stored data already includes the latest published session",
+  };
+}

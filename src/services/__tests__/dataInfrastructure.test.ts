@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { ResponseCache } from "../../lib/responseCache.js";
-import { marketSyncPlan } from "../market/marketSyncPlan.js";
+import { marketSyncPlan, publicationCatchUp } from "../market/marketSyncPlan.js";
 import { rankMovers } from "../market-data/storedMovers.service.js";
 import { BENCHMARK_SYMBOLS, MAG7_SYMBOLS, rankMarketDemand } from "../market-data/marketPriority.service.js";
 import { MARKET_PRIORITY } from "../market-data/marketDataQueue.service.js";
@@ -151,6 +151,26 @@ describe("market session sync plan", () => {
     // 2026-12-24 is an early close (13:00 ET = 18:00Z).
     assert.equal(plan("2026-12-24T18:30:00Z", "2026-12-24T17:30:00Z").kind, "final_close");
   });
+  it("catches up a session the provider published after hours (T+1), so closes are not deferred to the next open", () => {
+    const d = (iso: string | null) => (iso ? new Date(iso) : null);
+    // 2026-12-30T05:00Z: EQUS.MINI has published the 12-29 session.
+    const published = d("2026-12-30T05:00:00Z");
+    assert.equal(publicationCatchUp({ publishedThrough: published, storedAt: [d("2026-12-28T20:59:00Z")] }).due, true);
+    assert.equal(
+      publicationCatchUp({ publishedThrough: published, storedAt: [d("2026-12-29T20:59:00Z"), d("2026-12-29T20:59:00Z")] }).due,
+      false,
+      "already has the 12-29 close: nothing to fetch overnight",
+    );
+    // One symbol with the close must not shut the gate for a laggard.
+    const mixed = publicationCatchUp({ publishedThrough: published, storedAt: [d("2026-12-29T20:59:00Z"), d("2026-12-28T20:59:00Z")] });
+    assert.equal(mixed.due, true);
+    assert.equal(mixed.lagging, 1);
+    // Christmas: the 12-24 early-close session is published on 12-25 (a holiday).
+    assert.equal(publicationCatchUp({ publishedThrough: d("2026-12-25T05:00:00Z"), storedAt: [d("2026-12-23T20:59:00Z")] }).due, true);
+    // Never-fetched symbols and an unknown publication end never open the gate.
+    assert.equal(publicationCatchUp({ publishedThrough: published, storedAt: [null] }).due, false);
+    assert.equal(publicationCatchUp({ publishedThrough: null, storedAt: [d("2026-12-01T20:59:00Z")] }).due, false);
+  });
   it("every worker path that reaches Databento asks the gate first (source scan)", () => {
     const body = (file: string, fn: string) => {
       const text = readFileSync(join(process.cwd(), "src", file), "utf8");
@@ -159,11 +179,11 @@ describe("market session sync plan", () => {
       return text.slice(start);
     };
     const queue = body("workers/market/databentoWorker.ts", "runMarketDataQueue");
-    assert.ok(queue.indexOf("await marketSyncGate()") >= 0, "the queue consults marketSyncGate");
-    assert.ok(queue.indexOf("await marketSyncGate()") < queue.indexOf("claimMarketDataJobs("), "before claiming any job");
+    assert.ok(queue.indexOf("await marketSyncGate(") >= 0, "the queue consults marketSyncGate");
+    assert.ok(queue.indexOf("await marketSyncGate(") < queue.indexOf("claimMarketDataJobs("), "before claiming any job");
     const quotes = body("jobs/refreshMarketQuotes.job.ts", "refreshMarketQuotes");
-    assert.ok(quotes.indexOf("await marketSyncGate()") >= 0, "the quote refresh consults marketSyncGate");
-    assert.ok(quotes.indexOf("await marketSyncGate()") < quotes.indexOf("refreshViaDelayedBars(symbols)"), "before the delayed fetch");
+    assert.ok(quotes.indexOf("await marketSyncGate(") >= 0, "the quote refresh consults marketSyncGate");
+    assert.ok(quotes.indexOf("await marketSyncGate(") < quotes.indexOf("refreshViaDelayedBars(symbols)"), "before the delayed fetch");
   });
 });
 

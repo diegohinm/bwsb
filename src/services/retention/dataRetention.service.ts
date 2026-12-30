@@ -25,6 +25,9 @@ import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
  *     than the retention period simply stop having raw rows behind them.
  */
 
+/** Extra life of missing/partial coverage rows beyond the Reddit cutoff. */
+export const COVERAGE_GAP_DAYS = 365;
+
 export type RetentionTableReport = {
   table: string;
   cutoff: string;
@@ -53,6 +56,12 @@ export async function competitiveRedditIds(): Promise<string[]> {
         (b.reddit_comment_id), (b.reddit_post_id), (b.bot_reply_comment_id),
         (b.outcome_comment_id), (b.bot_record_source_comment_id)
       ) AS v(id)
+     WHERE v.id IS NOT NULL AND v.id <> ''
+    UNION
+    -- Extracted predictions keep their evidence ids too.
+    SELECT DISTINCT regexp_replace(v.id, '^t[0-9]_', '') AS id
+      FROM bets b
+      CROSS JOIN LATERAL (VALUES (b.reddit_comment_id), (b.reddit_post_id)) AS v(id)
      WHERE v.id IS NOT NULL AND v.id <> ''`);
   return rows.map((r) => r.id);
 }
@@ -138,7 +147,9 @@ async function marketTable(params: {
     params.table === "market_data_jobs"
       ? Prisma.sql`x.status IN ('DONE','FAILED') AND x.updated_at < ${params.cutoff}`
       : params.table === "reddit_coverage_intervals"
-        ? Prisma.sql`x.end_at < ${params.cutoff}`
+        ? // Gap records (missing/partial) outlive raw content: they are what
+          // recovery planning and freshness audits need. Kept COVERAGE_GAP_DAYS.
+          Prisma.sql`x.end_at < ${params.cutoff} AND (x.status = 'complete' OR x.end_at < ${new Date(params.cutoff.getTime() - COVERAGE_GAP_DAYS * 86_400_000)})`
         : Prisma.sql`x."interval" = '1m' AND x."timestamp" < ${params.cutoff}`;
   const key = params.table === "market_candles" ? Prisma.raw("ctid") : Prisma.raw("id");
   const t = Prisma.raw(params.table);

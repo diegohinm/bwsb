@@ -24,7 +24,7 @@ import {
 import { planMissingRanges, subtractIntervals } from "../coverage.js";
 import { fetchLayerAdapter, pullPushAdapter, scrapeCreatorsAdapter, socialTapAdapter } from "../liveAdapters.js";
 import { selectStreamProviders } from "../selection.js";
-import { buildRedditSourcesConfig, RedditSourcesConfigError, setRedditSourcesConfigForTests } from "../sourceConfig.js";
+import { buildRedditSourcesConfig, configurationBlocker, RedditSourcesConfigError, setRedditSourcesConfigForTests } from "../sourceConfig.js";
 import type { SyncCursor } from "../../redditSync.service.js";
 
 const NOW = new Date("2026-12-29T15:00:00Z");
@@ -36,14 +36,17 @@ function cursor(row: Partial<SyncCursor> = {}): SyncCursor {
   return {
     lastCreatedAt: null, lastExternalId: null, consecutiveEmptyRuns: 0, lastRowsReceived: 0, lastNewItems: 0,
     priority: 2, isActive: true, consecutiveFailures: 0, cooldownUntil: null, circuitState: "CLOSED",
-    consecutiveSuccesses: 0, lastErrorCode: null, lastErrorMessage: null, lastSuccessfulSyncAt: null, ...row,
-  };
+    consecutiveSuccesses: 0, lastErrorCode: null, lastErrorMessage: null, lastSuccessfulSyncAt: null, lastAttemptAt: null, ...row,
+  } as SyncCursor;
 }
 
 const PAID_ENV = {
   REDDIT_PAID_PROVIDERS_ENABLED: "true",
   FETCHLAYER_ENABLED: "true",
   FETCHLAYER_API_KEY: "fl-test-key",
+  // Credits the operator bought and declared, read off the dashboard at AS_OF.
+  FETCHLAYER_PREPAID_CREDITS: "1000",
+  FETCHLAYER_PREPAID_CREDITS_AS_OF: "2026-12-01T00:00:00Z",
 };
 
 describe("source configuration", () => {
@@ -230,6 +233,207 @@ describe("shared paid budget", () => {
   });
 });
 
+describe("prepaid credit enforcement", () => {
+  const AS_OF = "2026-12-01T00:00:00Z";
+  const funded = (env: Record<string, string> = {}) =>
+    buildRedditSourcesConfig({ ...PAID_ENV, REDDIT_MONTHLY_BUDGET_USD: "80", ...env });
+  const reserve = (ledger: ReturnType<typeof createMemorySpendLedger>, provider: "fetchlayer" | "socialtap" = "fetchlayer") =>
+    ledger.reserve({ provider, operation: "t", units: 1, now: NOW });
+  const scopeOf = (err: unknown) => (err instanceof BudgetExceededError ? err.scope : "other");
+  const SOCIALTAP = {
+    SOCIALTAP_ENABLED: "true",
+    SOCIALTAP_API_KEY: "st",
+    SOCIALTAP_PREPAID_CREDITS: "100",
+    SOCIALTAP_PREPAID_CREDITS_AS_OF: AS_OF,
+  };
+
+  it("a credit-funded provider without declared, anchored credits is not activated", () => {
+    const none = buildRedditSourcesConfig({ REDDIT_PAID_PROVIDERS_ENABLED: "true", FETCHLAYER_ENABLED: "true", FETCHLAYER_API_KEY: "k" });
+    assert.equal(configurationBlocker(none, "fetchlayer"), "no-prepaid-credits");
+    const { FETCHLAYER_PREPAID_CREDITS_AS_OF: _drop, ...noAnchor } = PAID_ENV;
+    assert.equal(configurationBlocker(buildRedditSourcesConfig(noAnchor), "fetchlayer"), "prepaid-credits-unanchored");
+    assert.throws(() => buildRedditSourcesConfig({ ...PAID_ENV, FETCHLAYER_PREPAID_CREDITS_AS_OF: "yesterday" }), RedditSourcesConfigError);
+    assert.equal(configurationBlocker(funded(), "fetchlayer"), null);
+  });
+
+  it("the ledger itself refuses a provider that is not activated, whatever the caller checked", async () => {
+    const none = buildRedditSourcesConfig({ REDDIT_PAID_PROVIDERS_ENABLED: "true", FETCHLAYER_ENABLED: "true", FETCHLAYER_API_KEY: "k" });
+    await assert.rejects(reserve(createMemorySpendLedger(none)), (e) => scopeOf(e) === "disabled");
+    const { FETCHLAYER_API_KEY: _key, ...noKey } = PAID_ENV;
+    await assert.rejects(reserve(createMemorySpendLedger(buildRedditSourcesConfig(noKey))), (e) => scopeOf(e) === "disabled");
+  });
+
+  it("refuses a request the remaining credits cannot cover (insufficient credits)", async () => {
+    const ledger = createMemorySpendLedger(funded({ FETCHLAYER_PREPAID_CREDITS: "3" }));
+    await assert.rejects(
+      ledger.reserve({ provider: "fetchlayer", operation: "t", units: 4, now: NOW }),
+      (e) => scopeOf(e) === "credits",
+    );
+    for (let i = 0; i < 3; i += 1) await reserve(ledger);
+    await assert.rejects(reserve(ledger), (e) => scopeOf(e) === "credits");
+    const balance = await ledger.credits("fetchlayer", NOW);
+    assert.equal(balance.remaining, 0);
+    assert.equal(balance.reserved, 3);
+  });
+
+  it("concurrent reservations cannot overdraw credits, even with budget to spare", async () => {
+    const ledger = createMemorySpendLedger(funded({ FETCHLAYER_PREPAID_CREDITS: "5" }));
+    const attempts = await Promise.allSettled(Array.from({ length: 20 }, () => reserve(ledger)));
+    assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 5);
+    assert.ok(attempts.every((a) => a.status === "fulfilled" || scopeOf(a.reason) === "credits"));
+    assert.equal((await ledger.credits("fetchlayer", NOW)).remaining, 0);
+  });
+
+  it("subscription units are used before prepaid credits; only prepaid ones are charged", async () => {
+    const ledger = createMemorySpendLedger(funded({ FETCHLAYER_PREPAID_CREDITS: "1", FETCHLAYER_INCLUDED_UNITS: "2" }));
+    const grants = [await reserve(ledger), await reserve(ledger), await reserve(ledger)];
+    assert.deepEqual(grants.map((g) => g.creditUnits), [0, 0, 1]);
+    assert.equal(grants[0]!.estimatedUsd, 0);
+    assert.ok(grants[2]!.estimatedUsd > 0);
+    await assert.rejects(reserve(ledger), (e) => scopeOf(e) === "credits");
+  });
+
+  it("released (unbilled) reservations return their credits; settled ones do not", async () => {
+    const config = funded({ FETCHLAYER_PREPAID_CREDITS: "2" });
+    const ledger = createMemorySpendLedger(config);
+    const gate = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "t" });
+    const a = await gate.reserve(1);
+    await gate.settle(a, { units: 1 });
+    const b = await gate.reserve(1);
+    await gate.release(b, "empty page");
+    const balance = await ledger.credits("fetchlayer");
+    assert.equal(balance.consumed, 1);
+    assert.equal(balance.remaining, 1);
+  });
+
+  it("a page that cost more than reserved draws the excess from credits", async () => {
+    const config = funded({ FETCHLAYER_PREPAID_CREDITS: "10" });
+    const ledger = createMemorySpendLedger(config);
+    const gate = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "t" });
+    const r = await gate.reserve(1);
+    const usd = await gate.settle(r, { units: 3 }); // pagesScraped: 3
+    assert.equal((await ledger.credits("fetchlayer")).consumed, 3);
+    assert.equal(usd, Number((3 * config.providers.fetchlayer.unitPriceUsd).toFixed(6)));
+    const row = ledger.rows.find((x) => x.id === r!.id)!;
+    assert.equal(row.units, 3);
+    assert.equal(row.credit_units, 3);
+  });
+
+  it("failed requests: definite unbilled errors are released, uncertain outcomes settled at the reservation", async () => {
+    const config = funded({
+      FETCHLAYER_PREPAID_CREDITS: "10",
+      SCRAPECREATORS_ENABLED: "true",
+      SCRAPECREATORS_API_KEY: "sc",
+      SCRAPECREATORS_PREPAID_CREDITS: "10",
+      SCRAPECREATORS_PREPAID_CREDITS_AS_OF: AS_OF,
+    });
+    const ledger = createMemorySpendLedger(config);
+    const fl = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "t" });
+    const sc = createSpendGate({ ledger, config, provider: "scrapecreators", operation: "t" });
+
+    // FetchLayer documents failures as free: an HTTP 500 is released.
+    const r1 = await fl.reserve(1);
+    assert.equal(await fl.fail(r1, new RedditProviderError("fetchlayer", "server", "HTTP 500", 500)), 0);
+    // A timeout may have been billed: settled at the reserved maximum.
+    const r2 = await fl.reserve(1);
+    assert.equal(await fl.fail(r2, new RedditProviderError("fetchlayer", "timeout", "timed out")), r2!.estimatedUsd);
+    // A 200 whose body did not parse was billed.
+    const r3 = await fl.reserve(1);
+    await fl.fail(r3, new RedditProviderError("fetchlayer", "invalid_response", "no items"));
+    // ScrapeCreators does not say failures are free: even a 500 counts as billed.
+    const r4 = await sc.reserve(1);
+    assert.equal(await sc.fail(r4, new RedditProviderError("scrapecreators", "server", "HTTP 500", 500)), r4!.estimatedUsd);
+
+    const status = (r: { id: string } | null) => ledger.rows.find((x) => x.id === r!.id)!.status;
+    assert.deepEqual([status(r1), status(r2), status(r3), status(r4)], ["released", "settled", "settled", "settled"]);
+    assert.equal((await ledger.credits("fetchlayer")).consumed, 2);
+    assert.equal((await ledger.credits("scrapecreators")).consumed, 1);
+  });
+
+  it("a provider's 402 writes the credit balance down to zero, so no worker retries it", async () => {
+    const config = funded({ FETCHLAYER_PREPAID_CREDITS: "50" });
+    const ledger = createMemorySpendLedger(config);
+    const gate = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "t" });
+    const r = await gate.reserve(1);
+    await gate.fail(r, new RedditProviderError("fetchlayer", "client", "HTTP 402", 402));
+    assert.equal(ledger.rows.find((x) => x.id === r!.id)!.status, "released");
+    assert.equal((await ledger.credits("fetchlayer")).remaining, 0);
+    await assert.rejects(gate.reserve(1), (e) => scopeOf(e) === "credits");
+  });
+
+  it("reconciles with the provider's remaining-credit figure, lowering only", async () => {
+    const config = funded(SOCIALTAP);
+    const ledger = createMemorySpendLedger(config);
+    const gate = createSpendGate({ ledger, config, provider: "socialtap", operation: "t" });
+    const r = await gate.reserve(1);
+    // The ledger thinks 99 remain; the provider says 60 (spent elsewhere, or a price change).
+    await gate.settle(r, { units: 1, providerRemainingCredits: 60 });
+    assert.equal((await ledger.credits("socialtap")).remaining, 60);
+    assert.equal(ledger.rows.find((x) => x.kind === "adjustment")!.credit_units, 39);
+    // A higher figure is never trusted to raise the balance (no automatic top-up).
+    assert.equal(await ledger.reconcile({ provider: "socialtap", providerRemaining: 500, note: "t" }), 0);
+    assert.equal((await ledger.credits("socialtap")).remaining, 60);
+  });
+
+  it("only consumption after the declared balance's instant counts against it", async () => {
+    const config = funded({ FETCHLAYER_PREPAID_CREDITS: "2", FETCHLAYER_PREPAID_CREDITS_AS_OF: "2026-12-29T14:00:00Z" });
+    const ledger = createMemorySpendLedger(config);
+    await ledger.reserve({ provider: "fetchlayer", operation: "t", units: 1, now: new Date("2026-12-29T13:00:00Z") });
+    const balance = await ledger.credits("fetchlayer", NOW);
+    assert.equal(balance.consumed + balance.reserved, 0, "the earlier row is already reflected in the declared balance");
+    assert.equal(balance.remaining, 2);
+  });
+
+  it("the shared monthly budget binds across providers even with credits left", async () => {
+    const config = funded({
+      ...SOCIALTAP,
+      REDDIT_MONTHLY_BUDGET_USD: "0.004",
+      FETCHLAYER_COST_PER_UNIT_USD: "0.002",
+      SOCIALTAP_COST_PER_UNIT_USD: "0.002",
+    });
+    const ledger = createMemorySpendLedger(config);
+    await reserve(ledger, "fetchlayer");
+    await reserve(ledger, "fetchlayer");
+    await assert.rejects(reserve(ledger, "socialtap"), (e) => scopeOf(e) === "global");
+  });
+
+  it("an exhausted provider is skipped and the next eligible provider serves", async () => {
+    const config = funded({ ...SOCIALTAP, FETCHLAYER_PREPAID_CREDITS: "1" });
+    const ledger = createMemorySpendLedger(config);
+    const resource = { community: "wallstreetbets", stream: "POSTS" as const, threadId: "" };
+    const readRow = async (_c: string, _s: string, _t?: string, provider?: string) =>
+      cursor(provider === "arctic_shift" ? { circuitState: "OPEN", consecutiveFailures: 4, cooldownUntil: new Date(NOW.getTime() + MIN) } : {});
+    const before = await planStream(resource, { now: NOW, config, ledger, readRow });
+    assert.deepEqual(before.runs, [{ source: "fetchlayer", role: "serve" }]);
+    await reserve(ledger, "fetchlayer");
+    const after = await planStream(resource, { now: NOW, config, ledger, readRow });
+    assert.ok(after.decision.skipped.some((s) => s.id === "fetchlayer" && s.reason === "prepaid-credits-exhausted"));
+    assert.deepEqual(after.runs, [{ source: "socialtap", role: "serve" }]);
+  });
+
+  it("a failed later page is settled conservatively inside the walk", async () => {
+    const config = funded({ FETCHLAYER_PREPAID_CREDITS: "10" });
+    const ledger = createMemorySpendLedger(config);
+    const gate = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "walk" });
+    const at = (m: number) => new Date(NOW.getTime() - m * MIN);
+    const result = await walkDescending({
+      provider: "fetchlayer",
+      window: { after: at(120), before: NOW },
+      maxPages: 3,
+      gate,
+      fetchPage: async (_cursor, index) => {
+        if (index === 1) throw new RedditProviderError("fetchlayer", "timeout", "timed out");
+        return { records: [{ id: "p1", createdAt: at(5), item: null, removed: false }], nextCursor: "c1", units: 1 };
+      },
+    });
+    assert.equal(result.pages, 1);
+    assert.match(result.stopReason ?? "", /page 2 failed/);
+    const balance = await ledger.credits("fetchlayer");
+    assert.equal(balance.consumed, 2, "the settled page and the uncertain timeout");
+    assert.equal(balance.reserved, 0, "no reservation is left dangling");
+  });
+});
+
 describe("coverage planning", () => {
   it("recovers the latest 48 hours first, newest first", () => {
     const to = NOW;
@@ -263,7 +467,7 @@ describe("descending walk", () => {
   const rec = (id: string, minutesAgo: number): ParsedRecord => ({
     id, createdAt: new Date(NOW.getTime() - minutesAgo * MIN), item: null, removed: false,
   });
-  const freeGate: SpendGate = { paid: false, async reserve() { return null; }, async settle() { return 0; }, async release() {}, chargedUsd: 0 };
+  const freeGate: SpendGate = { paid: false, async reserve() { return null; }, async settle() { return 0; }, async fail() { return 0; }, async release() {}, chargedUsd: 0 };
   const window = { after: new Date(NOW.getTime() - 30 * MIN), before: NOW };
 
   it("stops as soon as it crosses the window start", async () => {
@@ -320,7 +524,7 @@ describe("live adapters (mocked HTTP)", () => {
       return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
   };
-  const freeGate: SpendGate = { paid: false, async reserve() { return null; }, async settle() { return 0; }, async release() {}, chargedUsd: 0 };
+  const freeGate: SpendGate = { paid: false, async reserve() { return null; }, async settle() { return 0; }, async fail() { return 0; }, async release() {}, chargedUsd: 0 };
   const request = (stream: "POSTS" | "COMMENTS", threadId = "") => ({
     community: "wallstreetbets", stream, threadId, maxResults: 100, maxPages: 2, gate: freeGate,
     window: { after: new Date(NOW.getTime() - 30 * MIN), before: new Date(NOW.getTime() + MIN) },
@@ -437,7 +641,7 @@ describe("stream planning", () => {
     const rows: Record<string, Partial<SyncCursor>> = {
       arctic_shift: { circuitState: "OPEN", consecutiveFailures: 4, cooldownUntil: new Date(NOW.getTime() + MIN) },
     };
-    const readRow = async (_c: string, _s: string, _t: string, provider?: string) => cursor(rows[provider ?? ""] ?? {});
+    const readRow = async (_c: string, _s: string, _t?: string, provider?: string) => cursor(rows[provider ?? ""] ?? {});
     const failover = await planStream(resource, { now: NOW, config, ledger, readRow });
     assert.deepEqual(failover.runs, [{ source: "fetchlayer", role: "serve" }]);
 
@@ -453,7 +657,7 @@ describe("stream planning", () => {
     const config = buildRedditSourcesConfig({ ...PAID_ENV, REDDIT_MONTHLY_BUDGET_USD: "0.002", FETCHLAYER_COST_PER_UNIT_USD: "0.002" });
     const ledger = createMemorySpendLedger(config);
     await ledger.reserve({ provider: "fetchlayer", operation: "t", units: 1, now: NOW });
-    const readRow = async (_c: string, _s: string, _t: string, provider?: string) =>
+    const readRow = async (_c: string, _s: string, _t?: string, provider?: string) =>
       cursor(provider === "arctic_shift" ? { circuitState: "OPEN", consecutiveFailures: 4, cooldownUntil: new Date(NOW.getTime() + MIN) } : {});
     const plan = await planStream(resource, { now: NOW, config, ledger, readRow });
     assert.equal(plan.paused, true);

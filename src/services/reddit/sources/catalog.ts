@@ -94,6 +94,12 @@ export type RedditSourceCatalogEntry = {
   id: RedditSourceId;
   displayName: string;
   paid: boolean;
+  /**
+   * Every billable unit must be covered by credits bought in advance (prepaid
+   * packs/top-ups) or units included in a subscription; there is no post-paid
+   * overage. The ledger refuses a request the remaining credits cannot cover.
+   */
+  creditFunded?: boolean;
   /** Pages, returned in this order within a window. */
   order: "asc" | "desc";
   capabilities: RedditCapabilities;
@@ -214,6 +220,7 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     id: "fetchlayer",
     displayName: "FetchLayer",
     paid: true,
+    creditFunded: true,
     order: "desc",
     capabilities: {
       ...NONE,
@@ -280,6 +287,7 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     id: "socialtap",
     displayName: "SocialTap",
     paid: true,
+    creditFunded: true,
     order: "desc",
     capabilities: {
       ...NONE,
@@ -345,6 +353,7 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     id: "scrapecreators",
     displayName: "ScrapeCreators",
     paid: true,
+    creditFunded: true,
     order: "desc",
     capabilities: {
       ...NONE,
@@ -378,7 +387,8 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     billing: {
       kind: "per_request",
       unitPriceUsd: 47 / 25_000,
-      failedRequestsBilled: false,
+      // Not stated in the docs read 2026-12-30: assumed billed (conservative).
+      failedRequestsBilled: true,
       emptyResponsesBilled: true,
       freeCredits: 100,
       plans: ["Freelance $47 / 25,000 credits", "Business $497 / 500,000 credits", "Credits do not expire"],

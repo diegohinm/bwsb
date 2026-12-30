@@ -41,7 +41,18 @@ export type RecoveryPlan = {
   estCostUsd: number;
   volumeBasis: string;
   blocker: string | null;
+  /** True when `from` was moved up to the retention floor (see retentionFloor). */
+  clampedToRetention: boolean;
 };
+
+/**
+ * RECOVERY CANNOT BYPASS RETENTION. Nothing older than the rolling Reddit
+ * retention window is planned or fetched: it would be stored only to be
+ * deleted by the next retention run (retention keys on publication time).
+ */
+export function retentionFloor(now: Date): Date {
+  return new Date(now.getTime() - getRedditSourcesConfig().retention.days * 86_400_000);
+}
 
 /** Which provider may recover history, or why none may. */
 export function recoveryProviderBlocker(provider: RedditSourceId): string | null {
@@ -78,13 +89,19 @@ export async function planRecovery(params: {
   now?: Date;
 }): Promise<RecoveryPlan> {
   const provider = params.provider ?? "arctic_shift";
-  const complete = await readCoveredIntervals({
-    subreddit: params.subreddit,
-    contentType: params.contentType,
-    from: params.from,
-    to: params.to,
-  }).catch(() => []);
-  const ranges = planMissingRanges({ from: params.from, to: params.to, complete });
+  const floor = retentionFloor(params.now ?? new Date());
+  const clampedToRetention = params.from.getTime() < floor.getTime();
+  const from = clampedToRetention ? floor : params.from;
+  const complete =
+    from.getTime() < params.to.getTime()
+      ? await readCoveredIntervals({
+          subreddit: params.subreddit,
+          contentType: params.contentType,
+          from,
+          to: params.to,
+        }).catch(() => [])
+      : [];
+  const ranges = from.getTime() < params.to.getTime() ? planMissingRanges({ from, to: params.to, complete }) : [];
   const missingMs = ranges.reduce((sum, r) => sum + (r.end.getTime() - r.start.getTime()), 0);
   const volume = await dailyVolume(params.subreddit, params.contentType, params.now ?? new Date());
   const estItems = Math.ceil((missingMs / 86_400_000) * volume.perDay);
@@ -97,7 +114,7 @@ export async function planRecovery(params: {
     subreddit: params.subreddit,
     contentType: params.contentType,
     provider,
-    from: params.from,
+    from,
     to: params.to,
     ranges,
     missingHours: Math.round((missingMs / 3_600_000) * 10) / 10,
@@ -106,6 +123,7 @@ export async function planRecovery(params: {
     estCostUsd: estimateUnitsCostUsd(provider, estRequests),
     volumeBasis: volume.basis,
     blocker: recoveryProviderBlocker(provider),
+    clampedToRetention,
   };
 }
 
@@ -138,6 +156,9 @@ export async function runRecoveryJob(params: {
   const source = params.source ?? getArcticShiftSource();
   const kind = job.contentType as StreamKind;
   let cursor = job.cursorAt ?? job.rangeStart;
+  // A job planned earlier may have aged past the retention floor since.
+  const floor = retentionFloor(new Date());
+  if (cursor.getTime() < floor.getTime()) cursor = floor;
   let requests = 0;
   let stored = 0;
   await prisma.redditRecoveryJob.update({ where: { id: job.id }, data: { status: "running" } });

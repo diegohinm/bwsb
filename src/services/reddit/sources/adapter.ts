@@ -97,8 +97,10 @@ export type DescPage = {
   nextCursor: string | null;
   /** Billable units this page actually cost (pages, credits, requests). */
   units: number;
-  /** The provider's own statement of the charge, when it makes one. */
+  /** The provider's own statement of the charge in USD, when it makes one. */
   providerReportedUsd?: number;
+  /** The provider's own remaining-credit balance after this page, when it reports one. */
+  providerRemainingCredits?: number;
   /** The listing was truncated by the provider (e.g. FetchLayer partial=true). */
   partial?: boolean;
 };
@@ -302,7 +304,7 @@ export async function walkDescending(params: {
   let oldest: Date | null = null;
 
   for (let pageIndex = 0; pageIndex < Math.max(1, params.maxPages); pageIndex += 1) {
-    let reservation: Reservation | null = null;
+    let reservation: Reservation | null;
     try {
       reservation = await params.gate.reserve(1);
     } catch (err) {
@@ -315,7 +317,9 @@ export async function walkDescending(params: {
     try {
       page = await params.fetchPage(cursor, pageIndex);
     } catch (err) {
-      await params.gate.release(reservation, err instanceof Error ? err.message.slice(0, 200) : "failed");
+      // Released when the failure is provably unbilled; otherwise settled at the
+      // reserved maximum (an unknown outcome is assumed billed).
+      charged += await params.gate.fail(reservation, err);
       if (pageIndex === 0) throw err;
       stopReason = `page ${pageIndex + 1} failed: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`;
       break;
@@ -324,6 +328,7 @@ export async function walkDescending(params: {
     charged += await params.gate.settle(reservation, {
       units: page.units,
       ...(page.providerReportedUsd !== undefined ? { providerReportedUsd: page.providerReportedUsd } : {}),
+      ...(page.providerRemainingCredits !== undefined ? { providerRemainingCredits: page.providerRemainingCredits } : {}),
     });
 
     received += page.records.length;

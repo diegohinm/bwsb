@@ -1,4 +1,5 @@
 import { getRedditDataConfig } from "../../../config/redditDataConfig.js";
+import { assertProviderCallsAllowed } from "../../../config/serviceRole.js";
 import { requestJson } from "../../../providers/reddit/httpClient.js";
 import { RedditProviderError } from "../../../providers/reddit/providerErrors.js";
 import { assertCommunityIsActive } from "../redditRuntimeConfig.js";
@@ -44,7 +45,13 @@ function requestPolicy() {
   };
 }
 
+/**
+ * Every paid adapter request starts here: refuse in an API-role process (the
+ * same hard boundary Arctic Shift, Mindcase and Databento enforce), then
+ * require the key. So no user request can reach these providers.
+ */
 function requireKey(id: RedditSourceId): string {
+  assertProviderCallsAllowed(id);
   const key = apiKeyFor(id);
   if (!key) {
     throw new RedditProviderError(id, "not_configured", `${id}: no API key configured; no request sent`);
@@ -63,10 +70,6 @@ function isoSeconds(date: Date): string {
 
 function threadUrl(community: string, threadId: string): string {
   return `https://www.reddit.com/r/${community}/comments/${threadId}/`;
-}
-
-function unitPrice(id: RedditSourceId): number {
-  return getRedditSourcesConfig().providers[id].unitPriceUsd;
 }
 
 /** A thread's comments are a tree, not a time-ordered listing: one bounded snapshot. */
@@ -219,7 +222,6 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
             records,
             nextCursor: str(envelope, "nextCursor"),
             units,
-            providerReportedUsd: units * unitPrice("fetchlayer"),
             partial: envelope.partial === true,
           };
         },
@@ -241,7 +243,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
           const raw = page(envelope, "items", "community-comments");
           const records = parseRecords("fetchlayer", raw, fetchLayerComment(request.community, now), "community-comments");
           const units = fetchLayerUnits(envelope, raw.length);
-          return { records, nextCursor: str(envelope, "nextCursor"), units, providerReportedUsd: units * unitPrice("fetchlayer") };
+          return { records, nextCursor: str(envelope, "nextCursor"), units };
         },
       });
     }
@@ -258,7 +260,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
         const raw = page(envelope, "comments", "post");
         const records = parseRecords("fetchlayer", raw, fetchLayerComment(request.community, now, request.threadId), "post");
         const units = fetchLayerUnits(envelope, raw.length);
-        return { records, nextCursor: null, units, providerReportedUsd: units * unitPrice("fetchlayer") };
+        return { records, nextCursor: null, units };
       },
     });
   },
@@ -267,7 +269,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
 // ─── SocialTap ─────────────────────────────────────────────────────────────
 // https://socialtap.dev/apis/reddit/subreddit-posts/  GET /subreddit_posts?url=&sort=&cursor=
 // https://socialtap.dev/apis/reddit/comments/         GET /comments?url=&sort=&cursor=
-// Header x-api-key. Envelope {data[], page{has_more,next_cursor}, meta{credits_charged}}.
+// Header x-api-key. Envelope {data[], page{has_more,next_cursor}, meta{credits_charged, credits_remaining}}.
 // No subreddit-wide comment feed exists, so that operation is not implemented.
 
 function socialTapScore(r: Record<string, unknown>): number {
@@ -293,10 +295,12 @@ function socialTapPage(envelope: Record<string, unknown>, label: string) {
   const pageInfo = asRecord(envelope.page) ?? {};
   const meta = asRecord(envelope.meta) ?? {};
   const charged = num(meta, "credits_charged");
+  const remaining = num(meta, "credits_remaining");
   return {
     raw: raw as unknown[],
     nextCursor: pageInfo.has_more === true ? str(pageInfo, "next_cursor") : null,
     units: charged ?? 1, // every page is billed, empty included
+    ...(remaining !== null && remaining >= 0 ? { providerRemainingCredits: remaining } : {}),
   };
 }
 
@@ -363,7 +367,7 @@ export const socialTapAdapter: RedditSourceAdapter = {
             records,
             nextCursor: pageData.nextCursor,
             units: pageData.units,
-            providerReportedUsd: pageData.units * unitPrice("socialtap"),
+            ...(pageData.providerRemainingCredits !== undefined ? { providerRemainingCredits: pageData.providerRemainingCredits } : {}),
           };
         },
       });
@@ -399,7 +403,7 @@ export const socialTapAdapter: RedditSourceAdapter = {
           records,
           nextCursor: pageData.nextCursor,
           units: pageData.units,
-          providerReportedUsd: pageData.units * unitPrice("socialtap"),
+          ...(pageData.providerRemainingCredits !== undefined ? { providerRemainingCredits: pageData.providerRemainingCredits } : {}),
         };
       },
     });
@@ -408,10 +412,11 @@ export const socialTapAdapter: RedditSourceAdapter = {
 
 // ─── ScrapeCreators ────────────────────────────────────────────────────────
 // https://docs.scrapecreators.com/v1/reddit/subreddit
-//   GET /v1/reddit/subreddit?subreddit=&sort=new&after=&trim=true → {posts[], after, credits_charged}
+//   GET /v1/reddit/subreddit?subreddit=&sort=new&after=&trim=true → {posts[], after, credits_charged, credits_remaining}
 // https://docs.scrapecreators.com/v1/reddit/post/comments
 //   GET /v1/reddit/post/comments?url=&cursor=&trim=true → {comments[], more{has_more,cursor}}
-// Header x-api-key. 1 credit per request, empty included; failed free.
+// Header x-api-key. 1 credit per request, empty included; failed requests: not
+// stated in the docs, so treated as billed (budget.ts settles them at the reservation).
 
 export const scrapeCreatorsAdapter: RedditSourceAdapter = {
   id: "scrapecreators",
@@ -443,6 +448,10 @@ export const scrapeCreatorsAdapter: RedditSourceAdapter = {
       return envelope;
     };
     const units = (envelope: Record<string, unknown>) => num(envelope, "credits_charged") ?? 1;
+    const remaining = (envelope: Record<string, unknown>) => {
+      const value = num(envelope, "credits_remaining");
+      return value !== null && value >= 0 ? { providerRemainingCredits: value } : {};
+    };
 
     if (request.stream === "POSTS") {
       return walkDescending({
@@ -482,7 +491,7 @@ export const scrapeCreatorsAdapter: RedditSourceAdapter = {
             records,
             nextCursor: str(envelope, "after"),
             units: charged,
-            providerReportedUsd: charged * unitPrice("scrapecreators"),
+            ...remaining(envelope),
           };
         },
       });
@@ -522,7 +531,7 @@ export const scrapeCreatorsAdapter: RedditSourceAdapter = {
           records,
           nextCursor: more.has_more === true ? str(more, "cursor") : null,
           units: charged,
-          providerReportedUsd: charged * unitPrice("scrapecreators"),
+          ...remaining(envelope),
         };
       },
     });

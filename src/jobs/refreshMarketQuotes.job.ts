@@ -211,7 +211,7 @@ export async function refreshMarketQuotes(): Promise<JobMetadata> {
 
   // NO REQUEST OUTSIDE MARKET HOURS: intraday syncs during the regular session,
   // one final closing sync after close + delay, then nothing until the next open.
-  const gate = await marketSyncGate();
+  const gate = await marketSyncGate({ scope: "scheduled" });
   if (!gate.allowed) {
     return {
       status: "skipped_market_closed",

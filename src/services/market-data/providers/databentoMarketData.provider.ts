@@ -510,6 +510,16 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
   }
 
   /**
+   * FREE metadata ("Access to metadata, symbology, and account management is
+   * free" — Databento metered pricing): the equities dataset's publication end.
+   * Cached for RANGE_CACHE_MS like every other availability lookup.
+   */
+  async publishedThrough(): Promise<string | null> {
+    if (!this.configured) return null;
+    return this.datasetAvailableEnd(DATABENTO_CONFIG.equitiesSchema);
+  }
+
+  /**
    * How far this dataset's data actually goes, for one schema. Cached briefly —
    * it only moves once a day, and the worker asks every refresh.
    */

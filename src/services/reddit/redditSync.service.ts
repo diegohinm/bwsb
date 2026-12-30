@@ -189,7 +189,7 @@ export async function coldStartWindow(
   // (written by whichever provider actually covered it), then THIS provider's
   // own newest row. A row another provider happened to store proves nothing
   // about the range before it.
-  let known: Date | null = null;
+  let known: Date | null;
   try {
     known = await latestCompleteCoverageEnd(community, contentType);
     if (!known) {

@@ -3,43 +3,60 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../../lib/prisma.js";
-import type { RedditSourceId } from "./catalog.js";
-import type { RedditSourcesConfig } from "./sourceConfig.js";
+import { REDDIT_SOURCE_CATALOG, type RedditSourceId } from "./catalog.js";
+import { classifyFailure } from "./circuitBreaker.js";
+import { configurationBlocker, type RedditSourcesConfig } from "./sourceConfig.js";
 
 /**
- * THE SHARED MONTHLY BUDGET FOR PAID REDDIT PROVIDERS.
+ * THE SHARED MONTHLY BUDGET AND THE PREPAID CREDITS OF PAID REDDIT PROVIDERS.
  *
  * One budget for FetchLayer + SocialTap + ScrapeCreators together (target
  * REDDIT_MONTHLY_TARGET_USD, hard maximum REDDIT_MONTHLY_BUDGET_USD), with an
  * optional per-provider cap inside it. The period is the UTC calendar month.
  *
- *   reserve  BEFORE a paid request: the maximum estimated charge is written as
- *            a `reserved` row, inside one transaction holding an advisory lock,
- *            after checking global + provider limits. Two workers cannot both
- *            squeeze under the limit: the second waits for the lock and sees
- *            the first one's reservation.
- *   settle   AFTER: the reservation becomes `settled` at the provider-reported
- *            charge when there is one, otherwise at the estimate (basis says
- *            which — an estimate is never presented as a billed amount).
- *   release  when the provider does not bill the outcome (documented: failed
- *            requests are free on all three).
+ * All three are CREDIT-FUNDED (catalog `creditFunded`): a request is only
+ * possible against credits already bought (prepaid packs / top-ups) or units a
+ * subscription includes. So a reservation must pass BOTH checks:
  *
- * Fixed monthly commitments (subscriptions, prepaid packs attributed to the
- * month) are rows of kind `commitment`, so they count against the same limit.
- * Units included in a plan cost nothing until they run out.
+ *   activation  REDDIT_PAID_PROVIDERS_ENABLED and the provider's own flag;
+ *   USD         global max, provider cap, subscription commitments, outstanding
+ *               reservations and settled consumption this month;
+ *   credits     included units left this month, then prepaid credits left:
+ *               <P>_PREPAID_CREDITS as read on the provider dashboard at
+ *               <P>_PREPAID_CREDITS_AS_OF, minus every unit the ledger recorded
+ *               after that instant (reserved, settled, written down). Persisted:
+ *               a worker restart cannot reset it.
+ *
+ *   reserve  BEFORE a paid request: the maximum units/charge are written as a
+ *            `reserved` row inside one transaction holding an advisory lock, so
+ *            concurrent workers serialize and cannot overdraw credits or budget.
+ *   settle   AFTER: the units the provider reported (pagesScraped,
+ *            credits_charged) replace the reservation; basis `provider_units`.
+ *   fail     a request that errored. Definite HTTP error answer and the docs say
+ *            failures are free → released. Otherwise (timeout, network, a 200
+ *            that did not parse, or docs silent) → settled at the reserved
+ *            maximum, basis `uncertain`: an unknown outcome is assumed billed.
+ *   reconcile  the provider's own remaining-credit figure (SocialTap,
+ *            ScrapeCreators) or a 402 "insufficient credits": when the provider
+ *            has fewer credits than the ledger thinks, an `adjustment` row
+ *            writes the difference down. Never raised automatically.
+ *
+ * Nothing here buys credits or renews a subscription: when credits run out the
+ * provider is simply ineligible and the router moves to the next one.
  *
  * Thresholds: 70% warning, 90% critical, 100% blocks every paid request. Free
  * providers never touch this ledger.
  */
 
 export class BudgetExceededError extends Error {
-  readonly failureKind = "budget_exhausted" as const;
+  readonly failureKind: "budget_exhausted" | "credits_exhausted";
   constructor(
-    readonly scope: "global" | "provider" | "disabled",
+    readonly scope: "global" | "provider" | "disabled" | "credits",
     message: string,
   ) {
     super(message);
     this.name = "BudgetExceededError";
+    this.failureKind = scope === "credits" ? "credits_exhausted" : "budget_exhausted";
   }
 }
 
@@ -50,6 +67,8 @@ export type ProviderSpend = {
   reservedUsd: number;
   commitmentUsd: number;
   unitsUsed: number;
+  /** Units this month that were covered by a subscription's included units. */
+  includedUnitsUsed: number;
 };
 
 export type BudgetSummary = {
@@ -64,11 +83,28 @@ export type BudgetSummary = {
   basisNote: string;
 };
 
+export type CreditBalance = {
+  provider: RedditSourceId;
+  creditFunded: boolean;
+  /** Balance the operator declared, and when it was read. */
+  declared: number;
+  asOf: string | null;
+  /** Credit units recorded since `asOf`: settled + written down, and still reserved. */
+  consumed: number;
+  reserved: number;
+  remaining: number;
+  /** Subscription units still unused this month. */
+  includedLeft: number;
+};
+
 export type Reservation = {
   id: string;
   provider: RedditSourceId;
   period: string;
   estimatedUsd: number;
+  units: number;
+  /** Of `units`, how many draw on prepaid credits (the rest: included units). */
+  creditUnits: number;
 };
 
 export type ReserveInput = {
@@ -78,11 +114,16 @@ export type ReserveInput = {
   now?: Date;
 };
 
+export type SettleBasis = "estimated" | "provider_reported" | "provider_units" | "uncertain";
+
 export interface SpendLedger {
   reserve(input: ReserveInput): Promise<Reservation>;
-  settle(id: string, actual: { actualUsd: number; basis: "estimated" | "provider_reported"; units: number }): Promise<void>;
+  settle(id: string, actual: { actualUsd: number; basis: SettleBasis; units: number }): Promise<void>;
   release(id: string, note?: string): Promise<void>;
   summary(period: string): Promise<BudgetSummary>;
+  credits(provider: RedditSourceId, now?: Date): Promise<CreditBalance>;
+  /** Write credits down to the provider's own figure; returns units written down. */
+  reconcile(input: { provider: RedditSourceId; providerRemaining: number; note: string; now?: Date }): Promise<number>;
 }
 
 export function budgetPeriod(now: Date = new Date()): string {
@@ -104,13 +145,36 @@ export function estimateChargeUsd(
   config: RedditSourcesConfig,
   provider: RedditSourceId,
   units: number,
-  unitsUsedThisPeriod: number,
+  includedUnitsUsedThisPeriod: number,
 ): number {
   const p = config.providers[provider];
   if (!p.paid) return 0;
-  const freeLeft = Math.max(0, p.includedUnits - unitsUsedThisPeriod);
+  const freeLeft = Math.max(0, p.includedUnits - includedUnitsUsedThisPeriod);
   const billable = Math.max(0, units - freeLeft);
   return Number((billable * p.unitPriceUsd).toFixed(6));
+}
+
+/**
+ * THE CREDIT CHECK, pure. Splits `units` into included units and prepaid
+ * credits, and throws when a credit-funded provider cannot cover them.
+ */
+export function checkCredits(params: {
+  provider: RedditSourceId;
+  units: number;
+  creditFunded: boolean;
+  includedLeft: number;
+  prepaidRemaining: number;
+}): { creditUnits: number; includedUnits: number } {
+  const includedUnits = Math.min(params.units, Math.max(0, params.includedLeft));
+  const creditUnits = params.units - includedUnits;
+  if (params.creditFunded && creditUnits > params.prepaidRemaining + 1e-9) {
+    throw new BudgetExceededError(
+      "credits",
+      `${params.provider} prepaid credits exhausted: ${creditUnits} needed, ${Math.max(0, params.prepaidRemaining)} left ` +
+        `(no automatic purchase; add credits on the provider and update <P>_PREPAID_CREDITS/_AS_OF).`,
+    );
+  }
+  return { creditUnits, includedUnits };
 }
 
 /**
@@ -127,6 +191,11 @@ export function checkReservation(params: {
   const { config, provider, estimateUsd } = params;
   if (!config.paidProvidersEnabled && provider !== "mindcase") {
     throw new BudgetExceededError("disabled", "Paid Reddit providers are disabled (REDDIT_PAID_PROVIDERS_ENABLED=false).");
+  }
+  // Activation: enabled, credentials present, credits declared and anchored.
+  const blocker = configurationBlocker(config, provider);
+  if (blocker) {
+    throw new BudgetExceededError("disabled", `${provider} is not activated (${blocker}); refusing to reserve.`);
   }
   const globalAfter = params.committedGlobalUsd + estimateUsd;
   const providerAfter = params.committedProviderUsd + estimateUsd;
@@ -147,27 +216,37 @@ export function checkReservation(params: {
   return { globalAfter, providerAfter };
 }
 
-function summarize(
-  config: RedditSourcesConfig,
-  period: string,
-  rows: { provider: string; kind: string; status: string; reserved: number; actual: number | null; estimated: number; units: number }[],
-): BudgetSummary {
+type LedgerRow = {
+  provider: string;
+  kind: string;
+  status: string;
+  reserved: number;
+  actual: number | null;
+  estimated: number;
+  units: number;
+  credit_units: number;
+  created_at: Date;
+};
+
+function summarize(config: RedditSourcesConfig, period: string, rows: LedgerRow[]): BudgetSummary {
   const byProvider: Partial<Record<RedditSourceId, ProviderSpend>> = {};
   let committed = 0;
   for (const row of rows) {
     const id = row.provider as RedditSourceId;
-    const spend = (byProvider[id] ??= { settledUsd: 0, reservedUsd: 0, commitmentUsd: 0, unitsUsed: 0 });
+    const spend = (byProvider[id] ??= { settledUsd: 0, reservedUsd: 0, commitmentUsd: 0, unitsUsed: 0, includedUnitsUsed: 0 });
     if (row.kind === "commitment" || row.kind === "prepaid_purchase") {
       spend.commitmentUsd += row.actual ?? row.estimated;
       committed += row.actual ?? row.estimated;
     } else if (row.status === "reserved") {
       spend.reservedUsd += row.reserved;
       spend.unitsUsed += row.units;
+      spend.includedUnitsUsed += Math.max(0, row.units - row.credit_units);
       committed += row.reserved;
     } else if (row.status === "settled") {
       const value = row.actual ?? row.estimated;
       spend.settledUsd += value;
       spend.unitsUsed += row.units;
+      spend.includedUnitsUsed += Math.max(0, row.units - row.credit_units);
       committed += value;
     }
   }
@@ -182,24 +261,61 @@ function summarize(
     level: budgetLevel(ratio, config.budget.warnRatio, config.budget.criticalRatio),
     byProvider,
     basisNote:
-      "Settled rows use the provider-reported charge when one was returned, otherwise the documented price (estimate). Not an invoice.",
+      "Settled rows use provider-reported units at the configured unit price (basis provider_units), the reserved maximum when the outcome is uncertain, or the documented price (estimate). Not an invoice.",
+  };
+}
+
+/** Credit units recorded for one provider since the declared balance's instant. Pure. */
+function creditBalance(
+  config: RedditSourcesConfig,
+  provider: RedditSourceId,
+  rowsSinceAsOf: LedgerRow[],
+  includedUnitsUsedThisPeriod: number,
+): CreditBalance {
+  const p = config.providers[provider];
+  let consumed = 0;
+  let reserved = 0;
+  for (const row of rowsSinceAsOf) {
+    if (row.kind !== "reservation" && row.kind !== "adjustment") continue;
+    if (row.status === "reserved") reserved += row.credit_units;
+    else if (row.status === "settled") consumed += row.credit_units;
+  }
+  const declared = p.prepaidCreditsAsOf ? p.prepaidCredits : 0;
+  return {
+    provider,
+    creditFunded: p.creditFunded,
+    declared,
+    asOf: p.prepaidCreditsAsOf?.toISOString() ?? null,
+    consumed,
+    reserved,
+    remaining: Math.max(0, declared - consumed - reserved),
+    includedLeft: Math.max(0, p.includedUnits - includedUnitsUsedThisPeriod),
   };
 }
 
 /** The production ledger, in PostgreSQL. */
 export function createPrismaSpendLedger(config: RedditSourcesConfig): SpendLedger {
   const LOCK_KEY = 74_031_229; // arbitrary, constant: "the reddit paid budget"
+  type Tx = { $queryRaw: typeof prisma.$queryRaw };
 
-  type Row = { provider: string; kind: string; status: string; reserved: number; actual: number | null; estimated: number; units: number };
-  async function rowsFor(tx: { $queryRaw: typeof prisma.$queryRaw }, period: string): Promise<Row[]> {
-    return tx.$queryRaw<Row[]>(Prisma.sql`
+  const select = Prisma.sql`
       SELECT provider, kind, status,
              reserved_usd::float8 AS reserved,
              actual_usd::float8   AS actual,
              estimated_usd::float8 AS estimated,
-             units
-        FROM reddit_provider_spend
-       WHERE period = ${period} AND status <> 'released'`);
+             units, credit_units, created_at
+        FROM reddit_provider_spend`;
+  const rowsFor = (tx: Tx, period: string) =>
+    tx.$queryRaw<LedgerRow[]>(Prisma.sql`${select} WHERE period = ${period} AND status <> 'released'`);
+  const creditRowsFor = (tx: Tx, provider: RedditSourceId) => {
+    const asOf = config.providers[provider].prepaidCreditsAsOf;
+    if (!asOf) return Promise.resolve([] as LedgerRow[]);
+    return tx.$queryRaw<LedgerRow[]>(Prisma.sql`
+      ${select} WHERE provider = ${provider} AND status <> 'released' AND created_at >= ${asOf}`);
+  };
+  async function balanceIn(tx: Tx, provider: RedditSourceId, now: Date): Promise<CreditBalance> {
+    const summary = summarize(config, budgetPeriod(now), await rowsFor(tx, budgetPeriod(now)));
+    return creditBalance(config, provider, await creditRowsFor(tx, provider), summary.byProvider[provider]?.includedUnitsUsed ?? 0);
   }
 
   return {
@@ -207,21 +323,21 @@ export function createPrismaSpendLedger(config: RedditSourcesConfig): SpendLedge
       const now = input.now ?? new Date();
       const period = budgetPeriod(now);
       const id = randomUUID();
+      const settings = config.providers[input.provider];
       return prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK_KEY})`;
         // Commitments first, idempotently, so a subscription counts from the
         // first paid request of the month even if nobody recorded it by hand.
-        const commitment = config.providers[input.provider].monthlyCommitmentUsd;
-        if (commitment > 0) {
+        if (settings.monthlyCommitmentUsd > 0 && config.paidProvidersEnabled && settings.enabled) {
           await tx.$executeRaw`
             INSERT INTO reddit_provider_spend (provider, period, kind, status, estimated_usd, actual_usd, basis, note)
-            VALUES (${input.provider}, ${period}, 'commitment', 'settled', ${commitment}, ${commitment}, 'estimated',
+            VALUES (${input.provider}, ${period}, 'commitment', 'settled', ${settings.monthlyCommitmentUsd}, ${settings.monthlyCommitmentUsd}, 'estimated',
                     'Configured monthly commitment')
             ON CONFLICT (provider, period) WHERE kind = 'commitment' DO NOTHING`;
         }
         const summary = summarize(config, period, await rowsFor(tx, period));
         const mine = summary.byProvider[input.provider];
-        const estimate = estimateChargeUsd(config, input.provider, input.units, mine?.unitsUsed ?? 0);
+        const estimate = estimateChargeUsd(config, input.provider, input.units, mine?.includedUnitsUsed ?? 0);
         checkReservation({
           config,
           provider: input.provider,
@@ -229,17 +345,28 @@ export function createPrismaSpendLedger(config: RedditSourcesConfig): SpendLedge
           committedGlobalUsd: summary.committedUsd,
           committedProviderUsd: (mine?.settledUsd ?? 0) + (mine?.reservedUsd ?? 0) + (mine?.commitmentUsd ?? 0),
         });
+        const balance = creditBalance(config, input.provider, await creditRowsFor(tx, input.provider), mine?.includedUnitsUsed ?? 0);
+        const split = checkCredits({
+          provider: input.provider,
+          units: input.units,
+          creditFunded: settings.creditFunded,
+          includedLeft: balance.includedLeft,
+          prepaidRemaining: balance.remaining,
+        });
         await tx.$executeRaw`
-          INSERT INTO reddit_provider_spend (id, provider, period, kind, status, operation, reserved_usd, estimated_usd, units)
+          INSERT INTO reddit_provider_spend (id, provider, period, kind, status, operation, reserved_usd, estimated_usd, units, credit_units)
           VALUES (${id}::uuid, ${input.provider}, ${period}, 'reservation', 'reserved', ${input.operation},
-                  ${estimate}, ${estimate}, ${input.units})`;
-        return { id, provider: input.provider, period, estimatedUsd: estimate };
+                  ${estimate}, ${estimate}, ${input.units}, ${split.creditUnits})`;
+        return { id, provider: input.provider, period, estimatedUsd: estimate, units: input.units, creditUnits: split.creditUnits };
       }, { timeout: 15_000 });
     },
     async settle(id, actual) {
+      // The included/credit split fixed at reservation stands; any unit beyond
+      // the reservation is drawn from prepaid credits (conservative).
       await prisma.$executeRaw`
         UPDATE reddit_provider_spend
            SET status = 'settled', actual_usd = ${actual.actualUsd}, basis = ${actual.basis},
+               credit_units = GREATEST(0, ${actual.units}::int - (units - credit_units)),
                units = ${actual.units}, settled_at = now()
          WHERE id = ${id}::uuid AND status = 'reserved'`;
     },
@@ -252,20 +379,35 @@ export function createPrismaSpendLedger(config: RedditSourcesConfig): SpendLedge
     async summary(period) {
       return summarize(config, period, await rowsFor(prisma, period));
     },
+    async credits(provider, now = new Date()) {
+      return balanceIn(prisma, provider, now);
+    },
+    async reconcile(input) {
+      const now = input.now ?? new Date();
+      return prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK_KEY})`;
+        const balance = await balanceIn(tx, input.provider, now);
+        const writeDown = Math.floor(balance.remaining - Math.max(0, input.providerRemaining));
+        if (!balance.asOf || writeDown <= 0) return 0;
+        const usd = Number((writeDown * config.providers[input.provider].unitPriceUsd).toFixed(6));
+        await tx.$executeRaw`
+          INSERT INTO reddit_provider_spend (provider, period, kind, status, estimated_usd, actual_usd, basis, units, credit_units, note)
+          VALUES (${input.provider}, ${budgetPeriod(now)}, 'adjustment', 'settled', ${usd}, ${usd}, 'provider_reported',
+                  ${writeDown}, ${writeDown}, ${input.note.slice(0, 300)})`;
+        return writeDown;
+      }, { timeout: 15_000 });
+    },
   };
 }
+
+type MemoryRow = LedgerRow & { id: string; period: string };
 
 /**
  * The same ledger in memory, with the same serialization guarantee (a promise
  * chain plays the advisory lock). For tests and for dry-run cost planning.
  */
-export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedger & {
-  rows: { id: string; provider: string; period: string; kind: string; status: string; reserved: number; actual: number | null; estimated: number; units: number }[];
-} {
-  const rows: {
-    id: string; provider: string; period: string; kind: string; status: string;
-    reserved: number; actual: number | null; estimated: number; units: number;
-  }[] = [];
+export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedger & { rows: MemoryRow[] } {
+  const rows: MemoryRow[] = [];
   let lock: Promise<unknown> = Promise.resolve();
   const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = lock.then(fn, fn);
@@ -273,6 +415,19 @@ export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedge
     return run;
   };
   const live = (period: string) => rows.filter((r) => r.period === period && r.status !== "released");
+  const sinceAsOf = (provider: RedditSourceId) => {
+    const asOf = config.providers[provider].prepaidCreditsAsOf;
+    return asOf ? rows.filter((r) => r.provider === provider && r.status !== "released" && r.created_at >= asOf) : [];
+  };
+  const balance = (provider: RedditSourceId, now: Date) => {
+    const mine = summarize(config, budgetPeriod(now), live(budgetPeriod(now))).byProvider[provider];
+    return creditBalance(config, provider, sinceAsOf(provider), mine?.includedUnitsUsed ?? 0);
+  };
+  const push = (r: Omit<MemoryRow, "id" | "created_at"> & { created_at?: Date }) => {
+    const row: MemoryRow = { id: randomUUID(), created_at: new Date(), ...r } as MemoryRow;
+    rows.push(row);
+    return row;
+  };
 
   return {
     rows,
@@ -280,15 +435,18 @@ export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedge
       return serialized(async () => {
         const now = input.now ?? new Date();
         const period = budgetPeriod(now);
-        const commitment = config.providers[input.provider].monthlyCommitmentUsd;
-        if (commitment > 0 && !rows.some((r) => r.provider === input.provider && r.period === period && r.kind === "commitment")) {
-          rows.push({ id: randomUUID(), provider: input.provider, period, kind: "commitment", status: "settled", reserved: 0, actual: commitment, estimated: commitment, units: 0 });
+        const settings = config.providers[input.provider];
+        if (
+          settings.monthlyCommitmentUsd > 0 && config.paidProvidersEnabled && settings.enabled &&
+          !rows.some((r) => r.provider === input.provider && r.period === period && r.kind === "commitment")
+        ) {
+          push({ provider: input.provider, period, kind: "commitment", status: "settled", reserved: 0, actual: settings.monthlyCommitmentUsd, estimated: settings.monthlyCommitmentUsd, units: 0, credit_units: 0, created_at: now });
         }
         // Yield once, as a real round-trip would, so concurrent callers interleave.
         await Promise.resolve();
         const summary = summarize(config, period, live(period));
         const mine = summary.byProvider[input.provider];
-        const estimate = estimateChargeUsd(config, input.provider, input.units, mine?.unitsUsed ?? 0);
+        const estimate = estimateChargeUsd(config, input.provider, input.units, mine?.includedUnitsUsed ?? 0);
         checkReservation({
           config,
           provider: input.provider,
@@ -296,14 +454,28 @@ export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedge
           committedGlobalUsd: summary.committedUsd,
           committedProviderUsd: (mine?.settledUsd ?? 0) + (mine?.reservedUsd ?? 0) + (mine?.commitmentUsd ?? 0),
         });
-        const id = randomUUID();
-        rows.push({ id, provider: input.provider, period, kind: "reservation", status: "reserved", reserved: estimate, actual: null, estimated: estimate, units: input.units });
-        return { id, provider: input.provider, period, estimatedUsd: estimate };
+        const b = balance(input.provider, now);
+        const split = checkCredits({
+          provider: input.provider,
+          units: input.units,
+          creditFunded: settings.creditFunded,
+          includedLeft: b.includedLeft,
+          prepaidRemaining: b.remaining,
+        });
+        const row = push({ provider: input.provider, period, kind: "reservation", status: "reserved", reserved: estimate, actual: null, estimated: estimate, units: input.units, credit_units: split.creditUnits, created_at: now });
+        return { id: row.id, provider: input.provider, period, estimatedUsd: estimate, units: input.units, creditUnits: split.creditUnits };
       });
     },
     async settle(id, actual) {
       const row = rows.find((r) => r.id === id && r.status === "reserved");
-      if (row) Object.assign(row, { status: "settled", actual: actual.actualUsd, units: actual.units });
+      if (!row) return;
+      const included = row.units - row.credit_units;
+      Object.assign(row, {
+        status: "settled",
+        actual: actual.actualUsd,
+        credit_units: Math.max(0, actual.units - included),
+        units: actual.units,
+      });
     },
     async release(id) {
       const row = rows.find((r) => r.id === id && r.status === "reserved");
@@ -312,6 +484,20 @@ export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedge
     async summary(period) {
       return summarize(config, period, live(period));
     },
+    async credits(provider, now = new Date()) {
+      return balance(provider, now);
+    },
+    reconcile(input) {
+      return serialized(async () => {
+        const now = input.now ?? new Date();
+        const b = balance(input.provider, now);
+        const writeDown = Math.floor(b.remaining - Math.max(0, input.providerRemaining));
+        if (!b.asOf || writeDown <= 0) return 0;
+        const usd = Number((writeDown * config.providers[input.provider].unitPriceUsd).toFixed(6));
+        push({ provider: input.provider, period: budgetPeriod(now), kind: "adjustment", status: "settled", reserved: 0, actual: usd, estimated: usd, units: writeDown, credit_units: writeDown, created_at: now });
+        return writeDown;
+      });
+    },
   };
 }
 
@@ -319,11 +505,19 @@ export function createMemorySpendLedger(config: RedditSourcesConfig): SpendLedge
 export type SpendGate = {
   readonly paid: boolean;
   reserve(units: number): Promise<Reservation | null>;
-  settle(reservation: Reservation | null, actual: { units: number; providerReportedUsd?: number }): Promise<number>;
+  settle(
+    reservation: Reservation | null,
+    actual: { units: number; providerReportedUsd?: number; providerRemainingCredits?: number },
+  ): Promise<number>;
+  /** A request that errored: release, or settle conservatively when unsure. */
+  fail(reservation: Reservation | null, error: unknown): Promise<number>;
   release(reservation: Reservation | null, note?: string): Promise<void>;
   /** Total charged (settled) through this gate, for the sync result. */
   readonly chargedUsd: number;
 };
+
+/** Failure kinds that prove the provider answered with an HTTP error status. */
+const DEFINITE_HTTP_ERROR = new Set(["server", "rate_limit", "auth", "client"]);
 
 export function createSpendGate(params: {
   ledger: SpendLedger | null;
@@ -339,11 +533,21 @@ export function createSpendGate(params: {
       paid: false,
       async reserve() { return null; },
       async settle() { return 0; },
+      async fail() { return 0; },
       async release() {},
       get chargedUsd() { return 0; },
     };
   }
   const ledger = params.ledger;
+  const failedBilled = (() => {
+    const billing = REDDIT_SOURCE_CATALOG[params.provider].billing;
+    return billing.kind === "free" ? false : billing.failedRequestsBilled;
+  })();
+  const reconcile = async (remaining: number, note: string) => {
+    if (!ledger) return;
+    await ledger.reconcile({ provider: params.provider, providerRemaining: remaining, note }).catch(() => 0);
+  };
+
   return {
     paid: true,
     async reserve(units) {
@@ -353,15 +557,41 @@ export function createSpendGate(params: {
     async settle(reservation, actual) {
       if (!reservation || !ledger) return 0;
       const reported = actual.providerReportedUsd;
-      // No reported charge: the reservation's estimate stands, labeled as such.
-      const value = reported !== undefined ? reported : reservation.estimatedUsd;
+      // Provider-reported units at the configured price; included units cost 0.
+      const includedPart = reservation.units - reservation.creditUnits;
+      const creditPart = Math.max(0, actual.units - includedPart);
+      const value = reported !== undefined ? reported : Number((creditPart * settings.unitPriceUsd).toFixed(6));
       await ledger.settle(reservation.id, {
         actualUsd: value,
-        basis: reported !== undefined ? "provider_reported" : "estimated",
+        basis: reported !== undefined ? "provider_reported" : "provider_units",
         units: actual.units,
       });
       charged += value;
+      if (actual.providerRemainingCredits !== undefined) {
+        await reconcile(actual.providerRemainingCredits, "provider-reported remaining credits");
+      }
       return value;
+    },
+    async fail(reservation, error) {
+      if (!reservation || !ledger) return 0;
+      const kind = classifyFailure(error).kind;
+      const message = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
+      if (kind === "credits_exhausted") {
+        // The provider refused for lack of credits: not billed, and our balance
+        // is wrong — write it down to zero so no worker tries again.
+        await ledger.release(reservation.id, message);
+        await reconcile(0, `provider reported insufficient credits: ${message}`);
+        return 0;
+      }
+      if (DEFINITE_HTTP_ERROR.has(kind) && !failedBilled) {
+        await ledger.release(reservation.id, message);
+        return 0;
+      }
+      // Timeout, network, unparseable 200, or the docs do not promise failures
+      // are free: assume the reserved maximum was billed.
+      await ledger.settle(reservation.id, { actualUsd: reservation.estimatedUsd, basis: "uncertain", units: reservation.units });
+      charged += reservation.estimatedUsd;
+      return reservation.estimatedUsd;
     },
     async release(reservation, note) {
       if (reservation && ledger) await ledger.release(reservation.id, note);

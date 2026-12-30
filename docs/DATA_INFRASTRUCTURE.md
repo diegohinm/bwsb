@@ -107,6 +107,10 @@ npm run reddit:recover -- --resume <job-id> --max-requests 50
   before the cursor moves, so a stop at any point resumes cleanly.
 - **Paid providers.** They are refused unless `REDDIT_PAID_BACKFILL_ENABLED`
   and their historical contract is verified. None is verified today.
+- **Retention floor.** Nothing older than `REDDIT_RETENTION_DAYS` is planned or
+  fetched (`retentionFloor()`): it would be stored only for the next retention
+  run to delete it. A plan reports `clampedToRetention`; a resumed job moves its
+  cursor up to the floor. A recovery therefore cannot bypass retention.
 
 ## 2. Paid-provider budget
 
@@ -121,15 +125,46 @@ npm run reddit:recover -- --resume <job-id> --max-requests 50
   reservations against a $0.01 budget and exactly 5 succeed.
 - **Settlement.** After the response the reservation is settled with the units
   the provider reported (FetchLayer `pagesScraped`, SocialTap
-  `meta.credits_charged`, ScrapeCreators `credits_charged`). A failed request
-  is released.
+  `meta.credits_charged`, ScrapeCreators `credits_charged`), priced at
+  `<P>_COST_PER_UNIT_USD` (basis `provider_units`).
+- **Failed requests, conservatively** (`gate.fail`):
+  - A definite HTTP error answer from a provider whose docs say failures are
+    free (FetchLayer, SocialTap) is **released**.
+  - A 402 is released, and the credit balance is written down to 0.
+  - Everything else is **settled at the reserved maximum**, basis `uncertain`:
+    timeouts, network errors, a 200 that did not parse, and any failure at
+    ScrapeCreators, whose docs are silent.
 - **Levels.** 70% of the maximum is a warning, 90% critical, 100% blocked. A
   block stops every paid request; free providers are unaffected.
 - **Billing models.** Per request, page, record or credit, using the
   documented price or `<P>_COST_PER_UNIT_USD`. A subscription is booked once
   per month (`<P>_MONTHLY_COMMITMENT_USD`) and its included units are billed
-  at 0 (`<P>_INCLUDED_UNITS`). `<P>_PREPAID_CREDITS` is parsed but **not yet
-  used** by the ledger.
+  at 0 (`<P>_INCLUDED_UNITS`).
+- **Prepaid credits.** FetchLayer, SocialTap and ScrapeCreators are
+  *credit-funded* (`creditFunded` in the catalog). A request needs a credit as
+  well as budget.
+  - **Not eligible at all** without `<P>_PREPAID_CREDITS` (or
+    `<P>_INCLUDED_UNITS`) and `<P>_PREPAID_CREDITS_AS_OF`, the instant the
+    balance was read on the provider dashboard. The blockers are
+    `no-prepaid-credits` and `prepaid-credits-unanchored`.
+  - **Remaining** = declared − every credit unit (`credit_units`) the ledger
+    recorded after `AS_OF`: reserved, settled, uncertain or written down. It is
+    persisted, so a worker restart cannot reset it.
+  - **Order of use.** Included subscription units are used first, then prepaid
+    credits.
+  - **Atomic checks.** The credit check and the USD check run in the same
+    advisory-locked transaction as the reservation, so concurrent workers cannot
+    overdraw either.
+  - **Reconciliation.** A provider-reported balance (SocialTap
+    `meta.credits_remaining`, ScrapeCreators `credits_remaining`) or a 402
+    writes the balance *down* with an `adjustment` row. It never raises it.
+  - **Planning.** The router skips an exhausted provider
+    (`prepaid-credits-exhausted`) and moves to the next eligible one.
+  - **No purchases.** Nothing buys credits or renews a subscription. Turn the
+    provider's own auto top-up off in its dashboard.
+  - **Visibility.** Balances appear under `reddit.credits` in the health
+    endpoint.
+  - **Topping up.** Update both variables after buying.
 - **Mindcase** is *not* booked in this ledger. It keeps its existing daily
   row and cost guards (`budgetAllowsSpending`), plus the two approval flags.
 
@@ -145,7 +180,16 @@ npm run reddit:recover -- --resume <job-id> --max-requests 50
   - `intraday` during the regular session;
   - one `final_close` after the close, once the 15-minute-delayed final bars
     are due;
+  - `publication_catch_up`: EQUS.MINI is published T+1 (measured: about 05:07Z
+    on the next day). When the free `metadata.get_dataset_range` shows a
+    session newer than the stored quotes, one run is allowed outside the session
+    so that session's close is stored that morning, not at the next open. This
+    covers Friday's close and the day before a holiday;
   - `none` otherwise, with 0 provider requests.
+
+  The stored close is the last regular-session 1-minute bar (15:59 ET). The
+  16:00 closing-auction bar is excluded by the regular-session filter. This is
+  a known difference from the official close, and it predates this work.
 
   The calendar (`usMarketCalendar`) covers NYSE holidays, early closes and DST.
   The market-data queue (`marketDataQueue`) asks the same gate,
@@ -189,7 +233,8 @@ npm run reddit:recover -- --resume <job-id> --max-requests 50
 - **Stampedes are collapsed.** Concurrent misses share one in-flight read.
 - **Failures are never cached.**
 - **Per-user namespaces** require a user id, so one user's response cannot be
-  served to another. No per-user namespace is in use yet.
+  served to another. No per-user namespace is in use yet. Private routes answer
+  `Cache-Control: no-store` (see the E2E isolation sweep in the report).
 - **No Redis.**
 
 ## 5. Retention
@@ -203,11 +248,21 @@ estimated bytes.
   time. It never deletes:
   - records referenced by `wsb_banbets` (bet, post, bot reply, outcome, source
     comment);
-  - the banbet bot's own comments.
+  - the banbet bot's own comments;
+  - records referenced by `bets` (`reddit_comment_id`, `reddit_post_id`), which
+    are prediction evidence.
 
-  The same flag and cutoff clean `reddit_coverage_intervals` rows whose range
-  ended before the cutoff. There is one row per sync, so without this the table
-  would grow without bound.
+  The same flag and cutoff clean `reddit_coverage_intervals`:
+  - **complete** rows go once their range ended before the cutoff;
+  - **missing/partial** rows (known gaps) are kept `COVERAGE_GAP_DAYS` (365)
+    longer, because recovery planning needs them.
+
+  There is one row per sync, so without this the table would grow without
+  bound. Ticker links (`social_post_tickers`, `social_comment_tickers`) go with
+  their row (FK `ON DELETE CASCADE`). Nothing else references the social tables
+  by foreign key. YOLO bets, points, XP, championships, portfolios and
+  leaderboards hold no social ids. The read-only dry run on 2026-12-30 is in the
+  report.
 - **Market** (`MARKET_RETENTION_ENABLED`): finished `market_data_jobs` older
   than 14 days, and 1-minute `market_candles` older than 30 days.
 - **Batching.** Deletes run in batches of `REDDIT_RETENTION_BATCH_SIZE`, at
@@ -233,10 +288,20 @@ session, through `requireInternalOrAdmin`. The result is shared for 10 s.
 
 ## 7. Rollout checklist (each step needs approval)
 
-1. Apply migration `20261230120000_data_infrastructure` (additive: 4 tables
-   with RLS, 2 columns, 2 unique indexes) with `npm run db:setup`. Before you
-   create the unique indexes, check for canonical duplicates. There were 0 on
-   2026-12-29.
+1. Apply the migrations with `npm run db:setup`. **Two are pending in
+   production, and `migrate deploy` applies both:**
+   - `20261217120000_enable_rls_remaining_tables` (RLS on 16 older tables;
+     additive);
+   - `20261230120000_data_infrastructure` (additive: 4 tables with RLS,
+     2 columns, 2 unique indexes).
+
+   Before you create the unique indexes, check for canonical duplicates. There
+   were 0 on 2026-12-29. On a production-sized copy the second migration took
+   about 220 ms of SQL; the comments index, about 108 ms, is the only write
+   lock that matters. Deploy the new code **right after** the migration. The
+   old code's upsert throws on a cross-provider duplicate under the new index
+   (it would abort that batch only), and the new code cannot run without the
+   new columns.
 2. Deploy `bwsb-worker` and `bwsb-api`. Behaviour is unchanged until a flag is
    set, except for three things:
    - movers come from stored quotes;

@@ -7,7 +7,9 @@ import { after, test } from "node:test";
 import { disconnectPrisma, prisma } from "../lib/prisma.js";
 import { saveSocialItems } from "../repositories/socialSnapshots.repository.js";
 import { partitionNew } from "../services/reddit/redditSync.service.js";
-import { createPrismaSpendLedger } from "../services/reddit/sources/budget.js";
+import { planRecovery, retentionFloor } from "../services/reddit/historicalRecovery.service.js";
+import { BudgetExceededError, createPrismaSpendLedger, createSpendGate } from "../services/reddit/sources/budget.js";
+import { RedditProviderError } from "../providers/reddit/providerErrors.js";
 import { latestCompleteCoverageEnd, recordCoverage } from "../services/reddit/sources/coverage.js";
 import { buildRedditSourcesConfig, setRedditSourcesConfigForTests } from "../services/reddit/sources/sourceConfig.js";
 import { runDataRetention } from "../services/retention/dataRetention.service.js";
@@ -26,14 +28,25 @@ function comment(id: string, redditId: string, provider: SocialPostItem["provide
   } as SocialPostItem;
 }
 
-test("the paid ledger cannot be overrun by concurrent workers (advisory lock)", async () => {
-  const config = buildRedditSourcesConfig({
+/** A funded FetchLayer whose declared balance was read an hour ago. */
+function fundedConfig(env: Record<string, string> = {}) {
+  return buildRedditSourcesConfig({
     REDDIT_PAID_PROVIDERS_ENABLED: "true",
     FETCHLAYER_ENABLED: "true",
     FETCHLAYER_API_KEY: "test",
-    REDDIT_MONTHLY_BUDGET_USD: "0.01",
-    FETCHLAYER_COST_PER_UNIT_USD: "0.002",
+    FETCHLAYER_PREPAID_CREDITS: "1000",
+    FETCHLAYER_PREPAID_CREDITS_AS_OF: new Date(Date.now() - 3_600_000).toISOString(),
+    ...env,
   });
+}
+
+async function emptyLedger() {
+  await prisma.$executeRaw`DELETE FROM reddit_provider_spend`;
+}
+
+test("the paid ledger cannot be overrun by concurrent workers (advisory lock)", async () => {
+  await emptyLedger();
+  const config = fundedConfig({ REDDIT_MONTHLY_BUDGET_USD: "0.01", FETCHLAYER_COST_PER_UNIT_USD: "0.002" });
   // Two independent ledger instances = two worker processes sharing one database.
   const a = createPrismaSpendLedger(config);
   const b = createPrismaSpendLedger(config);
@@ -45,6 +58,114 @@ test("the paid ledger cannot be overrun by concurrent workers (advisory lock)", 
   const summary = await a.summary(period);
   assert.ok(summary.committedUsd <= 0.01 + 1e-9, `committed ${summary.committedUsd}`);
   assert.equal(summary.level, "blocked");
+});
+
+test("prepaid credits persist: concurrent workers cannot overdraw them and a restart cannot reset them", async () => {
+  await emptyLedger();
+  const config = fundedConfig({ FETCHLAYER_PREPAID_CREDITS: "5", REDDIT_MONTHLY_BUDGET_USD: "80" });
+  const a = createPrismaSpendLedger(config);
+  const b = createPrismaSpendLedger(config);
+  const results = await Promise.allSettled(
+    Array.from({ length: 12 }, (_, i) => (i % 2 ? a : b).reserve({ provider: "fetchlayer", operation: "it", units: 1 })),
+  );
+  const granted = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  assert.equal(granted.length, 5, "five credits, five pages");
+  assert.ok(results.every((r) => r.status === "fulfilled" || (r.reason instanceof BudgetExceededError && r.reason.scope === "credits")));
+
+  // Two pages billed, one released (failed, unbilled), two still in flight.
+  await a.settle(granted[0]!.id, { actualUsd: 0.002, basis: "provider_units", units: 1 });
+  await a.settle(granted[1]!.id, { actualUsd: 0.002, basis: "provider_units", units: 1 });
+  await a.release(granted[2]!.id, "HTTP 500");
+
+  // A restarted worker: a fresh ledger instance reads the persisted rows.
+  const restarted = createPrismaSpendLedger(config);
+  const balance = await restarted.credits("fetchlayer");
+  assert.deepEqual(
+    { consumed: balance.consumed, reserved: balance.reserved, remaining: balance.remaining },
+    { consumed: 2, reserved: 2, remaining: 1 },
+  );
+  await restarted.reserve({ provider: "fetchlayer", operation: "it", units: 1 });
+  await assert.rejects(
+    restarted.reserve({ provider: "fetchlayer", operation: "it", units: 1 }),
+    (e: unknown) => e instanceof BudgetExceededError && e.scope === "credits",
+  );
+});
+
+test("credit reconciliation and uncertain billing are persisted conservatively", async () => {
+  await emptyLedger();
+  const config = fundedConfig({ FETCHLAYER_PREPAID_CREDITS: "100", REDDIT_MONTHLY_BUDGET_USD: "80" });
+  const ledger = createPrismaSpendLedger(config);
+  const gate = createSpendGate({ ledger, config, provider: "fetchlayer", operation: "it" });
+
+  const timedOut = await gate.reserve(1);
+  await gate.fail(timedOut, new RedditProviderError("fetchlayer", "timeout", "timed out"));
+  const serverError = await gate.reserve(1);
+  await gate.fail(serverError, new RedditProviderError("fetchlayer", "server", "HTTP 500", 500));
+  const rows = await prisma.$queryRaw<{ id: string; status: string; basis: string; credit_units: number }[]>`
+    SELECT id::text, status, basis, credit_units FROM reddit_provider_spend WHERE kind = 'reservation'`;
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  assert.equal(byId.get(timedOut!.id)?.status, "settled");
+  assert.equal(byId.get(timedOut!.id)?.basis, "uncertain");
+  assert.equal(byId.get(timedOut!.id)?.credit_units, 1);
+  assert.equal(byId.get(serverError!.id)?.status, "released");
+
+  // The provider's own figure is lower than ours: written down, never up.
+  assert.equal(await ledger.reconcile({ provider: "fetchlayer", providerRemaining: 40, note: "it" }), 59);
+  assert.equal((await ledger.credits("fetchlayer")).remaining, 40);
+  assert.equal(await ledger.reconcile({ provider: "fetchlayer", providerRemaining: 90, note: "it" }), 0);
+
+  // A 402 from the provider: released, and the balance is written down to zero.
+  const refused = await gate.reserve(1);
+  await gate.fail(refused, new RedditProviderError("fetchlayer", "client", "HTTP 402", 402));
+  assert.equal((await ledger.credits("fetchlayer")).remaining, 0);
+  await assert.rejects(gate.reserve(1), (e: unknown) => e instanceof BudgetExceededError && e.scope === "credits");
+});
+
+test("historical recovery cannot plan anything older than the retention window", async () => {
+  setRedditSourcesConfigForTests(buildRedditSourcesConfig({ REDDIT_RETENTION_DAYS: "30" }));
+  const now = new Date();
+  const floor = retentionFloor(now);
+  const plan = await planRecovery({
+    subreddit: "wallstreetbets", contentType: "POSTS",
+    from: new Date(now.getTime() - 60 * 86_400_000), to: now, now,
+  });
+  assert.equal(plan.clampedToRetention, true);
+  assert.equal(plan.from.getTime(), floor.getTime());
+  assert.ok(plan.ranges.every((r) => r.start.getTime() >= floor.getTime()), "no range below the floor");
+
+  const ancient = await planRecovery({
+    subreddit: "wallstreetbets", contentType: "POSTS",
+    from: new Date(now.getTime() - 90 * 86_400_000), to: new Date(now.getTime() - 45 * 86_400_000), now,
+  });
+  assert.deepEqual(ancient.ranges, [], "a window entirely past retention plans nothing");
+  assert.equal(ancient.estRequests, 0);
+});
+
+test("retention keeps known coverage gaps for a year, so recovery can still find them", async () => {
+  await prisma.$executeRaw`DELETE FROM reddit_coverage_intervals WHERE end_at < now() - interval '30 days'`;
+  const day = 86_400_000;
+  const at = (days: number) => new Date(Date.now() - days * day);
+  const row = (provider: string, endDays: number, status: "complete" | "partial" | "missing") =>
+    recordCoverage({
+      subreddit: "wallstreetbets", contentType: "POSTS", provider,
+      startAt: new Date(at(endDays).getTime() - 600_000), endAt: at(endDays), status,
+    });
+  await row("cov_complete_40", 40, "complete");
+  await row("cov_missing_40", 40, "missing");
+  await row("cov_partial_40", 40, "partial");
+  await row("cov_missing_400", 400, "missing");
+
+  setRedditSourcesConfigForTests(buildRedditSourcesConfig({ REDDIT_RETENTION_BATCH_SIZE: "10" }));
+  const dry = await runDataRetention();
+  assert.equal(dry.tables.find((x) => x.table === "reddit_coverage_intervals")!.eligibleRows, 2,
+    "the old complete row and the gap older than a year");
+
+  setRedditSourcesConfigForTests(buildRedditSourcesConfig({ REDDIT_RETENTION_ENABLED: "true", REDDIT_RETENTION_BATCH_SIZE: "10" }));
+  await runDataRetention();
+  const left = await prisma.redditCoverageInterval.findMany({
+    where: { provider: { startsWith: "cov_" } }, select: { provider: true }, orderBy: { provider: "asc" },
+  });
+  assert.deepEqual(left.map((x) => x.provider), ["cov_missing_40", "cov_partial_40"]);
 });
 
 test("one Reddit item stored once across providers (canonical id index + dedup)", async () => {

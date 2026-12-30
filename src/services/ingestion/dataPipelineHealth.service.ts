@@ -230,7 +230,17 @@ export async function readDataPipelineHealth(now = new Date()) {
   for (const community of ACTIVE_REDDIT_COMMUNITIES) {
     for (const stream of ["POSTS", "COMMENTS"] as const) streams.push(await streamHealth(community, stream, now));
   }
-  const budget = await createPrismaSpendLedger(config).summary(budgetPeriod(now)).catch(() => null);
+  const ledger = createPrismaSpendLedger(config);
+  const budget = await ledger.summary(budgetPeriod(now)).catch(() => null);
+  // Credit balances of the credit-funded providers that are switched on.
+  const credits: Record<string, unknown> = {};
+  for (const p of Object.values(config.providers)) {
+    if (!p.creditFunded || !p.enabled) continue;
+    const balance = await ledger.credits(p.id, now).catch(() => null);
+    credits[p.id] = balance
+      ? { declared: balance.declared, asOf: balance.asOf, consumed: balance.consumed, reserved: balance.reserved, remaining: balance.remaining, includedLeft: balance.includedLeft }
+      : { unavailable: true };
+  }
   const retention = await prisma.workerRuns.findFirst({
     where: { jobName: "dataRetention" },
     orderBy: { createdAt: "desc" },
@@ -257,6 +267,7 @@ export async function readDataPipelineHealth(now = new Date()) {
       budget: budget
         ? { period: budget.period, targetUsd: budget.targetUsd, maxUsd: budget.maxUsd, committedUsd: budget.committedUsd, level: budget.level, basis: budget.basisNote }
         : { unavailable: true },
+      credits,
     },
     market,
     shared: {

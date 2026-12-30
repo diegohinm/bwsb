@@ -2631,9 +2631,11 @@ model RedditProviderSpend {
   reservedUsd  Decimal   @default(0) @map("reserved_usd") @db.Decimal(12, 6)
   estimatedUsd Decimal   @default(0) @map("estimated_usd") @db.Decimal(12, 6)
   actualUsd    Decimal?  @map("actual_usd") @db.Decimal(12, 6)
-  /// estimated | provider_reported | invoiced
+  /// estimated | provider_reported | provider_units | uncertain | invoiced
   basis        String    @default("estimated")
   units        Int       @default(0)
+  /// Of `units`, how many drew on prepaid credits (the rest: subscription units).
+  creditUnits  Int       @default(0) @map("credit_units")
   note         String?
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   settledAt    DateTime? @map("settled_at") @db.Timestamptz(6)

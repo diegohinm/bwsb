@@ -1,5 +1,6 @@
 import { env } from "../../config/env.js";
 import { getRedditDataConfig } from "../../config/redditDataConfig.js";
+import { assertProviderCallsAllowed } from "../../config/serviceRole.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../lib/leaseFence.js";
 import { describeNetworkError } from "../../providers/reddit/httpClient.js";
 
@@ -88,8 +89,9 @@ async function getJson(
   const baseDelay = Math.max(1_000, getRedditDataConfig().arcticShift.requestDelayMs);
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    // syncWsbBanbets is exclusive: once its lease is lost, stop paging.
-    assertJobLeaseHeld();
+    // Worker-only, like every provider call; then: syncWsbBanbets is
+    // exclusive, so once its lease is lost, stop paging.
+    assertProviderCallsAllowed("Arctic Shift");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), env.WSB_BANBET_REQUEST_TIMEOUT_MS);
     try {

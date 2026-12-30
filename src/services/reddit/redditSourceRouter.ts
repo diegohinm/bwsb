@@ -234,6 +234,7 @@ const FREE_GATE: SpendGate = {
   paid: false,
   async reserve() { return null; },
   async settle() { return 0; },
+  async fail() { return 0; },
   async release() {},
   get chargedUsd() { return 0; },
 };
@@ -413,7 +414,7 @@ export function overlapSecondsFor(source: RedditSource): number {
 
 /** One-line, secret-free description of the routing policy. For the boot banner. */
 export function describeRedditRouting(): string {
-  let sources = "[reddit-sources] unavailable";
+  let sources: string;
   try {
     sources = describeRedditSources(getRedditSourcesConfig());
   } catch (err) {
@@ -445,7 +446,9 @@ export function describeRedditRouting(): string {
 //   1. configuration   enabled, credentials, paid switch, Mindcase approval
 //   2. capability      the catalog says it can do this operation AND the
 //                      contract was read (`unverified` is never eligible)
-//   3. budget          paid providers: the shared monthly ledger is not blocked
+//   3. budget          paid providers: the shared monthly ledger is not blocked,
+//                      and a credit-funded provider has a credit (included or
+//                      prepaid) left — the reservation re-checks both atomically
 //   4. circuit         CLOSED serves, HALF_OPEN probes, OPEN waits
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -569,6 +572,12 @@ export async function planStream(
         if (spent && cap > 0 && spent.settledUsd + spent.reservedUsd + spent.commitmentUsd >= cap) {
           blocker = "provider-monthly-cap";
         }
+      }
+      if (!blocker && config.providers[id].creditFunded) {
+        const ledger = options.ledger === undefined ? spendLedger(config) : options.ledger;
+        const credits = ledger ? await ledger.credits(id, now).catch(() => null) : null;
+        if (!credits) blocker = "budget-ledger-unavailable";
+        else if (credits.remaining + credits.includedLeft < 1) blocker = "prepaid-credits-exhausted";
       }
     }
     const row = await readRow(resource.community, resource.stream, options.threadScoped ? "" : resource.threadId, id);

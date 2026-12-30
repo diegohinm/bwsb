@@ -43,8 +43,15 @@ export type ProviderSettings = {
   monthlyCapUsd: number;
   /** Fixed monthly subscription commitment that counts against the budget. */
   monthlyCommitmentUsd: number;
-  /** Prepaid credits on hand, as reported by the operator (0 = unknown/none). */
+  /**
+   * Prepaid credit balance the operator read from the provider's dashboard, and
+   * WHEN (`<P>_PREPAID_CREDITS_AS_OF`). Consumption recorded in the ledger after
+   * that instant is subtracted, so a restart never resets it. 0 = none.
+   */
   prepaidCredits: number;
+  prepaidCreditsAsOf: Date | null;
+  /** Catalog: requests must be covered by credits/included units (no overage). */
+  creditFunded: boolean;
   /** Billable units included in the monthly commitment (subscription plans). */
   includedUnits: number;
   baseUrl: string;
@@ -98,6 +105,14 @@ function bool(source: EnvSource, key: string, fallback: boolean): boolean {
   if (lower === "true" || lower === "1") return true;
   if (lower === "false" || lower === "0") return false;
   throw new RedditSourcesConfigError(`${key} must be true or false (got "${v}").`);
+}
+
+function isoDate(source: EnvSource, key: string): Date | null {
+  const v = raw(source, key);
+  if (v === undefined) return null;
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) throw new RedditSourcesConfigError(`${key} must be an ISO-8601 timestamp (got "${v}").`);
+  return new Date(t);
 }
 
 function num(source: EnvSource, key: string, fallback: number, min: number, max: number): number {
@@ -189,6 +204,8 @@ export function buildRedditSourcesConfig(source: EnvSource): RedditSourcesConfig
       monthlyCapUsd: entry.paid ? num(source, `${p}_MONTHLY_CAP_USD`, globalMax, 0, 100_000) : 0,
       monthlyCommitmentUsd: entry.paid ? num(source, `${p}_MONTHLY_COMMITMENT_USD`, 0, 0, 100_000) : 0,
       prepaidCredits: entry.paid ? num(source, `${p}_PREPAID_CREDITS`, 0, 0, 1e9) : 0,
+      prepaidCreditsAsOf: entry.paid ? isoDate(source, `${p}_PREPAID_CREDITS_AS_OF`) : null,
+      creditFunded: entry.creditFunded === true,
       includedUnits: entry.paid ? num(source, `${p}_INCLUDED_UNITS`, 0, 0, 1e9) : 0,
       baseUrl: (raw(source, `${p}_BASE_URL`) ?? BASE_URLS[entry.id]).replace(/\/+$/, ""),
     };
@@ -242,6 +259,12 @@ export function configurationBlocker(
   if (!p.enabled) return "disabled";
   if (p.paid && id !== "mindcase" && !config.paidProvidersEnabled) return "paid-providers-disabled";
   if (!p.credentialsPresent) return "credentials-missing";
+  // Credit-funded providers need credits the operator has actually bought and
+  // declared (never purchased automatically), anchored to a point in time.
+  if (p.paid && id !== "mindcase" && p.creditFunded) {
+    if (p.prepaidCredits <= 0 && p.includedUnits <= 0) return "no-prepaid-credits";
+    if (p.prepaidCredits > 0 && !p.prepaidCreditsAsOf) return "prepaid-credits-unanchored";
+  }
   return null;
 }
 

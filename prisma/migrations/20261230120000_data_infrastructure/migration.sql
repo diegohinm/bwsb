@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS "reddit_provider_spend" (
     "actual_usd"    DECIMAL(12,6),
     "basis"         TEXT           NOT NULL DEFAULT 'estimated',
     "units"         INTEGER        NOT NULL DEFAULT 0,
+    -- Of "units", how many drew on prepaid credits (the rest: subscription units).
+    "credit_units"  INTEGER        NOT NULL DEFAULT 0,
     "note"          TEXT,
     "created_at"    TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
     "settled_at"    TIMESTAMPTZ(6),
@@ -69,7 +71,8 @@ CREATE TABLE IF NOT EXISTS "reddit_provider_spend" (
     CONSTRAINT "reddit_provider_spend_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "reddit_provider_spend_kind_chk" CHECK ("kind" IN ('reservation','commitment','prepaid_purchase','adjustment')),
     CONSTRAINT "reddit_provider_spend_status_chk" CHECK ("status" IN ('reserved','settled','released')),
-    CONSTRAINT "reddit_provider_spend_period_chk" CHECK ("period" ~ '^[0-9]{4}-[0-9]{2}$')
+    CONSTRAINT "reddit_provider_spend_period_chk" CHECK ("period" ~ '^[0-9]{4}-[0-9]{2}$'),
+    CONSTRAINT "reddit_provider_spend_credit_units_chk" CHECK ("credit_units" >= 0)
 );
 CREATE INDEX IF NOT EXISTS "reddit_provider_spend_period_idx" ON "reddit_provider_spend" ("period", "provider");
 CREATE INDEX IF NOT EXISTS "reddit_provider_spend_status_idx" ON "reddit_provider_spend" ("status", "created_at");
