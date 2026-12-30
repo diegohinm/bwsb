@@ -207,8 +207,12 @@ services:
       # premarket / after-hours / overnight — the code is kept behind this flag.
       - key: ENABLE_EXTENDED_HOURS
         value: "false"
+      # 300 s: each tick buys only the minutes since the last one (coverage),
+      # the live publication edge moves in ~10-minute steps, and the final
+      # close is stored on the first tick after close + delay. Takes effect
+      # only when this file is synced to Render (Blueprint) or set by hand.
       - key: MARKET_DATA_REFRESH_SECONDS
-        value: "60"
+        value: "300"
       - key: MARKET_MOVERS_REFRESH_SECONDS
         value: "60"
       - key: DATABENTO_API_KEY
