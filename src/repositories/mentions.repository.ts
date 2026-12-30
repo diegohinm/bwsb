@@ -32,8 +32,13 @@ export const mentionsRepository = {
     return toDbRows<TickerMention>("TickerMentions", rows);
   },
 
-  /** Mentions joined to the post they came from (the JOIN is an inner one). */
-  async withPostForTicker(ticker: string, limit = 100) {
+  /**
+   * Mentions joined to the post they came from (the JOIN is an inner one),
+   * newest first. `id` breaks ties, because one ingestion pass writes every
+   * mention of a post with the same `created_at`; without it, offset pages
+   * could repeat or skip a row.
+   */
+  async withPostForTicker(ticker: string, { limit = 100, offset = 0 } = {}) {
     const rows = await prisma.tickerMentions.findMany({
       where: { ticker, redditPosts: { subreddit } },
       select: {
@@ -49,7 +54,8 @@ export const mentionsRepository = {
           },
         },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      skip: offset,
       take: limit,
     });
 
