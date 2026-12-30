@@ -51,6 +51,20 @@ const recorder = () => {
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * Wait for a condition instead of a fixed time. A fixed 200 ms window made the
+ * test depend on machine load (under a full parallel suite one tick could take
+ * most of it); the assertions themselves are unchanged. Throws on timeout so a
+ * real regression still fails, with the condition's name.
+ */
+async function until(what: string, condition: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for: ${what}`);
+    await wait(5);
+  }
+}
+
 describe("exclusive jobs across worker instances", () => {
   it("never runs the same job on two instances at once", async () => {
     const leases = new MemoryLeaseStore();
@@ -70,10 +84,14 @@ describe("exclusive jobs across worker instances", () => {
     const oldInstance = startJobLoop({ ...common, leaseOwner: "old-instance" });
     const newInstance = startJobLoop({ ...common, leaseOwner: "new-instance" });
 
-    await wait(200);
+    const skipped = () =>
+      rows.some((r) => r.status === "skipped" && /another worker instance/i.test(r.errorMessage ?? ""));
+    // Both loops must have contended: progress made AND a tick turned away.
+    await until("two runs and one lease-skipped tick", () => runs >= 2 && skipped());
     oldInstance.stop();
     newInstance.stop();
-    await wait(40);
+    // Let any run already in flight finish before judging overlap.
+    await until("in-flight runs to finish", () => active === 0);
 
     assert.equal(maxActive, 1, "two instances ran the job concurrently");
     assert.ok(runs > 1, "the job must still make progress");
@@ -102,11 +120,12 @@ describe("exclusive jobs across worker instances", () => {
       leaseOwner: "this-instance",
     });
 
-    await wait(50);
+    // Absence cannot be awaited; count refused ticks instead of sleeping.
+    await until("three refused ticks", () => leases.acquireCalls >= 3);
     assert.equal(runs, 0, "the job ran without its lease");
 
     await leases.release("syncRedditPosts", "other-instance");
-    await wait(50);
+    await until("a run after the release", () => runs > 0);
     loop.stop();
     assert.ok(runs > 0, "the job must run once the lease is free");
   });
@@ -128,7 +147,7 @@ describe("exclusive jobs across worker instances", () => {
       exclusive: true,
       leaseOwner: "survivor",
     });
-    await wait(30);
+    await until("the takeover run", () => runs >= 1);
     loop.stop();
     assert.equal(runs, 1);
   });
@@ -154,7 +173,7 @@ describe("exclusive jobs across worker instances", () => {
       leases: failingStore,
       exclusive: true,
     });
-    await wait(30);
+    await until("the recorded tick", () => rows.length > 0);
     loop.stop();
 
     assert.equal(runs, 0, "a paid job must not run without proof of exclusivity");
@@ -178,7 +197,7 @@ describe("exclusive jobs across worker instances", () => {
         exclusive: true,
         leaseOwner: "me",
       });
-      await wait(30);
+      await until(`${outcome}: the recorded, released run`, () => rows.length > 0 && leases.releaseCalls > 0);
       loop.stop();
 
       assert.equal(leases.releaseCalls, 1, `${outcome}: lease not released`);
@@ -202,7 +221,7 @@ describe("exclusive jobs across worker instances", () => {
       exclusive: true,
       leaseOwner: "me",
     });
-    await wait(1_300);
+    await until("the long run to finish", () => rows.length > 0 && leases.releaseCalls > 0);
     loop.stop();
     assert.ok(leases.renewCalls >= 1, "a long run must keep its lease alive");
     assert.equal(leases.releaseCalls, 1);
@@ -226,9 +245,9 @@ describe("exclusive jobs across worker instances", () => {
     // A long provider-calling run that, like the real per-community loops,
     // catches failures and carries on. `assertJobLeaseHeld` is what every
     // provider request and every Prisma query does first.
-    const providerLoop = (owner: string, durationMs: number) => async () => {
+    const providerLoop = (owner: string, durationMs: number, done?: () => boolean) => async () => {
       const end = Date.now() + durationMs;
-      while (Date.now() < end) {
+      while (Date.now() < end && !done?.()) {
         try {
           assertJobLeaseHeld();
           calls.push({ owner, at: Date.now() });
@@ -247,7 +266,7 @@ describe("exclusive jobs across worker instances", () => {
       leaseOwner: "old-instance",
       run: providerLoop("old-instance", 1_500),
     });
-    await wait(300);
+    await until("the old instance's first provider call", () => calls.some((c) => c.owner === "old-instance"));
 
     // The old instance's lease lapses (as if it had stalled) and the new
     // instance takes the job over.
@@ -257,10 +276,15 @@ describe("exclusive jobs across worker instances", () => {
       ...common,
       record: newRows.record,
       leaseOwner: "new-instance",
-      run: providerLoop("new-instance", 1_000),
+      // Runs until it has called the provider AFTER the old instance learned of
+      // its loss (its first refused renewal, ~1 s in): a fixed duration made
+      // this depend on how early the takeover happened. Capped at 10 s.
+      run: providerLoop("new-instance", 10_000, () =>
+        lossDetectedAt !== undefined && calls.some((c) => c.owner === "new-instance" && c.at > lossDetectedAt!),
+      ),
     });
 
-    await wait(1_500);
+    await until("both runs recorded", () => rows.length > 0 && newRows.rows.length > 0, 15_000);
     oldInstance.stop();
     newInstance.stop();
 
@@ -312,8 +336,9 @@ describe("exclusive jobs across worker instances", () => {
       leaseOwner: "me",
     });
 
-    // Past the earliest expiry, so an unfenced run would show calls beyond it.
-    await wait(2_300);
+    // Until the run has ended and been recorded: after that no call can follow,
+    // so every call an unfenced run made past the expiry is already in `calls`.
+    await until("the fenced run to be recorded", () => rows.length > 0 && leases.releaseCalls > 0, 15_000);
     loop.stop();
 
     assert.ok(leases.renewCalls >= 1, "renewal was attempted");
@@ -331,16 +356,19 @@ describe("exclusive jobs across worker instances", () => {
 
   it("leaves non-exclusive jobs free of any lease traffic", async () => {
     const leases = new MemoryLeaseStore();
-    const { record } = recorder();
+    const { rows, record } = recorder();
+    let runs = 0;
     const loop = startJobLoop({
       name: "refreshMarketPulse",
       intervalSeconds: 60,
       initialDelayMs: 0,
-      run: async () => {},
+      run: async () => {
+        runs += 1;
+      },
       record,
       leases,
     });
-    await wait(30);
+    await until("the run to be recorded", () => runs > 0 && rows.length > 0);
     loop.stop();
     assert.equal(leases.acquireCalls, 0);
   });
