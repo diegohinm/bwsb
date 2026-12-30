@@ -20,6 +20,8 @@ import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
  *     banbet points at (command, bot reply, outcome, bot record source, thread)
  *     and every message from the banbet bot itself. Leaderboards, resolution
  *     and evidence depend on them.
+ *   - PREDICTION EVIDENCE IS KEPT: a ticker's 1-minute bars stay from the
+ *     entry time of its earliest still-active bet (OPEN_BET_EVIDENCE).
  *   - Ticker link rows go with their content (FK ON DELETE CASCADE). Derived
  *     snapshots and aggregates are NOT recomputed or deleted: windows older
  *     than the retention period simply stop having raw rows behind them.
@@ -27,6 +29,21 @@ import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
 
 /** Extra life of missing/partial coverage rows beyond the Reddit cutoff. */
 export const COVERAGE_GAP_DAYS = 365;
+
+/**
+ * A minute bar an OPEN prediction may still be resolved against. The resolver
+ * (arena/betResolution.service) reads the finest bars in the bet's whole window,
+ * from entry to expiry, and calls a bet lost when none of them touched the
+ * target. Deleting the old minutes of a bet that runs longer than the retention
+ * period would leave only its recent minutes, and a touch in the deleted part
+ * would turn a win into a loss. So minutes of a ticker are kept from the entry
+ * time of its earliest still-active bet; resolution releases them.
+ */
+const OPEN_BET_EVIDENCE = Prisma.sql`EXISTS (
+  SELECT 1 FROM yolo_bets y
+   WHERE y.status = 'active'
+     AND upper(y.ticker) = x.ticker
+     AND x."timestamp" >= y.entry_timestamp)`;
 
 export type RetentionTableReport = {
   table: string;
@@ -150,11 +167,21 @@ async function marketTable(params: {
         ? // Gap records (missing/partial) outlive raw content: they are what
           // recovery planning and freshness audits need. Kept COVERAGE_GAP_DAYS.
           Prisma.sql`x.end_at < ${params.cutoff} AND (x.status = 'complete' OR x.end_at < ${new Date(params.cutoff.getTime() - COVERAGE_GAP_DAYS * 86_400_000)})`
-        : Prisma.sql`x."interval" = '1m' AND x."timestamp" < ${params.cutoff}`;
+        : Prisma.sql`x."interval" = '1m' AND x."timestamp" < ${params.cutoff} AND NOT ${OPEN_BET_EVIDENCE}`;
   const key = params.table === "market_candles" ? Prisma.raw("ctid") : Prisma.raw("id");
   const t = Prisma.raw(params.table);
   const [counts] = await prisma.$queryRaw<{ n: number }[]>(Prisma.sql`SELECT count(*)::int AS n FROM ${t} x WHERE ${where}`);
   const eligibleRows = Number(counts?.n ?? 0);
+  const preservedRows =
+    params.table === "market_candles"
+      ? Number(
+          (
+            await prisma.$queryRaw<{ n: number }[]>(Prisma.sql`
+              SELECT count(*)::int AS n FROM market_candles x
+               WHERE x."interval" = '1m' AND x."timestamp" < ${params.cutoff} AND ${OPEN_BET_EVIDENCE}`)
+          )[0]?.n ?? 0,
+        )
+      : 0;
   const width = await avgRowBytes(params.table).catch(() => null);
   let deleted = 0;
   let batches = 0;
@@ -171,7 +198,7 @@ async function marketTable(params: {
     table: params.table,
     cutoff: params.cutoff.toISOString(),
     eligibleRows,
-    preservedRows: 0,
+    preservedRows,
     deletedRows: deleted,
     estimatedBytes: width !== null ? Math.round(width * eligibleRows) : null,
     batches,

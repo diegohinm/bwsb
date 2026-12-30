@@ -230,3 +230,46 @@ test("retention: dry run counts only; enabled run deletes in batches and keeps c
   assert.ok(await latestCompleteCoverageEnd("wallstreetbets", "COMMENTS"), "recent coverage is kept");
   assert.equal(real.marketDryRun, true, "market retention stays a dry run unless separately enabled");
 });
+
+test("market retention keeps the minute bars an open prediction can still be resolved against", async () => {
+  const day = 86_400_000;
+  const now = Date.now();
+  const userId = "c1000000-0000-4000-8000-00000000fe01";
+  const entry = new Date(now - 45 * day); // a 60-day call opened 45 days ago
+  const minute = (ticker: string, at: Date, interval = "1m") => ({
+    ticker, interval, timestamp: at, open: 10, high: 11, low: 9, close: 10, volume: 100, provider: "databento",
+  });
+  const before = (await runDataRetention()).tables.find((t) => t.table === "market_candles")!;
+
+  await prisma.appUsers.create({
+    data: { id: userId, email: "retention_bets@example.invalid", emailNormalized: "retention_bets@example.invalid", displayName: "retention_bets" },
+  });
+  await prisma.yoloBets.createMany({
+    data: [
+      { userId, ticker: "reta", direction: "up", entryPrice: 10, entryTimestamp: entry, targetPrice: 12, expiresAt: new Date(now + 15 * day) },
+      { userId, ticker: "RETC", direction: "up", entryPrice: 10, entryTimestamp: entry, targetPrice: 12, expiresAt: new Date(now - 35 * day), status: "won", resolvedAt: new Date(now - 40 * day) },
+    ],
+  });
+  await prisma.marketCandle.createMany({
+    data: [
+      minute("RETA", new Date(entry.getTime() - 3_600_000)), // before the entry: nothing depends on it
+      minute("RETA", new Date(entry.getTime() + 3_600_000)), // inside the open window
+      minute("RETA", new Date(entry.getTime() + 2 * day)), // inside the open window
+      minute("RETB", new Date(now - 40 * day)), // no bet on this ticker
+      minute("RETC", new Date(now - 38 * day)), // its bet is already resolved
+      minute("RETB", new Date(now - 40 * day), "1d"), // daily bars are never eligible
+    ],
+  });
+
+  try {
+    const after = (await runDataRetention()).tables.find((t) => t.table === "market_candles")!;
+    assert.equal(after.eligibleRows - before.eligibleRows, 3, "pre-entry, no-bet and resolved-bet minutes only");
+    assert.equal(after.preservedRows - before.preservedRows, 2, "the open call's window keeps its minutes");
+    assert.equal(after.deletedRows, 0, "market retention stays a dry run");
+    assert.equal(await prisma.marketCandle.count({ where: { ticker: { in: ["RETA", "RETB", "RETC"] } } }), 6);
+  } finally {
+    await prisma.marketCandle.deleteMany({ where: { ticker: { in: ["RETA", "RETB", "RETC"] } } });
+    await prisma.yoloBets.deleteMany({ where: { userId } });
+    await prisma.appUsers.deleteMany({ where: { email: "retention_bets@example.invalid" } });
+  }
+});
