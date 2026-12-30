@@ -8,7 +8,10 @@ import { prisma } from "../../../lib/prisma.js";
 import { currentSession, regularBarCutoff, round2 } from "../marketData.util.js";
 import {
   acquireCoverage,
+  aggregateMinuteBars,
+  MINUTE_DERIVED_INTERVALS,
   prismaCoverageStore,
+  storageInterval,
   type AcquisitionResult,
   type CoverageKey,
   type FetchedBar,
@@ -321,11 +324,13 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
     const symbol = params.symbol.toUpperCase();
     await this.acquireCandles(params);
-    const stored = await this.coverage.bars(params.timeframe, [symbol], {
+    const stored = await this.coverage.bars(storageInterval(params.timeframe), [symbol], {
       start: Date.parse(params.from),
       end: Date.parse(params.to),
     });
-    return (stored.get(symbol) ?? []).map((b) => ({
+    const minutes = MINUTE_DERIVED_INTERVALS[params.timeframe];
+    const bars = stored.get(symbol) ?? [];
+    return (minutes ? aggregateMinuteBars(bars, minutes) : bars).map((b) => ({
       symbol,
       provider: "databento",
       source: "databento",
@@ -364,7 +369,9 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     if (Number.isNaN(span.start) || Number.isNaN(span.end)) throw new Error("invalid candle range");
     return acquireCoverage({
       store: this.coverage,
-      key: this.coverageKey(dataset, schema, params.timeframe),
+      // 5m/15m buy and store MINUTES, under the 1m key the quote path and 1m
+      // charts already fill: one purchase per minute, whoever asks first.
+      key: this.coverageKey(dataset, schema, storageInterval(params.timeframe)),
       symbols: [params.symbol.toUpperCase()],
       span,
       publishedThrough: new Date(published),
@@ -920,7 +927,7 @@ export function databentoCandleCoverageKey(tf: CandleTimeframe): CoverageKey {
     provider: "databento",
     dataset: DATABENTO_CONFIG.equitiesDataset,
     schema: ohlcvSchema(tf),
-    interval: tf,
+    interval: storageInterval(tf),
   };
 }
 
@@ -929,7 +936,7 @@ function ohlcvSchema(tf: CandleTimeframe): string {
     case "1m":
       return "ohlcv-1m";
     case "5m":
-      return "ohlcv-1m"; // aggregate client-side; 5m schema is account-dependent
+      return "ohlcv-1m"; // rolled up from stored minutes (aggregateMinuteBars)
     case "15m":
       return "ohlcv-1m";
     case "1h":

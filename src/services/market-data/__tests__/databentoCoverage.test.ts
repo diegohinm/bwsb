@@ -8,6 +8,7 @@ import {
   __resetDatabentoCachesForTests,
 } from "../providers/databentoMarketData.provider.js";
 import {
+  aggregateMinuteBars,
   eligibleSpan,
   memoryCoverageStore,
   mergeSpans,
@@ -258,6 +259,56 @@ describe("Databento acquisition is coverage-based and persistent", () => {
     assert.equal(paid.length, 2);
     await provider.acquireCandles({ symbol: "SPY", timeframe: "1m", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" });
     assert.equal(paid.length, 2);
+  });
+});
+
+describe("one purchase per minute, whichever interval asks", () => {
+  it("rolls minutes up into aligned bars: first open, last close, extremes, summed volume", () => {
+    const at = (iso: string, o: number, h: number, l: number, c: number, v: number | null) =>
+      ({ timestamp: new Date(iso), open: o, high: h, low: l, close: c, volume: v });
+    const out = aggregateMinuteBars([
+      at("2026-12-22T14:30:00Z", 10, 11, 9, 10.5, 100),
+      at("2026-12-22T14:31:00Z", 10.5, 12, 10, 11, 50),
+      // 14:32 and 14:33 had no trades: no bar, and no invented one.
+      at("2026-12-22T14:34:00Z", 11, 11.2, 8.5, 9, null),
+      at("2026-12-22T14:35:00Z", 9, 9.5, 9, 9.2, 10),
+    ], 5);
+    assert.equal(out.length, 2);
+    assert.deepEqual(out[0], { timestamp: new Date("2026-12-22T14:30:00Z"), open: 10, high: 12, low: 8.5, close: 9, volume: 150 });
+    assert.equal(out[1]!.timestamp.toISOString(), "2026-12-22T14:35:00.000Z");
+    // 09:30 ET opens a 15-minute bucket in EST (14:30Z) and in EDT (13:30Z).
+    assert.equal(aggregateMinuteBars([at("2026-07-15T13:30:00Z", 1, 1, 1, 1, 1)], 15)[0]!.timestamp.toISOString(), "2026-07-15T13:30:00.000Z");
+  });
+
+  it("5m and 15m charts reuse the minutes a 1m chart or the quote path bought", async () => {
+    const store = memoryCoverageStore();
+    const provider = new DatabentoMarketDataProvider(store);
+    const range = { symbol: "SPY", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" };
+    await provider.acquireCandles({ ...range, timeframe: "1m" });
+    assert.equal(paid.length, 1);
+    assert.equal((await provider.acquireCandles({ ...range, timeframe: "5m" })).requests, 0);
+    assert.equal((await provider.acquireCandles({ ...range, timeframe: "15m" })).requests, 0);
+    assert.equal(paid.length, 1, "identical minutes were bought again for another interval label");
+
+    const five = await provider.getCandles({ ...range, timeframe: "5m" });
+    assert.equal(paid.length, 1);
+    assert.equal(five.length, 78); // 390 regular minutes / 5
+    assert.equal(five[0]!.timestamp, "2026-12-22T14:30:00.000Z");
+    assert.equal(five[0]!.open, closeAt("SPY", Date.parse("2026-12-22T14:30:00Z")));
+    assert.equal(five[0]!.close, closeAt("SPY", Date.parse("2026-12-22T14:34:00Z")));
+    assert.equal(five[0]!.volume, 500);
+    assert.equal((await provider.getCandles({ ...range, timeframe: "15m" })).length, 26);
+  });
+
+  it("and the other way round: a 15m chart buys minutes a later 1m chart does not buy again", async () => {
+    const store = memoryCoverageStore();
+    const provider = new DatabentoMarketDataProvider(store);
+    const range = { symbol: "NVDA", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" };
+    await provider.acquireCandles({ ...range, timeframe: "15m" });
+    assert.equal(paid.length, 1);
+    assert.equal(paid[0]!.schema, "ohlcv-1m");
+    assert.equal((await provider.acquireCandles({ ...range, timeframe: "1m" })).requests, 0);
+    assert.equal(paid.length, 1);
   });
 });
 

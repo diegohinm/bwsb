@@ -82,6 +82,62 @@ export const SCHEMA_BAR_MS: Readonly<Record<string, number>> = {
   "ohlcv-1d": 86_400_000,
 };
 
+/**
+ * Intervals served from the stored 1-MINUTE bars rather than bought on their
+ * own: minutes per output bar. A 5m or 15m chart, a 1m chart and the delayed
+ * quote all read the same minutes, so they share one coverage key and one
+ * purchase (before this, each label bought the identical 1-minute bars again).
+ */
+export const MINUTE_DERIVED_INTERVALS: Readonly<Partial<Record<CandleTimeframe, number>>> = { "5m": 5, "15m": 15 };
+
+/** The interval whose bars and coverage back `interval`. */
+export function storageInterval(interval: CandleTimeframe): CandleTimeframe {
+  return MINUTE_DERIVED_INTERVALS[interval] ? "1m" : interval;
+}
+
+type OhlcvBar = {
+  timestamp: Date;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  volume: number | null;
+};
+
+/**
+ * Ascending 1-minute bars rolled up into `minutes`-wide bars, aligned to UTC
+ * multiples of the width (09:30 ET is a multiple of 5 and of 15 minutes in EST
+ * and EDT alike). Open is the first minute's, close the last's, high and low
+ * the extremes, volume the sum. A bucket holds the minutes that traded: a
+ * minute with no trades has no bar, exactly as the provider's own roll-up.
+ * Every other field is the first minute's.
+ */
+export function aggregateMinuteBars<T extends OhlcvBar>(bars: readonly T[], minutes: number): T[] {
+  const width = minutes * 60_000;
+  const out: T[] = [];
+  let bucket: number | null = null;
+  let acc: T | null = null;
+  const values = (xs: (number | null)[]) => xs.filter((x): x is number => x !== null && Number.isFinite(x));
+  for (const bar of bars) {
+    const start = Math.floor(bar.timestamp.getTime() / width) * width;
+    if (acc && start === bucket) {
+      const highs = values([acc.high, bar.high]);
+      const lows = values([acc.low, bar.low]);
+      acc.high = highs.length ? Math.max(...highs) : null;
+      acc.low = lows.length ? Math.min(...lows) : null;
+      if (bar.close !== null) acc.close = bar.close;
+      if (acc.open === null) acc.open = bar.open;
+      acc.volume = acc.volume === null ? bar.volume : bar.volume === null ? acc.volume : acc.volume + bar.volume;
+      continue;
+    }
+    if (acc) out.push(acc);
+    bucket = start;
+    acc = { ...bar, timestamp: new Date(start) };
+  }
+  if (acc) out.push(acc);
+  return out;
+}
+
 // ── interval arithmetic (pure) ───────────────────────────────────────────────
 
 /** Sorted, with overlapping and touching spans merged. Empty spans dropped. */

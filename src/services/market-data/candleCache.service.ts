@@ -5,7 +5,15 @@ import { prisma } from "../../lib/prisma.js";
 import { num } from "../../lib/numeric.js";
 import { increment } from "../../lib/metrics.js";
 import type { CandleTimeframe, MarketCandle } from "./marketData.types.js";
-import { eligibleSpan, prismaCoverageStore, SCHEMA_BAR_MS, subtractSpans } from "./marketCoverage.js";
+import {
+  aggregateMinuteBars,
+  eligibleSpan,
+  MINUTE_DERIVED_INTERVALS,
+  prismaCoverageStore,
+  SCHEMA_BAR_MS,
+  storageInterval,
+  subtractSpans,
+} from "./marketCoverage.js";
 import { databentoCandleCoverageKey } from "./providers/databentoMarketData.provider.js";
 
 /**
@@ -35,24 +43,35 @@ export type StoredCandle = {
 
 export type CandleRange = { from: Date; to: Date };
 
+/**
+ * The interval label whose rows hold `interval`'s data. With Databento, 5m and
+ * 15m are rolled up from the stored minutes (one purchase per minute, shared
+ * with the quote path and 1m charts). Other providers store each interval as
+ * they return it.
+ */
+function backingInterval(interval: CandleTimeframe): CandleTimeframe {
+  return env.MARKET_DATA_PROVIDER === "databento" ? storageInterval(interval) : interval;
+}
+
 /** Stored bars for a symbol and interval, oldest first. */
 export async function readCachedCandles(
   ticker: string,
   interval: CandleTimeframe,
   range: CandleRange,
 ): Promise<StoredCandle[]> {
+  const backing = backingInterval(interval);
   const rows = await prisma.marketCandle.findMany({
     where: {
       ticker: ticker.toUpperCase(),
-      interval,
+      interval: backing,
       timestamp: { gte: range.from, lte: range.to },
     },
     orderBy: { timestamp: "asc" },
   });
 
-  return rows.map((r) => ({
+  const stored = rows.map((r) => ({
     ticker: r.ticker,
-    interval: r.interval as CandleTimeframe,
+    interval,
     timestamp: r.timestamp,
     open: num(r.open),
     high: num(r.high),
@@ -61,6 +80,8 @@ export async function readCachedCandles(
     volume: num(r.volume),
     provider: r.provider,
   }));
+  const minutes = backing !== interval ? MINUTE_DERIVED_INTERVALS[interval] : undefined;
+  return minutes ? aggregateMinuteBars(stored, minutes) : stored;
 }
 
 /**
@@ -148,7 +169,7 @@ async function edgeGaps(
   const bounds = await prisma.marketCandle.aggregate({
     where: {
       ticker: ticker.toUpperCase(),
-      interval,
+      interval: backingInterval(interval),
       timestamp: { gte: range.from, lte: range.to },
     },
     _min: { timestamp: true },

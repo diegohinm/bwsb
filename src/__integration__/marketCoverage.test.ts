@@ -10,7 +10,7 @@ import {
   __resetDatabentoCachesForTests,
 } from "../services/market-data/providers/databentoMarketData.provider.js";
 import { acquisitionLockName, invalidateCoverage, prismaCoverageStore } from "../services/market-data/marketCoverage.js";
-import { missingCandleRanges } from "../services/market-data/candleCache.service.js";
+import { missingCandleRanges, readCachedCandles } from "../services/market-data/candleCache.service.js";
 
 /**
  * Persistent coverage against real PostgreSQL: what the in-memory unit tests
@@ -137,6 +137,30 @@ describe("market_data_coverage (PostgreSQL)", () => {
     assert.deepEqual(gaps.map((g) => [g.from.toISOString(), g.to.toISOString()]), [
       ["2026-12-22T18:00:00.000Z", "2026-12-23T05:00:00.000Z"],
     ]);
+  });
+
+  test("5m and 15m charts are served from the stored minutes: no gap, no second purchase", async () => {
+    const provider = new DatabentoMarketDataProvider();
+    await provider.acquireCandles({ symbol: "SPY", timeframe: "1m", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" });
+    assert.equal(paid.length, 1);
+    const range = { from: new Date("2026-12-22T14:30:00Z"), to: new Date("2026-12-22T20:59:00Z") };
+    // The API side: no gap to queue for either derived interval...
+    assert.deepEqual(await missingCandleRanges("SPY", "5m", range), []);
+    assert.deepEqual(await missingCandleRanges("SPY", "15m", range), []);
+    // ...and the bars it reads are the minutes rolled up, labelled as asked.
+    const five = await readCachedCandles("SPY", "5m", range);
+    const minutes = await readCachedCandles("SPY", "1m", range);
+    assert.equal(minutes.length, 390);
+    assert.equal(five.length, 78);
+    assert.equal(five[0]!.interval, "5m");
+    assert.equal(five[0]!.open, minutes[0]!.open);
+    assert.equal(five[0]!.close, minutes[4]!.close);
+    assert.equal(five[0]!.volume, minutes.slice(0, 5).reduce((sum, m) => sum + (m.volume ?? 0), 0));
+    // The worker asked for the derived intervals too: nothing new was bought.
+    await provider.acquireCandles({ symbol: "SPY", timeframe: "5m", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" });
+    await provider.acquireCandles({ symbol: "SPY", timeframe: "15m", from: "2026-12-22T14:30:00Z", to: "2026-12-22T21:00:00Z" });
+    assert.equal(paid.length, 1);
+    assert.equal(await prisma.marketCandle.count({ where: { ticker: "SPY", interval: { in: ["5m", "15m"] } } }), 0);
   });
 
   test("an operator correction invalidates coverage so it is re-bought once", async () => {
