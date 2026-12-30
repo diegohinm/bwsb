@@ -1,9 +1,12 @@
 import { Prisma } from "@prisma/client";
 
+import { env } from "../../config/env.js";
 import { prisma } from "../../lib/prisma.js";
 import { num } from "../../lib/numeric.js";
 import { increment } from "../../lib/metrics.js";
 import type { CandleTimeframe, MarketCandle } from "./marketData.types.js";
+import { eligibleSpan, prismaCoverageStore, SCHEMA_BAR_MS, subtractSpans } from "./marketCoverage.js";
+import { databentoCandleCoverageKey } from "./providers/databentoMarketData.provider.js";
 
 /**
  * HISTORICAL BARS, BOUGHT ONCE.
@@ -93,6 +96,55 @@ export async function missingCandleRanges(
   interval: CandleTimeframe,
   range: CandleRange,
 ): Promise<CandleRange[]> {
+  if (env.MARKET_DATA_PROVIDER === "databento") {
+    const fromCoverage = await coverageGaps(ticker, interval, range);
+    if (fromCoverage) return fromCoverage;
+  }
+  return edgeGaps(ticker, interval, range);
+}
+
+/**
+ * Gaps from `market_data_coverage`, the rows the worker writes when it buys
+ * bars: the requested range, clamped to the newest publication end any
+ * acquisition has recorded (data past it cannot exist yet), minus the covered
+ * and verified-empty intervals. A range the provider answered with no bars is
+ * therefore NOT a gap, and is not queued again on every chart view. Null when
+ * nothing has been recorded yet for this dataset/schema (the edges rule
+ * applies until then).
+ */
+async function coverageGaps(
+  ticker: string,
+  interval: CandleTimeframe,
+  range: CandleRange,
+): Promise<CandleRange[] | null> {
+  const key = databentoCandleCoverageKey(interval);
+  const newest = await prisma.marketDataCoverage.aggregate({
+    _max: { publishedThrough: true },
+    where: { provider: key.provider, dataset: key.dataset, dataSchema: key.schema },
+  });
+  const published = newest._max.publishedThrough;
+  if (!published) return null;
+  const barMs = SCHEMA_BAR_MS[key.schema] ?? 60_000;
+  // Inclusive `to` on the read side; the bar starting at `to` is part of it.
+  const span = eligibleSpan(
+    { start: range.from.getTime(), end: range.to.getTime() + barMs },
+    published.getTime(),
+    barMs,
+  );
+  if (!span) return [];
+  const symbol = ticker.toUpperCase();
+  const covered = await prismaCoverageStore.coveredSpans(key, [symbol], span);
+  return subtractSpans(span, covered.get(symbol) ?? []).map((g) => ({
+    from: new Date(g.start),
+    to: new Date(g.end),
+  }));
+}
+
+async function edgeGaps(
+  ticker: string,
+  interval: CandleTimeframe,
+  range: CandleRange,
+): Promise<CandleRange[]> {
   const bounds = await prisma.marketCandle.aggregate({
     where: {
       ticker: ticker.toUpperCase(),
@@ -158,7 +210,11 @@ export type CandleUpsert = {
  * values. Refusing the overwrite would freeze a partial bar into the cache
  * permanently.
  */
-export async function saveCandles(rows: CandleUpsert[]): Promise<number> {
+export async function saveCandles(
+  rows: CandleUpsert[],
+  // A transaction client, so bars and the coverage they prove commit together.
+  client: Pick<Prisma.TransactionClient, "$executeRaw"> = prisma,
+): Promise<number> {
   if (rows.length === 0) return 0;
 
   // Deduplicated in memory: a multi-row INSERT may not name the same key twice,
@@ -173,7 +229,7 @@ export async function saveCandles(rows: CandleUpsert[]): Promise<number> {
                        ${r.open}, ${r.high}, ${r.low}, ${r.close}, ${r.volume}, ${r.provider})`,
   );
 
-  return prisma.$executeRaw(Prisma.sql`
+  return client.$executeRaw(Prisma.sql`
     INSERT INTO market_candles
       (ticker, interval, "timestamp", open, high, low, close, volume, provider)
     VALUES ${Prisma.join(values, ", ")}

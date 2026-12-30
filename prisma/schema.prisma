@@ -2386,6 +2386,32 @@ model MarketDataJob {
 ///
 /// The primary key is what makes filling idempotent: the worker can re-request
 /// an overlapping range and overwrite the same rows.
+/// MARKET DATA COVERAGE — which provider intervals have been bought AND stored.
+/// [range_start, range_end) per provider/dataset/schema/interval and canonical
+/// symbol. `covered`: bars returned and persisted; `empty`: the provider
+/// answered with none for a published interval (verified empty);
+/// `invalidated`: marked for re-acquisition after a provider correction. No
+/// row = unverified. See services/market-data/marketCoverage.ts.
+model MarketDataCoverage {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider          String
+  dataset           String
+  dataSchema        String    @map("schema")
+  interval          String
+  symbol            String
+  rangeStart        DateTime  @map("range_start") @db.Timestamptz(6)
+  rangeEnd          DateTime  @map("range_end") @db.Timestamptz(6)
+  status            String
+  records           Int       @default(0)
+  publishedThrough  DateTime? @map("published_through") @db.Timestamptz(6)
+  fetchedAt         DateTime  @default(now()) @map("fetched_at") @db.Timestamptz(6)
+  invalidatedAt     DateTime? @map("invalidated_at") @db.Timestamptz(6)
+  invalidatedReason String?   @map("invalidated_reason")
+
+  @@index([provider, dataset, dataSchema, interval, symbol, rangeEnd], map: "market_data_coverage_lookup_idx")
+  @@map("market_data_coverage")
+}
+
 model MarketCandle {
   ticker    String
   /// 1m | 5m | 15m | 1h | 1d — the provider's bar width, stored as written.

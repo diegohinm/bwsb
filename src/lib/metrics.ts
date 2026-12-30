@@ -76,6 +76,7 @@ export type MetricName =
   | "market_cache_stale_served"
   | "market_candle_cache_hits"
   | "market_candle_cache_misses"
+  | "market_candle_provider_requests"
   // ── Market queue ─────────────────────────────────────────────────────────
   | "market_jobs_enqueued"
   | "market_jobs_deduplicated"

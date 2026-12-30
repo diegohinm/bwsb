@@ -12,6 +12,8 @@ import {
   liveIngestionEnabled,
 } from "../../services/market-data/marketData.service.js";
 import { saveCandles, toCandleUpsert } from "../../services/market-data/candleCache.service.js";
+import { getMarketDataProvider } from "../../services/market-data/marketDataProvider.factory.js";
+import { DatabentoMarketDataProvider } from "../../services/market-data/providers/databentoMarketData.provider.js";
 import { marketSyncGate } from "../../services/market/marketSyncGate.js";
 import {
   claimMarketDataJobs,
@@ -203,6 +205,25 @@ async function runCandleJobs(jobs: MarketDataJobRow[]): Promise<BatchOutcome> {
 
     const started = Date.now();
     try {
+      // Databento: coverage-based acquisition persists the bars itself and
+      // THROWS on a provider or storage failure, so the job is retried with
+      // backoff instead of completing on substituted mock bars (which is how
+      // 5,380 CANDLES jobs in 7 days were "done" with nothing stored).
+      const provider = getMarketDataProvider();
+      if (provider instanceof DatabentoMarketDataProvider) {
+        const acquired = await provider.acquireCandles({
+          symbol: job.ticker,
+          timeframe: params.interval,
+          from: params.from,
+          to: params.to,
+          session: "all",
+        });
+        observeDuration("databento_candle_request_ms", Date.now() - started);
+        increment("market_candle_provider_requests", acquired.requests);
+        done.push(job.id);
+        continue;
+      }
+
       const candles = await getCandles({
         symbol: job.ticker,
         timeframe: params.interval,

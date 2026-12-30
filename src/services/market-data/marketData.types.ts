@@ -119,12 +119,29 @@ export interface DelayedBarsResult {
    */
   availableEnd?: string | null;
   /**
-   * Symbols answered from an earlier PAID request for the same window end,
-   * without asking the provider again (bars, or a known "no bar"). When it
-   * equals the symbols asked, no paid request was made and `recordsFetched`
-   * is 0. Absent for providers that do not remember.
+   * Symbols answered entirely from stored coverage (bars, or a verified "no
+   * bar"), without a paid request. When it equals the symbols asked, no paid
+   * request was made and `recordsFetched` is 0. Absent for providers that do
+   * not track coverage.
    */
   symbolsFromMemory?: number;
+  /** Paid provider requests this call made. Absent when not tracked. */
+  providerRequests?: number;
+  /**
+   * Previous REGULAR session's close per symbol, on the same basis as the
+   * quote (see `closeBasis`). Absent when the provider does not compute it.
+   */
+  previousCloseBySymbol?: Map<string, number>;
+  /**
+   * What `close` means. `last_regular_1m_bar`: the close of the last one-minute
+   * bar that STARTS before the session close (15:59 ET on a normal day, 12:59
+   * on an early close), i.e. the last trade received before the closing bell.
+   * It is not the official closing-auction price, which prints at or after the
+   * bell and falls in the next bar.
+   */
+  closeBasis?: "last_regular_1m_bar";
+  /** Symbols whose latest bar's session is fully published and covered. */
+  sessionFinalSymbols?: number;
 }
 
 export interface MarketCandle {

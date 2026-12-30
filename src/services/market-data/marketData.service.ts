@@ -273,8 +273,14 @@ export interface DelayedQuoteIngestion {
   delayMinutes: number;
   /** How far the provider's historical data reaches, when known. */
   availableEnd: string | null;
-  /** Symbols served from an earlier paid request for the same window end. */
+  /** Symbols served entirely from stored coverage, with no paid request. */
   symbolsFromMemory: number;
+  /** Paid provider requests made, when the provider tracks them. */
+  providerRequests: number | null;
+  /** What a stored close means; see DelayedBarsResult.closeBasis. */
+  closeBasis: string | null;
+  /** Symbols whose session is fully published and covered. */
+  sessionFinalSymbols: number | null;
   /**
    * Bars discarded because they printed outside 09:30–16:00 ET while
    * ENABLE_EXTENDED_HOURS was off. Always 0 when the flag is on.
@@ -312,10 +318,16 @@ export async function getDelayedQuotesForIngestion(
   countProviderRequest(symbols.length);
   const bars = await provider.getDelayedBars({ symbols, cutoffIso: cutoff });
 
-  // Previous daily close → change / changePct. Best-effort: a failure here must
-  // not cost us the quotes themselves.
-  let previousCloses = new Map<string, number>();
-  if (bars.latestBySymbol.size > 0 && typeof provider.getPreviousDailyCloses === "function") {
+  // Previous close → change / changePct. A provider that computes it on the
+  // quote's own basis (Databento: the previous regular session's last 1m bar)
+  // returns it with the bars; otherwise the provider's daily closes are asked.
+  // Best-effort: a failure here must not cost us the quotes themselves.
+  let previousCloses = bars.previousCloseBySymbol ?? new Map<string, number>();
+  if (
+    !bars.previousCloseBySymbol &&
+    bars.latestBySymbol.size > 0 &&
+    typeof provider.getPreviousDailyCloses === "function"
+  ) {
     try {
       countProviderRequest(bars.latestBySymbol.size);
       previousCloses = await provider.getPreviousDailyCloses([...bars.latestBySymbol.keys()], cutoff);
@@ -396,6 +408,9 @@ export async function getDelayedQuotesForIngestion(
     delayMinutes,
     availableEnd: bars.availableEnd ?? null,
     symbolsFromMemory: bars.symbolsFromMemory ?? 0,
+    providerRequests: bars.providerRequests ?? null,
+    closeBasis: bars.closeBasis ?? null,
+    sessionFinalSymbols: bars.sessionFinalSymbols ?? null,
     extendedHoursBarsDropped,
     barAgeMinutes:
       newestBarMs === null ? null : Math.max(0, Math.round((nowMs - newestBarMs) / 60_000)),
