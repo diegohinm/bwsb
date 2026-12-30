@@ -9,6 +9,7 @@
     "arena:tickers:refresh": "tsx src/jobs/refreshArenaTickerPerformance.job.ts",
     "arena:users:refresh": "tsx src/jobs/recalculateArenaUserPerformance.job.ts",
     "backfill:reddit": "tsx src/scripts/backfillRedditAnalytics.ts",
+    "reddit:recover": "tsx src/scripts/recoverRedditHistory.ts",
     "build": "npm run version:generate && tsc",
     "calendar:earnings:refresh": "tsx src/jobs/refreshEarningsCalendar.job.ts",
     "db:backfill-avatars": "tsx src/scripts/backfillAvatars.ts",

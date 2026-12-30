@@ -3,6 +3,7 @@ import { lastCalculationFailed } from "../repositories/workerRuns.repository.js"
 import { Router, type Response } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { responseCache } from "../lib/responseCache.js";
 import { getDashboardTickerStrip, type TickerStripResponse } from "../services/dashboard/tickerStrip.service.js";
 import { getDashboardMarketPulse } from "../services/dashboard/marketPulse.service.js";
 import { getDashboardTrendingTickers } from "../services/dashboard/trendingTickers.service.js";
@@ -58,7 +59,12 @@ dashboardRouter.get(
       ? Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limitNum)))
       : DEFAULT_LIMIT;
 
-    const result = await getDashboardTickerStrip({ timeframe: rawTimeframe, limit });
+    // Cached DB read (lib/responseCache.ts): expiry re-reads Postgres, never a provider.
+    const result = await responseCache.get({
+      namespace: "dashboard.ticker-strip",
+      key: `${rawTimeframe}:${limit}`,
+      load: () => getDashboardTickerStrip({ timeframe: rawTimeframe, limit }),
+    });
     return sendRanking(res, result);
   }),
 );
@@ -96,7 +102,11 @@ dashboardRouter.get(
       ? Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limitNum)))
       : TRENDING_DEFAULT_LIMIT;
 
-    const result = await getDashboardTrendingTickers({ timeframe: rawTimeframe, limit });
+    const result = await responseCache.get({
+      namespace: "dashboard.trending",
+      key: `${rawTimeframe}:${limit}`,
+      load: () => getDashboardTrendingTickers({ timeframe: rawTimeframe, limit }),
+    });
     return sendRanking(res, result);
   }),
 );
@@ -126,7 +136,11 @@ dashboardRouter.get(
       );
     }
 
-    const result = await getDashboardMarketPulse({ timeframe: rawTimeframe });
+    const result = await responseCache.get({
+      namespace: "dashboard.market-pulse",
+      key: rawTimeframe,
+      load: () => getDashboardMarketPulse({ timeframe: rawTimeframe }),
+    });
     if (await lastCalculationFailed("refreshMarketPulse", result.snapshotAt)) {
       if (!result.snapshotAt) return fail(res, "Pulse calculation failed", 503);
       return ok(res, { ...result, refreshFailed: true });

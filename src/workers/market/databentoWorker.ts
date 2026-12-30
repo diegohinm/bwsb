@@ -12,6 +12,7 @@ import {
   liveIngestionEnabled,
 } from "../../services/market-data/marketData.service.js";
 import { saveCandles, toCandleUpsert } from "../../services/market-data/candleCache.service.js";
+import { marketSyncGate } from "../../services/market/marketSyncGate.js";
 import {
   claimMarketDataJobs,
   completeMarketDataJobs,
@@ -272,6 +273,23 @@ export async function runMarketDataQueue(): Promise<JobMetadata> {
   }
 
   const reclaimed = await releaseStuckJobs();
+
+  // NO REQUEST OUTSIDE MARKET HOURS, same rule as refreshMarketQuotes. Nothing
+  // is claimed: pending jobs stay pending and drain at the next session (the
+  // queue's dedup keeps them to one per symbol and type meanwhile).
+  const gate = await marketSyncGate();
+  if (!gate.allowed) {
+    return {
+      status: "skipped_market_closed",
+      reason: gate.reason,
+      sessionClose: gate.sessionClose,
+      newestStoredAt: gate.newestStoredAt,
+      reclaimed,
+      claimed: 0,
+      providerRequests: 0,
+    };
+  }
+
   const jobs = await claimMarketDataJobs(env.MARKET_QUEUE_BATCH_LIMIT);
 
   if (jobs.length === 0) {

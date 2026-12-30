@@ -1,6 +1,7 @@
 import { env } from "../../config/env.js";
 import { getRedditDataConfig } from "../../config/redditDataConfig.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../lib/leaseFence.js";
+import { describeNetworkError } from "../../providers/reddit/httpClient.js";
 
 /**
  * LOW-LEVEL ARCTIC SHIFT COMMENT CLIENT.
@@ -122,6 +123,20 @@ async function getJson(
       return body.data as ArcticShiftComment[];
     } catch (err) {
       assertJobLeaseHeld();
+      // Keep the REAL cause. Node's fetch reports every transport failure as
+      // "fetch failed" and hides ECONNRESET / ENOTFOUND / "redirect count
+      // exceeded" on `error.cause`; the run log must say which one it was.
+      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+        throw new Error(
+          `arctic shift request to ${new URL(url).pathname} timed out after ${env.WSB_BANBET_REQUEST_TIMEOUT_MS}ms`,
+          { cause: err },
+        );
+      }
+      if (err instanceof TypeError && /fetch failed/i.test(err.message)) {
+        throw new Error(`arctic shift request to ${new URL(url).pathname} failed: ${describeNetworkError(err)}`, {
+          cause: err,
+        });
+      }
       throw err;
     } finally {
       clearTimeout(timer);

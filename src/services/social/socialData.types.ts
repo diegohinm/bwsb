@@ -39,6 +39,11 @@ export type SocialDataProviderName =
    * widening this union needs no migration.
    */
   | "arctic_shift"
+  /** Failover Reddit upstreams (services/reddit/sources). Rows keep their origin. */
+  | "pullpush"
+  | "fetchlayer"
+  | "socialtap"
+  | "scrapecreators"
   | "brandwatch"
   | "reddit_official";
 

@@ -706,6 +706,23 @@ const envSchema = z.object({
    */
   MARKET_STALE_WHILE_REVALIDATE: boolFromString(true),
   /**
+   * May a USER request (an API route) trigger a market-provider call directly?
+   * Off: on-demand reads (option chains) answer from storage only, and every
+   * Databento request is made by a worker. Data infrastructure, 2026-12-30.
+   */
+  MARKET_ON_DEMAND_EXTERNAL_FETCH: boolFromString(false),
+  /**
+   * Retention of the market-side tables. DRY RUN unless enabled: the daily
+   * dataRetention job only counts what it would delete until this is true.
+   */
+  MARKET_RETENTION_ENABLED: boolFromString(false),
+  /** Finished (DONE/FAILED) market_data_jobs rows older than this are removable. */
+  MARKET_DATA_JOBS_RETENTION_DAYS: intEnv(14, 1, 3650),
+  /** 1-minute candles older than this are removable (daily bars are kept). */
+  MARKET_CANDLES_1M_RETENTION_DAYS: intEnv(30, 1, 3650),
+  /** How often the retention job runs (dry run by default). */
+  DATA_RETENTION_INTERVAL_HOURS: intEnv(24, 1, 168),
+  /**
    * How old a stored quote may be before a read treats it as stale and asks for
    * a refresh. Not how old it may be before it stops being served — a stale
    * quote clearly labeled as stale beats an empty panel.

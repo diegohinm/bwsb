@@ -7,7 +7,14 @@
  * the upstream changes.
  */
 
-export type RedditProviderName = "mindcase" | "arctic_shift";
+export type RedditProviderName =
+  | "mindcase"
+  | "arctic_shift"
+  // Failover upstreams (services/reddit/sources/catalog.ts). Disabled by default.
+  | "pullpush"
+  | "fetchlayer"
+  | "socialtap"
+  | "scrapecreators";
 
 export type RedditDataMode =
   | "mindcase"

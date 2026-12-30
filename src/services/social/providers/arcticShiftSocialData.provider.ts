@@ -10,7 +10,7 @@ import type {
   NormalizedRedditComment,
   NormalizedRedditPost,
 } from "../../../providers/reddit/types.js";
-import type { SocialPostItem } from "../socialData.types.js";
+import type { SocialDataProviderName, SocialPostItem } from "../socialData.types.js";
 
 /**
  * ARCTIC SHIFT → `SocialPostItem`.
@@ -141,6 +141,8 @@ export function postToSocialItem(
    * reason, so this keeps the two sources writing the same value.
    */
   community?: string,
+  /** Which upstream fetched the row. The converter is shared by every adapter. */
+  origin: SocialDataProviderName = "arctic_shift",
 ): SocialPostItem | null {
   const title = post.title.trim().length > 0 ? post.title : undefined;
   const text = post.body ?? undefined;
@@ -173,8 +175,8 @@ export function postToSocialItem(
   return {
     // BARE reddit id. This is the dedup key and the upsert key.
     id: post.externalId,
-    provider: "arctic_shift",
-    source: "arctic_shift",
+    provider: origin,
+    source: origin,
     subreddit: community ?? post.subreddit,
     type: cls.contentType,
     ...(title ? { title } : {}),
@@ -212,6 +214,7 @@ export function commentToSocialItem(
   threadId?: string,
   /** The normalized community id — see the note on postToSocialItem. */
   community?: string,
+  origin: SocialDataProviderName = "arctic_shift",
 ): SocialPostItem | null {
   const text = comment.body ?? undefined;
   // A comment has no title, so the post rule ("neither title nor body") would
@@ -243,8 +246,8 @@ export function commentToSocialItem(
 
   return {
     id: comment.externalId,
-    provider: "arctic_shift",
-    source: "arctic_shift",
+    provider: origin,
+    source: origin,
     subreddit: community ?? comment.subreddit,
     type: "comment",
     text,

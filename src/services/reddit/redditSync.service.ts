@@ -18,6 +18,18 @@ import {
   shouldRetire,
   type SyncOutcome,
 } from "./redditSyncPlan.js";
+import { canonicalRedditId } from "./sources/adapter.js";
+import type { RedditSourceId } from "./sources/catalog.js";
+import {
+  assessRecovery,
+  classifyFailure,
+  emptyResponseIsStale,
+  onFailure,
+  onSuccess,
+  type CircuitPolicy,
+  type FailureKind,
+} from "./sources/circuitBreaker.js";
+import { recordCoverage, latestCompleteCoverageEnd } from "./sources/coverage.js";
 
 /**
  * INCREMENTAL REDDIT SYNC.
@@ -53,7 +65,7 @@ import {
 const PROVIDER = "mindcase";
 
 /** Which upstream a sync is talking to. Decides billing, metrics and cursor. */
-export type RedditSource = "arctic_shift" | "mindcase";
+export type RedditSource = RedditSourceId;
 
 export type StreamKind = "POSTS" | "COMMENTS";
 
@@ -74,6 +86,19 @@ export type FetchOutcome = {
   newestSeenId?: string | null;
   /** The page came back full; more is waiting just past it. */
   hasMore?: boolean;
+  /** Set by the common adapters (services/reddit/sources/adapter.ts). */
+  order?: "asc" | "desc";
+  /** desc walks: the walk reached the window start (`after`). */
+  reachedWindowStart?: boolean;
+  oldestSeenAt?: Date | null;
+  /** Records the upstream returned before normalization / window filtering. */
+  receivedCount?: number;
+  pages?: number;
+  /** Paid providers: what the ledger settled for this call. */
+  chargedUsd?: number;
+  removedRedditIds?: string[];
+  paginationValid?: boolean;
+  stopReason?: string;
 };
 
 /**
@@ -101,6 +126,13 @@ export type SyncCursor = {
   consecutiveFailures: number;
   /** While in the future, this source is benched and the fallback owns the stream. */
   cooldownUntil: Date | null;
+  /** Circuit breaker state (services/reddit/sources/circuitBreaker.ts). */
+  circuitState: string;
+  consecutiveSuccesses: number;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  lastSuccessfulSyncAt: Date | null;
+  lastAttemptAt: Date | null;
 };
 
 /**
@@ -138,32 +170,37 @@ const FREE_REPORT: EfficiencyReport = {
  * not start one on its own. Beyond the floor the window falls back to the
  * configured look-back, which is a small, bounded amount of recent history.
  */
-async function coldStartWindow(
+export async function coldStartWindow(
   community: string,
   contentType: StreamKind,
   now: Date,
+  provider: string = PROVIDER,
 ): Promise<Date> {
   const lookback = new Date(
     now.getTime() - redditConfig.initialLookbackMinutes * 60_000,
   );
   const floor = new Date(now.getTime() - env.ARCTIC_SHIFT_MAX_CATCHUP_HOURS * 3_600_000);
 
+  // B1 (diagnostic 2026-12-29). The anchor used to be the newest stored row of
+  // ANY provider. After the 12-17 archive outage the metered fallback stored a
+  // handful of 12-23 posts, so the archive's cold start resumed from 12-23 and
+  // silently skipped 12-17..12-23 — the very range it had failed to deliver.
+  // The anchor is now, in order: the end of VERIFIED coverage for this stream
+  // (written by whichever provider actually covered it), then THIS provider's
+  // own newest row. A row another provider happened to store proves nothing
+  // about the range before it.
+  let known: Date | null = null;
   try {
-    const newest =
-      contentType === "POSTS"
-        ? await prisma.socialPosts.findFirst({
-            where: { subreddit: community },
-            orderBy: { postedAt: "desc" },
-            select: { postedAt: true },
-          })
-        : await prisma.socialComments.findFirst({
-            where: { subreddit: community },
-            orderBy: { postedAt: "desc" },
-            select: { postedAt: true },
-          });
-
-    const stored = newest?.postedAt ?? null;
-    if (stored && stored.getTime() > floor.getTime()) return stored;
+    known = await latestCompleteCoverageEnd(community, contentType);
+    if (!known) {
+      const where = { subreddit: community, provider };
+      const newest =
+        contentType === "POSTS"
+          ? await prisma.socialPosts.findFirst({ where, orderBy: { postedAt: "desc" }, select: { postedAt: true } })
+          : await prisma.socialComments.findFirst({ where, orderBy: { postedAt: "desc" }, select: { postedAt: true } });
+      known = newest?.postedAt ?? null;
+    }
+    if (known && known.getTime() > floor.getTime()) return known;
   } catch (err) {
     // A database that cannot answer must not widen the window. The look-back is
     // the safe reading of "we do not know where we were".
@@ -171,8 +208,24 @@ async function coldStartWindow(
       "[reddit-sync] could not read the stored high-water mark; using the look-back:",
       err instanceof Error ? err.message : err,
     );
+    return lookback;
   }
 
+  // Beyond the floor: a routine tick does not backfill. The skipped range is
+  // RECORDED as a gap so historical recovery (scripts/recoverRedditHistory.ts)
+  // can fill it deliberately, instead of it vanishing.
+  if (known && known.getTime() < lookback.getTime()) {
+    await recordCoverage({
+      subreddit: community,
+      contentType,
+      provider,
+      startAt: known,
+      endAt: lookback,
+      status: "missing",
+      origin: "cold_start",
+      reason: `cold start beyond the ${env.ARCTIC_SHIFT_MAX_CATCHUP_HOURS}h catch-up floor; resumed at the look-back`,
+    });
+  }
   return lookback;
 }
 
@@ -207,6 +260,12 @@ export async function readCursor(
     // the primary is unhealthy and re-authorize metered spend on every boot.
     consecutiveFailures: row?.consecutiveFailures ?? 0,
     cooldownUntil: row?.cooldownUntil ?? null,
+    circuitState: row?.circuitState ?? "CLOSED",
+    consecutiveSuccesses: row?.consecutiveSuccesses ?? 0,
+    lastErrorCode: row?.lastErrorCode ?? null,
+    lastErrorMessage: row?.lastErrorMessage ?? null,
+    lastSuccessfulSyncAt: row?.lastSuccessfulSyncAt ?? null,
+    lastAttemptAt: row?.lastAttemptAt ?? null,
   };
 }
 
@@ -245,6 +304,11 @@ async function commitCursor(params: {
   isProtected: boolean;
   priority: number;
   provider?: string;
+  /**
+   * Apply circuit-breaker transitions (CLOSED / HALF_OPEN → CLOSED). Without
+   * it a success simply clears any bench, the pre-circuit behaviour.
+   */
+  circuit?: { policy: CircuitPolicy; validForRecovery: boolean };
 }): Promise<void> {
   const provider = params.provider ?? PROVIDER;
   const empty = params.outcome.newItems === 0;
@@ -278,7 +342,6 @@ async function commitCursor(params: {
       : {}),
     lastAttemptAt: now,
     lastSuccessfulSyncAt: now,
-    consecutiveFailures: 0,
     consecutiveEmptyRuns,
     lastRowsReceived: params.outcome.rowsReceived,
     lastNewItems: params.outcome.newItems,
@@ -293,7 +356,17 @@ async function commitCursor(params: {
     // A successful cycle ends any bench sentence for this source. Clearing it
     // HERE - after a durable write - is what makes recovery automatic: the next
     // `resolveSourceFor` reads a healthy row and stops using the fallback.
-    cooldownUntil: null,
+    // With a circuit policy, a HALF_OPEN provider instead needs consecutive
+    // VALID probes before it closes (failback only after a stable recovery).
+    ...(params.circuit
+      ? onSuccess(
+          previous,
+          { validForRecovery: params.circuit.validForRecovery },
+          params.circuit.policy,
+          now,
+        )
+      : { consecutiveFailures: 0, cooldownUntil: null, circuitState: "CLOSED", consecutiveSuccesses: 0 }),
+    lastErrorCode: null,
   };
 
   await prisma.redditIngestionCursor.upsert({
@@ -321,6 +394,10 @@ async function recordFailure(
     failureThreshold?: number;
     /** How long a benched source stays benched before it is probed again. */
     cooldownMs?: number;
+    /** Circuit policy: exponential cooldown, Retry-After, long-cooldown kinds. */
+    circuit?: CircuitPolicy;
+    /** The classified cause (stored in last_error_code). */
+    failure?: { kind: FailureKind; retryAfterSeconds?: number };
   } = {},
 ): Promise<void> {
   const provider = options.provider ?? PROVIDER;
@@ -341,19 +418,44 @@ async function recordFailure(
   const threshold = options.failureThreshold ?? 0;
   const benched =
     threshold > 0 && failures >= threshold && options.cooldownMs !== undefined;
+  const now = new Date();
+
+  const circuit = options.circuit
+    ? onFailure(
+        {
+          circuitState: previous?.circuitState ?? "CLOSED",
+          consecutiveFailures: previous?.consecutiveFailures ?? 0,
+          consecutiveSuccesses: previous?.consecutiveSuccesses ?? 0,
+          cooldownUntil: previous?.cooldownUntil ?? null,
+        },
+        options.failure ?? { kind: "unknown" },
+        options.circuit,
+        now,
+      )
+    : null;
+  if (circuit && circuit.circuitState === "OPEN" && previous?.circuitState !== "OPEN") {
+    increment("reddit_circuit_opened_total");
+  }
 
   const state = {
-    lastAttemptAt: new Date(),
+    lastAttemptAt: now,
     lastErrorMessage: message.slice(0, 500),
-    consecutiveFailures: failures,
+    ...(options.failure ? { lastErrorCode: options.failure.kind } : {}),
+    consecutiveFailures: circuit ? circuit.consecutiveFailures : failures,
     // Backed off, but not retired: a failing stream is not a quiet one.
-    nextSyncAt: new Date(Date.now() + baseIntervalMs),
+    nextSyncAt: new Date(now.getTime() + baseIntervalMs),
     // ONE isolated failure must not move spend to a metered provider. The bench
     // is applied only once the count reaches the configured threshold, and it
     // expires on its own so recovery needs no operator action.
-    ...(benched
-      ? { cooldownUntil: new Date(Date.now() + (options.cooldownMs ?? 0)) }
-      : {}),
+    ...(circuit
+      ? {
+          circuitState: circuit.circuitState,
+          consecutiveSuccesses: circuit.consecutiveSuccesses,
+          ...(circuit.cooldownUntil ? { cooldownUntil: circuit.cooldownUntil } : {}),
+        }
+      : benched
+        ? { cooldownUntil: new Date(now.getTime() + (options.cooldownMs ?? 0)) }
+        : {}),
   };
 
   try {
@@ -392,7 +494,10 @@ export async function benchSource(params: {
   const state = {
     lastAttemptAt: new Date(),
     lastErrorMessage: params.reason.slice(0, 500),
+    lastErrorCode: "stale_data",
     cooldownUntil: new Date(Date.now() + params.cooldownMs),
+    circuitState: "OPEN",
+    consecutiveSuccesses: 0,
   };
   try {
     await prisma.redditIngestionCursor.upsert({
@@ -402,6 +507,45 @@ export async function benchSource(params: {
     });
   } catch (err) {
     console.error("[reddit-sync] could not bench source:", err);
+  }
+}
+
+/**
+ * Circuit transition ONLY, on a provider's community-level row — for the
+ * per-thread mode, whose checkpoints live on per-thread rows but whose health
+ * is a fact about the provider. Never touches checkpoint fields.
+ */
+export async function recordProviderHealth(params: {
+  community: string;
+  contentType: StreamKind;
+  provider: string;
+  ok: boolean;
+  failure?: { kind: FailureKind; retryAfterSeconds?: number };
+  policy: CircuitPolicy;
+  validForRecovery?: boolean;
+}): Promise<void> {
+  const identity = { provider: params.provider, subreddit: params.community, contentType: params.contentType, threadId: "" };
+  try {
+    const row = await readCursor(params.community, params.contentType, "", params.provider);
+    const now = new Date();
+    const update = params.ok
+      ? onSuccess(row, { validForRecovery: params.validForRecovery ?? true }, params.policy, now)
+      : onFailure(row, params.failure ?? { kind: "unknown" }, params.policy, now);
+    const state = {
+      circuitState: update.circuitState,
+      consecutiveFailures: update.consecutiveFailures,
+      consecutiveSuccesses: update.consecutiveSuccesses,
+      cooldownUntil: update.cooldownUntil,
+      lastAttemptAt: now,
+      ...(params.ok ? { lastSuccessfulSyncAt: now, lastErrorCode: null } : { lastErrorCode: params.failure?.kind ?? "unknown" }),
+    };
+    await prisma.redditIngestionCursor.upsert({
+      where: { provider_subreddit_contentType_threadId: identity },
+      create: { ...identity, ...state },
+      update: state,
+    });
+  } catch (err) {
+    console.error("[reddit-sync] could not record provider health:", err instanceof Error ? err.message : err);
   }
 }
 
@@ -432,39 +576,53 @@ async function partitionNew(
   // carry it correctly even when their `external_id` is a hash. So identity is
   // "either key matches", which makes the two sources interchangeable without
   // migrating a single row.
-  const fullnames = items
-    .map((i) => i.redditId)
-    .filter((v): v is string => typeof v === "string" && v.length > 0);
+  //
+  // CANONICAL, across every provider. Stored `reddit_id` values come in both
+  // forms (2,542 archive comments hold the bare id, the rest `t1_…`), and each
+  // new provider reports its own form, so the lookup asks for every spelling
+  // of each canonical id and compares canonically. The unique expression
+  // indexes on regexp_replace(reddit_id,'^t[0-9]_','') back this up in the DB.
+  const prefix = kind === "POSTS" ? "t3_" : "t1_";
+  const canonical = new Set<string>();
+  for (const item of items) {
+    for (const value of [item.redditId, item.id]) {
+      const bare = canonicalRedditId(value ?? null);
+      if (bare) canonical.add(bare);
+    }
+  }
+  const spellings = [...canonical].flatMap((bare) => [bare, `${prefix}${bare}`]);
 
+  const where = {
+    OR: [
+      { externalId: { in: ids } },
+      ...(spellings.length > 0 ? [{ redditId: { in: spellings } }, { externalId: { in: [...canonical] } }] : []),
+    ],
+  };
   const existing =
     kind === "POSTS"
-      ? await prisma.socialPosts.findMany({
-          where: {
-            OR: [
-              { externalId: { in: ids } },
-              ...(fullnames.length > 0 ? [{ redditId: { in: fullnames } }] : []),
-            ],
-          },
-          select: { externalId: true, redditId: true },
-        })
-      : await prisma.socialComments.findMany({
-          where: {
-            OR: [
-              { externalId: { in: ids } },
-              ...(fullnames.length > 0 ? [{ redditId: { in: fullnames } }] : []),
-            ],
-          },
-          select: { externalId: true, redditId: true },
-        });
+      ? await prisma.socialPosts.findMany({ where, select: { externalId: true, redditId: true } })
+      : await prisma.socialComments.findMany({ where, select: { externalId: true, redditId: true } });
 
   const knownExternalIds = new Set(existing.map((r) => r.externalId));
-  const knownFullnames = new Set(
-    existing.map((r) => r.redditId).filter((v): v is string => typeof v === "string"),
-  );
+  const knownCanonical = new Set<string>();
+  for (const row of existing) {
+    for (const value of [row.redditId, row.externalId]) {
+      const bare = canonicalRedditId(value ?? null);
+      if (bare) knownCanonical.add(bare);
+    }
+  }
 
-  const fresh = items.filter(
-    (i) => !knownExternalIds.has(i.id) && !(i.redditId && knownFullnames.has(i.redditId)),
-  );
+  const fresh: SocialPostItem[] = [];
+  const batch = new Set<string>();
+  for (const item of items) {
+    const bare = canonicalRedditId(item.redditId ?? null) ?? canonicalRedditId(item.id);
+    if (knownExternalIds.has(item.id)) continue;
+    if (bare && knownCanonical.has(bare)) continue;
+    // The same Reddit item twice in one response (overlapping pages) is stored once.
+    if (bare && batch.has(bare)) continue;
+    if (bare) batch.add(bare);
+    fresh.push(item);
+  }
 
   return { fresh, knownCount: items.length - fresh.length };
 }
@@ -488,7 +646,7 @@ function newestOf(items: SocialPostItem[]): { at: Date | null; id: string | null
 // so one provider failure cannot prevent the rest of the cycle from running.
 export function checkSyncAttempts(stream: StreamKind, attempts: number, failures: number, pauses: string[] = []) {
   if (attempts === 0 && pauses.length) {
-    throw new Error(`Reddit ${stream}: Arctic Shift cooldown, no requests. ${pauses.join("; ")}`);
+    throw new Error(`Reddit ${stream}: every provider in cooldown (circuit open) or ineligible, no requests. ${pauses.join("; ")}`);
   }
   if (attempts > 0 && attempts === failures) {
     throw new Error(`Reddit ${stream}: all ${attempts} sync attempts failed. Check ingestion cursor errors.`);
@@ -524,6 +682,15 @@ export type SyncResult = {
   boundaryFound: boolean;
   durationMs: number;
   error?: string;
+  /** Classified cause of `error` (circuitBreaker FailureKind). */
+  failureKind?: FailureKind;
+  /** The response proved current data (HALF_OPEN → CLOSED progress). */
+  validForRecovery?: boolean;
+  recoveryReason?: string;
+  /** Deleted/removed items reported by the provider and recorded. */
+  removals?: number;
+  pages?: number;
+  role?: "serve" | "probe";
 };
 
 /**
@@ -561,6 +728,72 @@ export function pageCoverage(
       : window.before.getTime() - Math.max(0, fetched.lagSeconds ?? 0) * 1000,
     complete: fetched.hasMore === false,
   };
+}
+
+/**
+ * Coverage for ANY provider. Ascending archives keep `pageCoverage` exactly;
+ * a newest-first walk covers [oldest row seen, before] — or the whole window
+ * when it reached `after` — and reports the unreached remainder as a gap.
+ * Zero rows without a server-side bound prove nothing. Pure — exported.
+ */
+export function resultCoverage(
+  window: SyncWindow,
+  fetched: Pick<
+    FetchOutcome,
+    "items" | "lagSeconds" | "hasMore" | "newestSeenAt" | "order" | "reachedWindowStart" | "oldestSeenAt" | "receivedCount" | "stopReason"
+  >,
+): { start: number; end: number; complete: boolean; gap?: { start: number; end: number; reason: string } } {
+  if (fetched.order !== "desc") return pageCoverage(window, fetched);
+  const before = window.before.getTime();
+  const after = window.after?.getTime() ?? null;
+  const received = fetched.receivedCount ?? fetched.items.length;
+  if (fetched.reachedWindowStart && after !== null) return { start: after, end: before, complete: true };
+  if (received === 0) return { start: before, end: before, complete: false };
+  const oldest = fetched.oldestSeenAt?.getTime() ?? before;
+  const start = after !== null ? Math.max(after, oldest) : oldest;
+  return {
+    start,
+    end: before,
+    complete: true,
+    ...(after !== null && oldest > after
+      ? { gap: { start: after, end: oldest, reason: fetched.stopReason ?? "walk stopped before the window start" } }
+      : {}),
+  };
+}
+
+/** Record deletions a provider reported, for rows we hold. Best-effort. */
+async function recordRemovals(kind: StreamKind, ids: string[] | undefined, provider: string): Promise<number> {
+  if (!ids || ids.length === 0) return 0;
+  try {
+    const prefix = kind === "POSTS" ? "t3_" : "t1_";
+    const spellings = ids.flatMap((id) => [id, `${prefix}${id}`]);
+    const where = { OR: [{ externalId: { in: ids } }, { redditId: { in: spellings } }] };
+    const rows =
+      kind === "POSTS"
+        ? await prisma.socialPosts.findMany({ where, select: { externalId: true } })
+        : await prisma.socialComments.findMany({ where, select: { externalId: true } });
+    if (rows.length === 0) return 0;
+    const column = kind === "POSTS" ? "redditPostId" : "redditCommentId";
+    const already = await prisma.deletedOrChangedContentEvents.findMany({
+      where: { [column]: { in: rows.map((r) => r.externalId) }, eventType: "removed" },
+      select: { redditPostId: true, redditCommentId: true },
+    });
+    const seen = new Set(already.map((a) => a.redditPostId ?? a.redditCommentId));
+    const fresh = rows.filter((r) => !seen.has(r.externalId));
+    if (fresh.length === 0) return 0;
+    await prisma.deletedOrChangedContentEvents.createMany({
+      data: fresh.map((r) => ({
+        contentType: kind === "POSTS" ? "post" : "comment",
+        [column]: r.externalId,
+        eventType: "removed",
+        detail: { provider },
+      })),
+    });
+    return fresh.length;
+  } catch (err) {
+    console.warn("[reddit-sync] could not record removals:", err instanceof Error ? err.message.split("\n")[0] : err);
+    return 0;
+  }
 }
 
 /**
@@ -602,6 +835,16 @@ async function runSync(params: {
   /** Consecutive failures that bench this source. Omit to never bench. */
   failureThreshold?: number;
   cooldownMs?: number;
+  /**
+   * The circuit policy for THIS provider on this stream. When given, failures
+   * are classified and transition the circuit (exponential cooldown,
+   * Retry-After, HALF_OPEN probes); successes must be VALID to close it.
+   */
+  circuit?: CircuitPolicy;
+  /** A successful empty response is a failure once the position is this old. */
+  staleAfterMs?: number;
+  /** "probe" = a bounded recovery request against a HALF_OPEN provider. */
+  role?: "serve" | "probe";
 }): Promise<SyncResult> {
   const started = Date.now();
   const source: RedditSource = params.source ?? "mindcase";
@@ -609,6 +852,7 @@ async function runSync(params: {
   // corrupt the other's window.
   const cursorProvider = source;
   const metered = source === "mindcase";
+  const isArchive = source === "arctic_shift";
   const cursor = await readCursor(
     params.community,
     params.contentType,
@@ -641,7 +885,7 @@ async function runSync(params: {
     window = { after: params.afterOverride, before: now };
   } else {
     const anchor =
-      usableCheckpoint ?? (await coldStartWindow(params.community, params.contentType, now));
+      usableCheckpoint ?? (await coldStartWindow(params.community, params.contentType, now, cursorProvider));
     window = { after: new Date(anchor.getTime() - overlapMs), before: now };
   }
 
@@ -672,6 +916,7 @@ async function runSync(params: {
     estimatedCostUsd: 0,
     boundaryFound: false,
     durationMs: 0,
+    role: params.role ?? "serve",
   };
 
   let fetched: FetchOutcome;
@@ -692,9 +937,10 @@ async function runSync(params: {
         error: message,
         durationMs: Date.now() - started,
       });
-    } else {
+    } else if (isArchive) {
       increment("arctic_shift_errors_total");
     }
+    const failure = classifyFailure(err);
     await recordFailure(
       params.community,
       params.contentType,
@@ -707,12 +953,40 @@ async function runSync(params: {
           ? { failureThreshold: params.failureThreshold }
           : {}),
         ...(params.cooldownMs !== undefined ? { cooldownMs: params.cooldownMs } : {}),
+        ...(params.circuit ? { circuit: params.circuit } : {}),
+        failure,
       },
     );
-    return { ...base, source, durationMs: Date.now() - started, error: message };
+    return { ...base, source, durationMs: Date.now() - started, error: message, failureKind: failure.kind };
   }
 
   const items = fetched.items;
+  const received = fetched.receivedCount ?? items.length;
+
+  // A 200 WITH NOTHING IN IT is not automatically health. The 2026-12-18..21
+  // archive answered every request with zero rows while it held nothing after
+  // 12-17. Once this provider's own position is older than the staleness limit,
+  // an empty answer counts as a failure (stale_data) so the circuit can move
+  // the stream to the next provider instead of reporting quiet success.
+  if (
+    params.circuit &&
+    received === 0 &&
+    !fetched.reachedWindowStart &&
+    emptyResponseIsStale({
+      itemCount: received,
+      lastPositionAt: cursor.lastCreatedAt,
+      staleAfterMs: params.staleAfterMs ?? Number.POSITIVE_INFINITY,
+      now,
+    })
+  ) {
+    const message = `stale: ${source} returned no rows; its newest position is ${cursor.lastCreatedAt?.toISOString()}`;
+    await recordFailure(params.community, params.contentType, params.threadId, message, params.baseIntervalMs, {
+      provider: cursorProvider,
+      circuit: params.circuit,
+      failure: { kind: "stale_data" },
+    });
+    return { ...base, source, durationMs: Date.now() - started, error: message, failureKind: "stale_data" };
+  }
 
   const { fresh, knownCount } = await partitionNew(items, params.contentType);
   const outcome: SyncOutcome = {
@@ -726,7 +1000,7 @@ async function runSync(params: {
       metered ? 1 : knownCount,
     );
   }
-  if (!metered) {
+  if (isArchive) {
     increment("arctic_shift_requests_total");
     increment(
       params.contentType === "POSTS"
@@ -774,6 +1048,9 @@ async function runSync(params: {
           ? { failureThreshold: params.failureThreshold }
           : {}),
         ...(params.cooldownMs !== undefined ? { cooldownMs: params.cooldownMs } : {}),
+        ...(params.circuit ? { circuit: params.circuit } : {}),
+        // A failed WRITE is our fault, not the provider's: not counted against it.
+        failure: { kind: "persistence" },
       },
     );
     return {
@@ -804,7 +1081,19 @@ async function runSync(params: {
       })
     : FREE_REPORT;
 
+  const removals = await recordRemovals(params.contentType, fetched.removedRedditIds, source);
+
   const newest = newestOf(fresh);
+  const recovery = assessRecovery({
+    itemCount: items.length,
+    newestSeenAt: fetched.newestSeenAt ?? newestOf(items).at,
+    lagSeconds: fetched.lagSeconds,
+    maxLagSeconds: env.ARCTIC_SHIFT_MAX_LAG_MINUTES * 60,
+    staleAfterMs: params.staleAfterMs ?? Number.POSITIVE_INFINITY,
+    paginationValid: fetched.paginationValid !== false,
+    now,
+    catchingUp: fetched.order !== "desc" && fetched.hasMore === true,
+  });
   await commitCursor({
     community: params.community,
     contentType: params.contentType,
@@ -821,11 +1110,45 @@ async function runSync(params: {
     baseIntervalMs: params.baseIntervalMs,
     isProtected: params.isProtected,
     priority: params.priority,
+    ...(params.circuit ? { circuit: { policy: params.circuit, validForRecovery: recovery.valid } } : {}),
   });
+
+  // SHARED COVERAGE, community streams only (a thread snapshot proves nothing
+  // about the community's timeline). Best-effort: never fails the sync.
+  const covered = resultCoverage(window, fetched);
+  if (!params.threadId) {
+    if (covered.end > covered.start) {
+      await recordCoverage({
+        subreddit: params.community,
+        contentType: params.contentType,
+        provider: source,
+        startAt: new Date(covered.start),
+        endAt: new Date(covered.end),
+        status: "complete",
+        items: fresh.length,
+        pages: fetched.pages ?? 1,
+      });
+    }
+    if (covered.gap) {
+      await recordCoverage({
+        subreddit: params.community,
+        contentType: params.contentType,
+        provider: source,
+        startAt: new Date(covered.gap.start),
+        endAt: new Date(covered.gap.end),
+        status: "missing",
+        reason: covered.gap.reason,
+      });
+    }
+  }
 
   return {
     ...base,
-    coverage: pageCoverage(window, fetched),
+    coverage: { start: covered.start, end: covered.end, complete: covered.complete },
+    validForRecovery: recovery.valid,
+    recoveryReason: recovery.reason,
+    removals,
+    pages: fetched.pages ?? 1,
     lagSeconds: fetched.lagSeconds,
     hasMore: fetched.hasMore ?? false,
     newestSeenAt: fetched.newestSeenAt ?? null,
@@ -834,7 +1157,7 @@ async function runSync(params: {
     duplicates: knownCount,
     storedPosts: stored.posts,
     storedComments: stored.comments,
-    estimatedCostUsd: report.estimatedCostUsd,
+    estimatedCostUsd: report.estimatedCostUsd + (fetched.chargedUsd ?? 0),
     boundaryFound: knownCount > 0,
     durationMs: Date.now() - started,
   };
@@ -924,6 +1247,7 @@ async function runSyncUntilCurrent(
 export {
   runSync,
   runSyncUntilCurrent,
+  recordFailure,
   commitCursor,
   partitionNew,
   newestOf,
@@ -937,6 +1261,8 @@ export function logSync(stream: string, marketOpen: boolean, result: SyncResult)
 
   console.log(
     `[reddit/${stream} sync] source=${result.source}` +
+      (result.role === "probe" ? " role=probe" : "") +
+      (result.pages && result.pages > 1 ? ` pages=${result.pages}` : "") +
       ` community=${result.community}` +
       (result.threadId ? ` thread=${result.threadId}` : "") +
       (result.lagSeconds !== null ? ` lagSeconds=${result.lagSeconds}` : "") +

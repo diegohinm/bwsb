@@ -14,6 +14,7 @@ import {
 import { providerPublishedLatestSession } from "../services/market-data/marketDataAvailability.js";
 import { DATABENTO_CONFIG } from "../services/market-data/providers/databento.config.js";
 import type { MarketDataDisplayMode, MarketQuote } from "../services/market-data/marketData.types.js";
+import { marketSyncGate } from "../services/market/marketSyncGate.js";
 
 /**
  * WORKER JOB — market quotes.
@@ -207,7 +208,23 @@ export async function refreshMarketQuotes(): Promise<JobMetadata> {
   if (liveIngestionEnabled || demoModeActive()) {
     return refreshViaServiceQuotes(symbols);
   }
-  return refreshViaDelayedBars(symbols);
+
+  // NO REQUEST OUTSIDE MARKET HOURS: intraday syncs during the regular session,
+  // one final closing sync after close + delay, then nothing until the next open.
+  const gate = await marketSyncGate();
+  if (!gate.allowed) {
+    return {
+      status: "skipped_market_closed",
+      mode: "delayed",
+      provider: env.MARKET_DATA_PROVIDER,
+      reason: gate.reason,
+      sessionClose: gate.sessionClose,
+      newestStoredAt: gate.newestStoredAt,
+      providerRequests: 0,
+    };
+  }
+  const result = await refreshViaDelayedBars(symbols);
+  return { ...result, syncKind: gate.kind };
 }
 
 // Manual run: npm run market:refresh

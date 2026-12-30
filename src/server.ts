@@ -62,6 +62,8 @@ import { productRouter } from "./routes/product.routes.js";
 import { personalRouter } from "./routes/personal.routes.js";
 import { meAccountRouter } from "./routes/meAccount.routes.js";
 import { internalRedditRouter } from "./routes/internalReddit.routes.js";
+import { dataPipelineHealthRouter } from "./routes/dataPipelineHealth.routes.js";
+import { startCacheVersionPolling } from "./services/cache/cacheVersions.js";
 import { internalRedditEventsRouter } from "./routes/internalRedditEvents.routes.js";
 import { community } from "./community/routes.js";
 import { attachDiscussionSocket } from "./realtime/discussionSocket.js";
@@ -164,6 +166,8 @@ app.use("/api", redditVerificationRouter);
 app.use("/admin", adminRedditVerificationRouter);
 // Internal Reddit provider diagnostics (x-admin-secret applied inside).
 app.use("/api", internalRedditRouter);
+// Data Pipeline Health (requireInternalOrAdmin applied inside). Operator-only.
+app.use("/api", dataPipelineHealthRouter);
 // Service-to-service realtime bridge from the ingestion worker. Guarded by a
 // shared secret inside the router; deliberately NOT in the CORS allowlist —
 // no browser should ever reach it.
@@ -183,6 +187,10 @@ app.use(errorHandler);
 // deploy's /health/ready probe, which would otherwise pay the whole connection
 // setup). It never delays the port and never rejects — see lib/prisma.ts.
 void connectPrismaAtBoot();
+
+// Cross-process cache invalidation: workers bump cache_versions after writing
+// snapshots; the API polls it and drops the affected response-cache namespaces.
+if (SERVICE_ROLE !== "worker") startCacheVersionPolling();
 
 // 0.0.0.0, not the default loopback: a container's health check and its load
 // balancer reach the process from outside its own network namespace, so binding

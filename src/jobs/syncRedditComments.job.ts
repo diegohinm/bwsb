@@ -7,28 +7,30 @@ import {
 import { prisma } from "../lib/prisma.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { getUsMarketSessionStatus } from "../services/market/usMarketCalendar.js";
-import {
-  boundsForArchive,
-  boundsForComments,
-  intervalForPriority,
-} from "../services/reddit/redditSyncPlan.js";
+import { boundsForComments, intervalForPriority } from "../services/reddit/redditSyncPlan.js";
 import {
   commentIntervalMs,
   checkSyncAttempts,
   logSync,
+  recordProviderHealth,
   runSync,
-  runSyncUntilCurrent,
 } from "../services/reddit/redditSync.service.js";
 import {
   benchPrimaryIfLagging,
-  decisionIsPaused,
+  circuitPolicyFor,
+  describePlan,
   fetchForSource,
   FALLBACK_SOURCE,
+  gateFor,
   overlapSecondsFor,
+  planStream,
   PRIMARY_SOURCE,
-  primaryFailurePolicy,
-  resolveSourceFor,
+  streamIsDue,
 } from "../services/reddit/redditSourceRouter.js";
+import { runPlannedStream } from "../services/reddit/streamRunner.js";
+import { recordCoverage } from "../services/reddit/sources/coverage.js";
+import type { FailureKind } from "../services/reddit/sources/circuitBreaker.js";
+import { getRedditSourcesConfig } from "../services/reddit/sources/sourceConfig.js";
 import { meteredRedditFetcher } from "../services/reddit/meteredRedditFetcher.js";
 import { DAILY_DISCUSSION_WINDOW_HOURS } from "../services/social/dailyDiscussion.service.js";
 
@@ -310,121 +312,109 @@ export async function syncRedditComments(): Promise<JobMetadata> {
   const blocked: (TargetSelectionReport & { community: string })[] = [];
   /** …of which no recent post was stored to take threads from at all. */
   const withoutCandidates: string[] = [];
-  const policy = primaryFailurePolicy();
+  const plans: string[] = [];
+  const notDue: string[] = [];
+  const config = getRedditSourcesConfig();
 
   for (const community of communities) {
-    // ONE decision per community per tick, read from durable state. The budget
-    // check for the metered path happens inside this call, before that provider
-    // could ever be reached.
+    // ONE plan per community per tick, read from durable state: each
+    // provider's circuit row, the catalog's capabilities, the configuration
+    // and (for paid providers) the shared monthly budget.
     const communityResource = { community, stream: "COMMENTS" as const, threadId: "" };
-    const decision = await resolveSourceFor(communityResource);
+    const plan = await planStream(communityResource);
+    plans.push(describePlan(plan));
 
-    if (decisionIsPaused(decision)) {
-      console.warn(
-        `[reddit/comments sync] PAUSED community=${community} reason=${decision.reason}. ` +
-          `No upstream request made; the API keeps serving stored data.`,
-      );
-      paused.push(community);
-      pauses.push(`${community}: ${decision.reason}, next probe after ${decision.retryAt ?? "cooldown"}`);
+    if (!plan.paused && !streamIsDue(plan, intervalMs)) {
+      // Not due on the cadence (60 s in market hours, 600 s outside): no request.
+      notDue.push(community);
       continue;
     }
 
-    if (decision.source === PRIMARY_SOURCE) {
-      // The primary path always makes at least one request (runSyncUntilCurrent).
-      sources.push(decision.source);
-      // ── FREE, COMMUNITY-WIDE ────────────────────────────────────────────
-      // One ascending request from the checkpoint returns every new comment in
-      // the community. No thread selection, no per-thread cursors, no priority
-      // rotation and no idle retirement: all of that machinery exists to bound
-      // the number of BILLED requests, and there is nothing to bound here. It
-      // is also strictly more complete — a thread that never made the rotation
-      // still has its comments collected.
-      const pages = await runSyncUntilCurrent({
-        community,
-        contentType: "COMMENTS",
-        threadId: "",
-        priority: 0,
-        // The community-level comment stream is never retired: it is the only
-        // thing collecting comments at all, so letting it go quiet overnight
-        // would end comment ingestion until a restart.
-        isProtected: true,
+    if (!plan.paused) {
+      // ── COMMUNITY-WIDE ─────────────────────────────────────────────────
+      // One walk returns every new comment in the community regardless of
+      // which thread it landed in: cheaper in requests and strictly more
+      // complete than any thread rotation. Probe (if any) first, then serve.
+      const ran = await runPlannedStream({
+        plan,
         baseIntervalMs: intervalMs,
-        // Free source: always a full page. See boundsForArchive.
-        bounds: boundsForArchive(),
-        source: decision.source,
-        overlapSeconds: overlapSecondsFor(decision.source),
-        failureThreshold: policy.failureThreshold,
-        cooldownMs: policy.cooldownMs,
-        // Market-open bursts and post-downtime backlog both exceed one page.
-        maxPages: env.ARCTIC_SHIFT_MAX_PAGES_PER_SYNC,
-        fetch: (maxResults, window) =>
-          fetchForSource({
-            decision,
-            resource: communityResource,
-            maxResults,
-            window,
-            deps: { metered: meteredRedditFetcher },
-          }),
+        marketOpen: market.isRegularSessionOpen,
+        logStream: "comments",
+        deps: { metered: meteredRedditFetcher },
       });
-
-      let storedAny = false;
-      for (const result of pages) {
-        if (decision.source === PRIMARY_SOURCE && result.coverage && !result.error)
-          coverage.push({ community, ...result.coverage });
-        logSync("comments", market.isRegularSessionOpen, result);
+      sources.push(...ran.sources);
+      coverage.push(...ran.coverage);
+      for (const result of ran.results) {
         if (result.lagSeconds !== null) lagSeconds = result.lagSeconds;
         rowsReceived += result.rowsReceived;
         newItems += result.newItems;
         duplicates += result.duplicates;
+        estimatedCostUsd += result.estimatedCostUsd;
         if (result.error) failures += 1;
         else threadsSynced += 1;
-        if (result.storedComments > 0) storedAny = true;
       }
 
-      const last = pages[pages.length - 1];
-      if (last && !last.error) {
-        await benchPrimaryIfLagging({
-          resource: communityResource,
-          lagSeconds: last.lagSeconds,
-        });
+      const lastPrimary = [...ran.results].reverse().find((r) => r.source === PRIMARY_SOURCE);
+      if (lastPrimary && !lastPrimary.error) {
+        await benchPrimaryIfLagging({ resource: communityResource, lagSeconds: lastPrimary.lagSeconds });
       }
 
       // A community-wide sweep does not know which threads it touched, so every
       // recently-active thread is offered to the inheritance pass. That query is
       // scoped to rows still missing the value, so a wider list costs nothing.
-      if (storedAny) {
+      if (ran.storedComments > 0) {
         const recent = await selectCommentTargets(community, 25, new Date(), PRIMARY_SOURCE);
         touchedThreads.push(...recent.map((t) => t.threadId));
       }
       continue;
     }
 
-    // ── METERED FALLBACK, PER THREAD ──────────────────────────────────────
-    // Retained unchanged: this agent takes a thread URL and bills per row, so
-    // the rotation and its priority scaling are what keep the fallback from
-    // costing more than the outage it is covering.
+    // ── NOTHING CAN SERVE THE COMMUNITY FEED ──────────────────────────────
+    // Per-thread collection is a DEGRADED mode (it only sees the threads it
+    // picks) and, on paid providers, it bills per thread. It runs only when
+    // explicitly enabled, and is recorded as PARTIAL coverage.
+    const threadPlan = config.threadCommentsFallbackEnabled
+      ? await planStream(communityResource, { threadScoped: true })
+      : null;
+    const threadSource = threadPlan?.decision.serve ?? null;
+    if (!threadPlan || !threadSource) {
+      console.warn(
+        `[reddit/comments sync] PAUSED community=${community} reason=${plan.decision.reason} ` +
+          `skipped=${plan.decision.skipped.map((x) => `${x.id}:${x.reason}`).join(",")}` +
+          (config.threadCommentsFallbackEnabled ? "" : " (per-thread fallback disabled)") +
+          `. No upstream request made; the API keeps serving stored data.`,
+      );
+      paused.push(community);
+      pauses.push(`${community}: ${plan.decision.reason}, next probe after ${plan.retryAt ?? "cooldown"}`);
+      continue;
+    }
+    plans.push(`thread-mode ${describePlan(threadPlan)}`);
+
     const selection = emptySelectionReport();
     const targets = await selectCommentTargets(
       community,
       env.REDDIT_COMMENT_THREADS_PER_SYNC,
       new Date(),
-      FALLBACK_SOURCE,
+      threadSource,
       selection,
     );
 
-    // `sources` lists the providers this run actually REQUESTED. The fallback
-    // picks threads from posts stored in the last 24h; with none due (or none
-    // stored — posts ingestion down too) it makes no request at all, and naming
-    // it here made a run that asked nobody read as "collected via mindcase"
-    // (worker_runs 2026-12-21: sources ["mindcase"], attempts 0, every minute).
+    // `sources` lists the providers this run actually REQUESTED. With no
+    // thread due (or none stored — posts ingestion down too) no request is
+    // made at all, and naming the provider would make a run that asked nobody
+    // read as "collected via X" (worker_runs 2026-12-21).
     if (targets.length === 0) {
       idleFallback.push(community);
       if (selectionBlockedByFailures(selection)) blocked.push({ community, ...selection });
       else if (selection.candidates === 0) withoutCandidates.push(community);
       continue;
     }
-    sources.push(decision.source);
+    sources.push(threadSource);
 
+    const decision = { source: threadSource, reason: "primary-benched" as const, isProbe: false };
+    const gate = gateFor(threadSource, "comments:postComments", config);
+    let threadOk = 0;
+    let lastFailure: FailureKind | undefined;
     for (const target of targets) {
       const resource = {
         community: target.community,
@@ -438,20 +428,19 @@ export async function syncRedditComments(): Promise<JobMetadata> {
         priority: target.priority,
         isProtected: target.isProtected,
         // Scaled by priority: the megathread gets the full cadence, quieter
-        // threads get a fraction of it. Without this the one-minute rate would
-        // apply to every thread in the rotation and multiply the bill by their
-        // number, for conversations producing a comment every few minutes.
+        // threads get a fraction of it, so the bill does not multiply by the
+        // number of threads in the rotation.
         baseIntervalMs: intervalForPriority(intervalMs, target.priority),
         bounds: boundsForComments(),
-        source: decision.source,
-        overlapSeconds: overlapSecondsFor(decision.source),
+        source: threadSource,
+        overlapSeconds: overlapSecondsFor(threadSource),
         fetch: (maxResults, window) =>
           fetchForSource({
             decision,
             resource,
             maxResults,
             window,
-            deps: { metered: meteredRedditFetcher },
+            deps: { metered: meteredRedditFetcher, gate, maxPages: 1 },
           }),
       });
 
@@ -460,9 +449,37 @@ export async function syncRedditComments(): Promise<JobMetadata> {
       newItems += result.newItems;
       duplicates += result.duplicates;
       estimatedCostUsd += result.estimatedCostUsd;
-      if (result.error) failures += 1;
-      else threadsSynced += 1;
+      if (result.error) {
+        failures += 1;
+        lastFailure = result.failureKind;
+      } else {
+        threadsSynced += 1;
+        threadOk += 1;
+      }
       if (result.storedComments > 0) touchedThreads.push(target.threadId);
+    }
+
+    // The provider's health for this stream lives on its community-level row,
+    // so a provider failing on every thread opens its circuit like any other.
+    await recordProviderHealth({
+      community,
+      contentType: "COMMENTS",
+      provider: threadSource,
+      ok: threadOk > 0,
+      failure: { kind: lastFailure ?? "unknown" },
+      policy: circuitPolicyFor(config),
+    });
+    if (threadOk > 0) {
+      await recordCoverage({
+        subreddit: community,
+        contentType: "COMMENTS",
+        provider: threadSource,
+        startAt: new Date(Date.now() - intervalMs),
+        endAt: new Date(),
+        status: "partial",
+        items: newItems,
+        reason: `per-thread mode: ${threadOk} of ${targets.length} thread(s) only, not the community feed`,
+      });
     }
   }
 
@@ -490,11 +507,11 @@ export async function syncRedditComments(): Promise<JobMetadata> {
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,
+    plans,
+    ...(notDue.length > 0 ? { notDueOnCadence: notDue } : {}),
     coverage,
     ...(paused.length > 0 ? { paused } : {}),
-    ...(idleFallback.length > 0
-      ? { fallbackWithoutTargets: idleFallback, fallbackSource: FALLBACK_SOURCE }
-      : {}),
+    ...(idleFallback.length > 0 ? { fallbackWithoutTargets: idleFallback } : {}),
     ...(withoutCandidates.length > 0
       ? { reason: "no stored post from the last 24h to collect comments from", withoutCandidates }
       : {}),

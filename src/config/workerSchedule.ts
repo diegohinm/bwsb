@@ -32,6 +32,8 @@ export const WORKER_JOB_INTERVAL_SECONDS = {
   resolveYoloBets: env.WSB_REFRESH_SECONDS,
   refreshTickerCatalog: Math.round(env.TICKER_CATALOG_REFRESH_INTERVAL_MS / 1000),
   runRedditIngestion: env.REDDIT_INGESTION_REFRESH_SECONDS,
+  // Daily rolling retention; a dry run unless explicitly enabled.
+  dataRetention: env.DATA_RETENTION_INTERVAL_HOURS * 3_600,
 } satisfies Record<string, number>;
 
 export type WorkerJobName = keyof typeof WORKER_JOB_INTERVAL_SECONDS;

@@ -4,6 +4,7 @@ import { backoffDelayMs } from "../../../lib/backoff.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../../lib/leaseFence.js";
 import type { MarketDataProvider } from "../marketData.provider.js";
 import { DATABENTO_CONFIG } from "./databento.config.js";
+import { prisma } from "../../../lib/prisma.js";
 import { currentSession, regularBarCutoff, round2 } from "../marketData.util.js";
 import type {
   AssetType,
@@ -729,7 +730,44 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     return `Basic ${Buffer.from(`${this.apiKey}:`).toString("base64")}`;
   }
 
+  /**
+   * Every billable timeseries request, LOGGED (market_provider_events): which
+   * dataset/schema/window, how many symbols and records, how long, and the
+   * outcome. Best-effort — a logging failure never fails the request. This is
+   * the usage basis for the separate Databento budget; USD per request is not
+   * returned by get_range (metadata.get_cost would give it, unvalidated here).
+   */
   private async request(query: {
+    dataset: string;
+    symbols: string;
+    schema: string;
+    start: string;
+    end: string;
+    stypeOut?: string;
+  }): Promise<DbRecord[]> {
+    const started = Date.now();
+    const meta = {
+      dataset: query.dataset,
+      schema: query.schema,
+      start: query.start,
+      end: query.end,
+      symbols: query.symbols.split(",").filter(Boolean).length,
+    };
+    try {
+      const records = await this.requestUnlogged(query);
+      void logMarketProviderEvent("ok", { ...meta, records: records.length, durationMs: Date.now() - started });
+      return records;
+    } catch (err) {
+      void logMarketProviderEvent(
+        "error",
+        { ...meta, durationMs: Date.now() - started },
+        err instanceof Error ? err.message.slice(0, 300) : String(err),
+      );
+      throw err;
+    }
+  }
+
+  private async requestUnlogged(query: {
     dataset: string;
     symbols: string;
     schema: string;
@@ -904,3 +942,24 @@ function parseJsonLines(text: string): DbRecord[] {
 }
 
 export const databentoMarketDataProvider = new DatabentoMarketDataProvider();
+
+/** One usage row per Databento timeseries request. Never throws. */
+async function logMarketProviderEvent(
+  status: "ok" | "error",
+  metadata: Record<string, string | number>,
+  message?: string,
+): Promise<void> {
+  try {
+    await prisma.marketProviderEvents.create({
+      data: {
+        provider: "databento",
+        eventType: "timeseries.get_range",
+        status,
+        ...(message ? { message } : {}),
+        metadata,
+      },
+    });
+  } catch {
+    // Usage logging is diagnostic; the request outcome stands on its own.
+  }
+}

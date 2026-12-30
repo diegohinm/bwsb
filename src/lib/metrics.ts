@@ -56,6 +56,10 @@ export type MetricName =
   | "reddit_fallback_recoveries_total"
   | "reddit_cycles_served_by_arctic_shift_total"
   | "reddit_cycles_served_by_mindcase_total"
+  | "reddit_cycles_served_by_failover_total"
+  | "reddit_recovery_probes_total"
+  | "reddit_circuit_opened_total"
+  | "reddit_duplicate_canonical_skipped_total"
   // ── Reddit pipeline ──────────────────────────────────────────────────────
   | "reddit_items_processed"
   | "reddit_mentions_created"
@@ -143,10 +147,10 @@ export function readArcticShiftLagSeconds(): number | null {
  * `uptimeSeconds`, which is where the health route already spreads non-numeric
  * values.
  */
-let redditActiveProvider: "arctic_shift" | "mindcase" | "none" = "none";
+let redditActiveProvider: string = "none";
 
 export function setRedditActiveProvider(
-  provider: "arctic_shift" | "mindcase" | "none",
+  provider: "arctic_shift" | "mindcase" | "pullpush" | "fetchlayer" | "socialtap" | "scrapecreators" | "none",
 ): void {
   redditActiveProvider = provider;
 }
