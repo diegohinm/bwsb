@@ -234,7 +234,11 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
       cursorPagination: true,
       postIds: true,
       commentIds: true,
-      parentCommentIds: true,
+      // NOT on the subreddit-wide feed: /community-comments returns
+      // parentFullname = null (per the OpenAPI summary), so continuous comment
+      // ingestion stores replies unthreaded. Only a /post thread fetch carries
+      // parents. Not an eligibility requirement (see capabilityRequirementsMet).
+      parentCommentIds: false,
       authorUsernames: true,
       publicationTimestamps: true,
       updatedContent: true,
