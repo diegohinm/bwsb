@@ -37,6 +37,12 @@ function stub() {
         schema: { "ohlcv-1m": { end: "2026-12-23T05:00:00.000000000Z" }, "ohlcv-1d": { end: "2026-12-23T00:00:00.000000000Z" } },
       }));
     }
+    if (url.includes("metadata.get_record_count")) {
+      // The free live-edge probe (observed 2026-12-30): same edge as the range here.
+      const schema = new URL(url).searchParams.get("schema");
+      const edge = schema === "ohlcv-1d" ? "2026-12-23T00:00:00.000000000Z" : "2026-12-23T05:00:00.000000000Z";
+      return new Response(JSON.stringify({ detail: { case: "data_end_after_available_end", payload: { available_end: edge } } }), { status: 422 });
+    }
     const body = new URLSearchParams(String(init?.body ?? ""));
     if (url.includes("symbology.resolve")) {
       const symbols = (body.get("symbols") ?? "").split(",");

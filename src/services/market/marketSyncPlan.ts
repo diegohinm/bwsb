@@ -20,9 +20,10 @@ export function marketSyncPlan(params: {
   /** Newest stored bar/quote time for the tracked universe, if any. */
   newestStoredAt: Date | null;
   /**
-   * How long after the close the final sync keeps trying. EQUS.MINI can publish
-   * the session late (T+1); retrying every tick all night would turn a missing
-   * closing bar into a stream of paid requests.
+   * How long after the close the final sync keeps trying. The closing minutes
+   * can be published late (if the live edge is unknown, only the next day's
+   * T+1 boundary proves them); retrying every tick all night would turn a
+   * missing closing bar into a stream of paid requests.
    */
   finalCloseWindowHours?: number;
 }): { kind: MarketSyncKind; reason: string; sessionClose: string | null } {

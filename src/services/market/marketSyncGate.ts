@@ -19,8 +19,9 @@ import { marketSyncPlan, publicationCatchUp, type MarketSyncKind } from "./marke
  *                      missing (bounded window; see marketSyncPlan).
  *   publication_catch_up
  *                      market closed, but the provider has PUBLISHED a regular
- *                      session that a stored symbol in scope lacks (EQUS.MINI
- *                      is T+1). Checked with free metadata only.
+ *                      session that a stored symbol in scope lacks (e.g. when
+ *                      the live-edge probe failed and only the daily, T+1
+ *                      boundary was known). Checked with free metadata only.
  *   none               nothing to fetch: NO paid request until one of the above.
  *
  * Scope: the scheduled job's fixed symbol list, or the symbols of the queue's

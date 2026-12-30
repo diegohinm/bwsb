@@ -90,8 +90,16 @@ class DatabentoHttpError extends Error {
 const DELAYED_LOOKBACK_MINUTES = 90;
 /** Widened window: reaches back over the whole regular session before the end. */
 const SESSION_LOOKBACK_MS = 12 * 60 * 60_000;
-/** Dataset availability moves once a day; don't re-ask on every refresh. */
+/** The dataset's daily range boundary moves once a day; don't re-ask on every refresh. */
 const RANGE_CACHE_MS = 10 * 60_000;
+/**
+ * The live publication edge moves every few minutes during a session (measured
+ * 2026-12-30 in 10-minute steps), so it is re-probed far more often than the
+ * daily range — still a free metadata call, at most one per schema per minute.
+ */
+const LIVE_EDGE_CACHE_MS = 60_000;
+/** Any symbol the equities dataset always carries will do for the edge probe. */
+const LIVE_EDGE_PROBE_SYMBOL = "SPY";
 /** Symbol → instrument_id mappings are stable within a trading day. */
 const SYMBOLOGY_CACHE_MS = 12 * 60 * 60_000;
 /** Symbology is resolved over this many days back, to span long closures. */
@@ -102,6 +110,8 @@ const rangeCache = new Map<
   string,
   { end: string | null; bySchema: Record<string, string>; expiresAt: number }
 >();
+/** Per dataset+schema live publication edge (see probeLiveAvailableEnd). */
+const liveEdgeCache = new Map<string, { end: string | null; expiresAt: number }>();
 /** Per-day symbology cache: instrument_id → raw symbol. */
 const symbologyCache = new Map<string, { map: Map<number, string>; expiresAt: number }>();
 
@@ -109,9 +119,10 @@ const symbologyCache = new Map<string, { map: Map<number, string>; expiresAt: nu
  * PAID ANSWERS ARE NOT BOUGHT TWICE — and the protection is PERSISTENT.
  *
  * This provider used to remember paid answers in a module-scope memo that
- * expired after six hours and on every restart. EQUS.MINI publishes once a day,
- * so the request window stayed fixed for about a day and each expiry re-bought
- * it: 23 of the 26 paid runs measured 2026-12-23..30 were such re-buys.
+ * expired after six hours and on every restart. Only the daily (T+1) range
+ * boundary was trusted then, so the request window stayed fixed for about a
+ * day and each expiry re-bought it: 23 of the 26 paid runs measured
+ * 2026-12-23..30 were such re-buys.
  *
  * Every paid timeseries request now goes through `acquireCoverage`
  * (marketCoverage.ts): only intervals missing from `market_data_coverage` and
@@ -124,7 +135,19 @@ const symbologyCache = new Map<string, { map: Map<number, string>; expiresAt: nu
 /** Test hook: forget the free metadata caches (dataset range, symbology). */
 export function __resetDatabentoCachesForTests(): void {
   rangeCache.clear();
+  liveEdgeCache.clear();
   symbologyCache.clear();
+}
+
+/**
+ * Databento returns nanosecond precision ("…T00:00:00.000000000Z"), which
+ * Date.parse rejects; trim to milliseconds. Null for anything unparseable.
+ */
+function normalizeNanoIso(v: string | undefined): string | null {
+  if (!v) return null;
+  const trimmed = v.replace(/(\.\d{3})\d+Z$/, "$1Z");
+  const ms = Date.parse(trimmed);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
 function storedToDelayed(bar: StoredBar): DelayedBar {
@@ -444,8 +467,10 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     const lookbackMinutes = params.lookbackMinutes ?? DELAYED_LOOKBACK_MINUTES;
 
     // A historical dataset publishes up to its own availability end, which lags
-    // real time (measured 2026-12-30: EQUS.MINI ohlcv-1m ends at 05:00Z, i.e.
-    // session D is published on D+1). Asking past it is a hard 422.
+    // real time by minutes, not a day: get_dataset_range reports the daily
+    // boundary (05:00Z for ohlcv-1m), but the current session is served up to a
+    // live edge minutes behind the clock (see datasetAvailableEnd). Asking past
+    // the edge is a hard 422.
     const availableEnd = await this.datasetAvailableEnd(schema);
     const availableEndMs = availableEnd ? Date.parse(availableEnd) : cutoffMs;
     const availableMs = Math.min(cutoffMs, availableEndMs);
@@ -647,13 +672,35 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
   }
 
   /**
-   * How far this dataset's data actually goes, for one schema. Cached briefly —
-   * it only moves once a day, and the worker asks every refresh.
+   * How far this dataset's data actually goes, for one schema: the later of the
+   * daily range boundary and the live publication edge, never past now.
+   *
+   * WHY TWO SOURCES. `metadata.get_dataset_range` reports the boundary of the
+   * last fully published day — for EQUS.MINI ohlcv-1m, 05:00Z — and trusting it
+   * alone made every intraday refresh fetch nothing newer than the previous
+   * session (T+1). The historical API in fact serves the current session up to
+   * a live edge a few minutes behind the clock: measured 2026-12-30 with free
+   * metadata calls, get_dataset_range said 05:00Z while SPY ohlcv-1m was
+   * servable to 21:10Z at 21:14Z and to 21:20Z at 21:30Z (390 regular-session
+   * bars counted for the day). The edge is probed separately
+   * (probeLiveAvailableEnd); if the probe fails the daily boundary still holds,
+   * which is the old, safe behavior.
    */
   private async datasetAvailableEnd(
     schema: string,
     dataset: string = this.equitiesDataset,
   ): Promise<string | null> {
+    const daily = await this.datasetRangeEnd(schema, dataset);
+    const live = await this.probeLiveAvailableEnd(schema, dataset);
+    const best = Math.max(daily ? Date.parse(daily) : -Infinity, live ? Date.parse(live) : -Infinity);
+    if (!Number.isFinite(best)) return null;
+    // Never past the clock: an edge from a skewed upstream clock cannot make a
+    // bar that has not happened yet look published.
+    return new Date(Math.min(best, Date.now())).toISOString();
+  }
+
+  /** The daily range boundary from get_dataset_range. Cached RANGE_CACHE_MS. */
+  private async datasetRangeEnd(schema: string, dataset: string): Promise<string | null> {
     const cached = rangeCache.get(dataset);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.bySchema[schema] ?? cached.end;
@@ -665,27 +712,75 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       schema?: Record<string, { start?: string; end?: string }>;
     }>("metadata.get_dataset_range", { dataset });
 
-    const normalize = (v: string | undefined): string | null => {
-      if (!v) return null;
-      // Databento returns nanosecond precision ("…T00:00:00.000000000Z"), which
-      // Date.parse rejects; trim to milliseconds.
-      const trimmed = v.replace(/(\.\d{3})\d+Z$/, "$1Z");
-      const ms = Date.parse(trimmed);
-      return Number.isNaN(ms) ? null : new Date(ms).toISOString();
-    };
-
     const bySchema: Record<string, string> = {};
     for (const [name, r] of Object.entries(payload.schema ?? {})) {
-      const end = normalize(r?.end);
+      const end = normalizeNanoIso(r?.end);
       if (end) bySchema[name] = end;
     }
-    const end = normalize(payload.end);
+    const end = normalizeNanoIso(payload.end);
     rangeCache.set(dataset, {
       end,
       bySchema,
       expiresAt: Date.now() + RANGE_CACHE_MS,
     });
     return bySchema[schema] ?? end;
+  }
+
+  /**
+   * FREE probe of the live publication edge for one schema.
+   *
+   * A `metadata.get_record_count` (metadata is free) whose `end` lies in the
+   * future is refused with 422 `data_end_after_available_end`, and the refusal
+   * carries the exact edge in `detail.payload.available_end` (observed
+   * 2026-12-30; not a documented contract, so anything else — another status,
+   * another case, no payload, a network error — returns null and the daily
+   * boundary applies). Cached LIVE_EDGE_CACHE_MS, failures included, so a
+   * broken probe costs one request a minute, not one per job.
+   */
+  private async probeLiveAvailableEnd(schema: string, dataset: string): Promise<string | null> {
+    const cacheKey = `${dataset}:${schema}`;
+    const cached = liveEdgeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.end;
+
+    // Same gate as every other Databento call: never from the API process.
+    assertProviderCallsAllowed("Databento");
+    let end: string | null = null;
+    try {
+      const now = Date.now();
+      const params = new URLSearchParams({
+        dataset,
+        symbols: LIVE_EDGE_PROBE_SYMBOL,
+        schema,
+        stype_in: DATABENTO_CONFIG.stypeIn,
+        start: new Date(now - 60 * 60_000).toISOString(),
+        end: new Date(now + 60 * 60_000).toISOString(),
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${this.baseUrl}/metadata.get_record_count?${params}`, {
+          signal: leaseAwareSignal(controller.signal),
+          headers: { Authorization: this.authHeader() },
+        });
+        if (res.status === 422) {
+          const body = (await res.json().catch(() => null)) as {
+            detail?: { case?: string; payload?: { available_end?: string } };
+          } | null;
+          if (body?.detail?.case === "data_end_after_available_end") {
+            end = normalizeNanoIso(body.detail.payload?.available_end);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // The probe is an optimization over the daily boundary; a lost lease is
+      // the one failure that must still stop the job.
+      assertJobLeaseHeld();
+      end = null;
+    }
+    liveEdgeCache.set(cacheKey, { end, expiresAt: Date.now() + LIVE_EDGE_CACHE_MS });
+    return end;
   }
 
   /** instrument_id → raw symbol, for the day the bars belong to. Cached. */

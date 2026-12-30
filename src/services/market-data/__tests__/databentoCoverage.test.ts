@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   DatabentoMarketDataProvider,
   __resetDatabentoCachesForTests,
+  databentoCandleCoverageKey,
 } from "../providers/databentoMarketData.provider.js";
+import { marketSyncPlan } from "../../market/marketSyncPlan.js";
 import {
   aggregateMinuteBars,
   eligibleSpan,
@@ -38,6 +40,12 @@ let available = "2026-12-23T05:00:00.000000000Z";
 let availableDaily = "2026-12-23T00:00:00.000000000Z";
 let paid: Array<{ schema: string; symbols: string; start: string; end: string }> = [];
 let failNextPaid: number | null = null;
+/**
+ * The live publication edge get_record_count reports in its 422 (observed
+ * 2026-12-30). Null = same as the daily range end; "fail" = the probe errors.
+ */
+let liveEdge: string | null | "fail" = null;
+let probes = 0;
 
 /** Deterministic close for a symbol at a bar start. */
 const closeAt = (symbol: string, ms: number) => IDS[symbol]! * 100 + Math.round(((ms / MIN) % 1440)) / 100;
@@ -66,8 +74,19 @@ beforeEach(() => {
   availableDaily = "2026-12-23T00:00:00.000000000Z";
   paid = [];
   failNextPaid = null;
+  liveEdge = null;
+  probes = 0;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    if (url.includes("metadata.get_record_count")) {
+      probes += 1;
+      if (liveEdge === "fail") return new Response("upstream error", { status: 500 });
+      const schema = new URL(url).searchParams.get("schema");
+      const edge = liveEdge ?? (schema === "ohlcv-1d" ? availableDaily : available);
+      return new Response(JSON.stringify({
+        detail: { case: "data_end_after_available_end", status_code: 422, payload: { dataset: "EQUS.MINI", available_end: edge } },
+      }), { status: 422 });
+    }
     if (url.includes("metadata.get_dataset_range")) {
       return new Response(JSON.stringify({
         start: "2023-03-28T00:00:00.000000000Z",
@@ -93,7 +112,8 @@ beforeEach(() => {
       failNextPaid = null;
       return new Response('{"detail":{"case":"account_insufficient_funds"}}', { status });
     }
-    const limit = Date.parse((schema === "ohlcv-1d" ? availableDaily : available).replace(/(\.\d{3})\d+Z$/, "$1Z"));
+    const edge = schema === "ohlcv-1d" ? availableDaily : liveEdge && liveEdge !== "fail" ? liveEdge : available;
+    const limit = Date.parse(edge.replace(/(\.\d{3})\d+Z$/, "$1Z"));
     if (end > limit) {
       return new Response('{"detail":{"case":"data_end_after_available_end"}}', { status: 422 });
     }
@@ -132,6 +152,106 @@ describe("interval arithmetic", () => {
     // Published through 05:00Z; daily bars floor to the UTC day.
     assert.deepEqual(eligibleSpan({ start: 0, end: 10 * DAY }, 3 * DAY + 5 * 3_600_000, DAY), { start: 0, end: 3 * DAY });
     assert.equal(eligibleSpan({ start: 4 * DAY, end: 5 * DAY }, 3 * DAY, DAY), null);
+  });
+});
+
+/**
+ * INTRADAY, NOT T+1. get_dataset_range reports the last fully published day
+ * (EQUS.MINI ohlcv-1m: 05:00Z), but the current session is servable up to a
+ * live edge minutes behind the clock (measured 2026-12-30: 21:10Z at 21:14Z,
+ * 21:20Z at 21:30Z). Trusting the daily boundary alone made every intraday
+ * refresh fetch nothing newer than the previous session.
+ */
+describe("Databento publication edge", () => {
+  it("fetches the current session up to the live edge, not the previous day", async () => {
+    available = "2026-12-22T05:00:00.000000000Z"; // daily boundary: only 12-21 is "published"
+    liveEdge = "2026-12-22T18:10:00.000000000Z"; // mid-session on 12-22
+    const result = await new DatabentoMarketDataProvider(memoryCoverageStore()).getDelayedBars({
+      symbols: ["SPY"],
+      cutoffIso: "2026-12-22T18:30:00.000Z",
+    });
+    assert.equal(result.windowEnd, "2026-12-22T18:10:00.000Z");
+    assert.equal(result.latestBySymbol.get("SPY")?.observedAt, "2026-12-22T18:09:00.000Z");
+    assert.ok(paid.every((p) => Date.parse(p.end) <= Date.parse("2026-12-22T18:10:00.000Z")), JSON.stringify(paid));
+  });
+
+  it("falls back to the daily boundary when the edge probe fails", async () => {
+    available = "2026-12-22T05:00:00.000000000Z";
+    liveEdge = "fail";
+    const result = await new DatabentoMarketDataProvider(memoryCoverageStore()).getDelayedBars({
+      symbols: ["SPY"],
+      cutoffIso: "2026-12-22T18:30:00.000Z",
+    });
+    // The last session the daily boundary proves: 12-21, ending at its close.
+    assert.equal(result.windowEnd, "2026-12-21T21:00:00.000Z");
+  });
+
+  it("never reports an edge past the clock", async () => {
+    liveEdge = "2099-01-01T00:00:00.000000000Z";
+    const published = await new DatabentoMarketDataProvider(memoryCoverageStore()).publishedThrough();
+    assert.ok(published && Date.parse(published) <= Date.now(), String(published));
+  });
+
+  it("probes the edge at most once a minute per schema, and the probe is not a paid request", async () => {
+    liveEdge = "2026-12-22T18:10:00.000000000Z";
+    available = "2026-12-22T05:00:00.000000000Z";
+    const provider = new DatabentoMarketDataProvider(memoryCoverageStore());
+    await provider.getDelayedBars({ symbols: ["SPY"], cutoffIso: "2026-12-22T18:30:00.000Z" });
+    const bought = paid.length;
+    await provider.getDelayedBars({ symbols: ["SPY"], cutoffIso: "2026-12-22T18:30:00.000Z" });
+    assert.equal(probes, 1);
+    assert.equal(paid.length, bought, "the second refresh is served from coverage");
+  });
+});
+
+/**
+ * MARKET_DATA_REFRESH_SECONDS=300. One simulated session at a 5-minute tick,
+ * with the gate's plan deciding which ticks may call the provider, the cutoff
+ * at now − MARKET_DATA_DELAY_MINUTES (15) as getDelayedQuotesForIngestion
+ * computes it, and the live edge advancing in 10-minute steps about 4 minutes
+ * behind the clock (as measured 2026-12-30). Each tick buys only the minutes
+ * since the previous one, so a slower tick cannot leave a hole as long as it
+ * is shorter than the 90-minute narrow window.
+ */
+describe("a 300-second refresh keeps 1-minute coverage complete", () => {
+  it("covers every regular-session minute and stores the final close", async () => {
+    const store = memoryCoverageStore();
+    const TICK = 300_000;
+    const open = Date.parse("2026-12-22T14:30:00Z");
+    const close = Date.parse("2026-12-22T21:00:00Z");
+    let newest: Date | null = null;
+    let calls = 0;
+    let requestsAfterFinal = 0;
+    let finalStoredAt: number | null = null;
+    for (let t = open; t <= close + 3 * 3_600_000; t += TICK) {
+      const now = new Date(t);
+      const plan = marketSyncPlan({ now, delayMinutes: 15, newestStoredAt: newest });
+      if (plan.kind === "none") continue;
+      __resetDatabentoCachesForTests(); // five minutes have passed: free caches expired
+      available = "2026-12-22T05:00:00.000000000Z"; // the daily boundary stays T+1 all day
+      liveEdge = new Date(Math.floor((t - 4 * MIN) / (10 * MIN)) * 10 * MIN).toISOString();
+      const before = paid.length;
+      const result = await new DatabentoMarketDataProvider(store).getDelayedBars({
+        symbols: ["SPY"],
+        cutoffIso: new Date(t - 15 * MIN).toISOString(),
+      });
+      calls += 1;
+      if (finalStoredAt !== null) requestsAfterFinal += paid.length - before;
+      const bar = result.latestBySymbol.get("SPY");
+      if (bar) newest = new Date(bar.observedAt);
+      if (newest && newest.getTime() >= close - MIN && finalStoredAt === null) finalStoredAt = t;
+    }
+
+    const covered = await store.coveredSpans(databentoCandleCoverageKey("1m"), ["SPY"], { start: open, end: close });
+    assert.deepEqual(subtractSpans({ start: open, end: close }, covered.get("SPY") ?? []), [], "no minute of the session is uncovered");
+    assert.equal(newest?.toISOString(), "2026-12-22T20:59:00.000Z", "the last regular-session minute is stored");
+    // The final sync lands on the first tick after close + delay.
+    assert.equal(finalStoredAt, Date.parse("2026-12-22T21:15:00Z"));
+    assert.equal(requestsAfterFinal, 0, "nothing is bought once the close is stored");
+    // About one request per tick in session: no re-buys.
+    assert.ok(paid.length <= calls + 1, `paid=${paid.length} calls=${calls}`);
+    const ends = paid.map((p) => p.end);
+    assert.equal(new Set(ends).size, ends.length, "no window is bought twice");
   });
 });
 

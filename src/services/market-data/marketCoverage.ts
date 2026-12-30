@@ -14,8 +14,10 @@ import type { CandleTimeframe } from "./marketData.types.js";
  *
  * WHY. Measured 2026-12-23..30: of 26 scheduled runs that reached Databento
  * after the in-process paid-result memo shipped, 23 bought a window already
- * bought. EQUS.MINI publishes once a day (T+1), so the request window end stays
- * fixed for about 24 h; the memo expired every 6 h and on every restart, and
+ * bought. The provider only trusted get_dataset_range's daily (T+1) boundary,
+ * so the request window end stayed fixed for about 24 h (the live intraday
+ * edge, found 2026-12-30, is now probed too — see the provider's
+ * datasetAvailableEnd); the memo expired every 6 h and on every restart, and
  * each expiry re-bought the identical window. The candle path was worse: it
  * never clamped its end to the dataset's published range, so every CANDLES
  * job asked for data past it, got a 422, and was recorded as done.
