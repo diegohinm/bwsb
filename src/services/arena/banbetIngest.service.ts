@@ -821,6 +821,9 @@ export async function ingestBanbetsFromBot(
       status: parsed.outcome,
       resolvedAt,
       outcomeCommentId: row.externalId,
+      // The verdict's permalink travels with the record: the comment itself
+      // expires with the rest of the Reddit content (rolling retention).
+      outcomeUrl: row.url ?? null,
       // THE BOT'S `Move` IS THE TARGET MOVE, NOT A REALIZED RETURN. They
       // coincide for a win — the bet resolves because the target was reached —
       // and for a loss the bot never publishes the price at expiry, so the

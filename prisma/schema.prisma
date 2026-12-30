@@ -2034,6 +2034,9 @@ model WsbBanbets {
   /// The bot's outcome comment. Its uniqueness is what stops one published
   /// result from being counted twice, and it is the provenance of the verdict.
   outcomeCommentId  String? @unique @map("outcome_comment_id")
+  /// Permalink of that outcome comment, kept with the record so the verdict's
+  /// provenance survives the comment's own 30-day retention.
+  outcomeUrl        String? @map("outcome_url")
 
   /// Elapsed time the bot reported, in seconds, with how coarse that figure is
   /// (`minute` | `hour` | `day` | `week`). The bot prints "14m", never

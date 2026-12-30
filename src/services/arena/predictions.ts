@@ -63,7 +63,9 @@ export async function predictions(req: Request) {
  -- THE OFFICIAL VERDICT'S PROVENANCE: the WSB bot's outcome comment, stored by
  -- the comment sync. A won/lost/expired row links to the message that decided
  -- it; a row with no outcome comment has no verdict to link (UNRESOLVED).
- CASE WHEN b.outcome_comment_id IS NOT NULL THEN oc.url END,
+ -- The permalink stored on the record first: the comment row expires under the
+ -- 30-day retention of Reddit content, the record and its provenance do not.
+ CASE WHEN b.outcome_comment_id IS NOT NULL THEN coalesce(b.outcome_url, oc.url) END,
  -- WHERE THE PUBLICATION TIME COMES FROM. created_at is the posted_at of the
  -- bot's Reddit confirmation (banbetIngest: never the fetch time), or, for a
  -- record rebuilt from an outcome alone, resolution minus the bot's duration.

@@ -2,7 +2,6 @@ import { Prisma } from "@prisma/client";
 
 import { env } from "../../config/env.js";
 import { prisma } from "../../lib/prisma.js";
-import { BANBET_BOT_AUTHOR_HASH } from "../arena/banbetIngest.service.js";
 import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
 
 /**
@@ -16,10 +15,17 @@ import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
  *     reviews before anybody switches deletion on.
  *   - BATCHED: at most `batchSize` rows per statement and `maxBatches`
  *     statements per run, oldest first. No large uncontrolled DELETE.
- *   - COMPETITIVE RECORDS ARE KEPT whatever their age: every comment or post a
- *     banbet points at (command, bot reply, outcome, bot record source, thread)
- *     and every message from the banbet bot itself. Leaderboards, resolution
- *     and evidence depend on them.
+ *   - REDDIT CONTENT EXPIRES WITH NO EXCEPTIONS. A post or comment older than
+ *     the retention period is eligible whatever references it — a Banbet's
+ *     command, the bot's reply, its outcome message, the bot's own messages.
+ *     Being linked to a competitive record is not a reason to keep complete
+ *     Reddit content past its period (one rolling period, the same for every
+ *     provider the content came from: REDDIT_RETENTION_DAYS, default 30).
+ *   - COMPETITIVE RECORDS ARE KEPT as normalized evidence, not as content:
+ *     wsb_banbets and yolo_bets hold ticker, side, target, deadline, status,
+ *     score, timestamps, the Reddit ids and the verdict's permalink
+ *     (wsb_banbets.outcome_url). Leaderboards, verdict links and resolution read
+ *     those columns, never the expired comment.
  *   - PREDICTION EVIDENCE IS KEPT: a ticker's 1-minute bars stay from the
  *     entry time of its earliest still-active bet (OPEN_BET_EVIDENCE).
  *   - Ticker link rows go with their content (FK ON DELETE CASCADE). Derived
@@ -32,12 +38,14 @@ export const COVERAGE_GAP_DAYS = 365;
 
 /**
  * A minute bar an OPEN prediction may still be resolved against. The resolver
- * (arena/betResolution.service) reads the finest bars in the bet's whole window,
- * from entry to expiry, and calls a bet lost when none of them touched the
- * target. Deleting the old minutes of a bet that runs longer than the retention
- * period would leave only its recent minutes, and a touch in the deleted part
- * would turn a win into a loss. So minutes of a ticker are kept from the entry
- * time of its earliest still-active bet; resolution releases them.
+ * (arena/betResolution.service) reads the bet's 1-minute bars from entry to
+ * expiry together with market_data_coverage, and a covered minute with no bar
+ * counts as a minute without trades. Deleting the old minutes of a bet that
+ * runs longer than the retention period would leave their coverage rows
+ * behind, so a touch in the deleted part would read as "no trade" and turn a
+ * win into a loss. So minutes of a ticker are kept from the entry time of its
+ * earliest still-active bet (pending verification included: it stays active);
+ * resolution releases them.
  */
 const OPEN_BET_EVIDENCE = Prisma.sql`EXISTS (
   SELECT 1 FROM yolo_bets y
@@ -64,25 +72,6 @@ export type RetentionReport = {
   durationMs: number;
 };
 
-/** Canonical ids of every Reddit item a competitive record depends on. */
-export async function competitiveRedditIds(): Promise<string[]> {
-  const rows = await prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
-    SELECT DISTINCT regexp_replace(v.id, '^t[0-9]_', '') AS id
-      FROM wsb_banbets b
-      CROSS JOIN LATERAL (VALUES
-        (b.reddit_comment_id), (b.reddit_post_id), (b.bot_reply_comment_id),
-        (b.outcome_comment_id), (b.bot_record_source_comment_id)
-      ) AS v(id)
-     WHERE v.id IS NOT NULL AND v.id <> ''
-    UNION
-    -- Extracted predictions keep their evidence ids too.
-    SELECT DISTINCT regexp_replace(v.id, '^t[0-9]_', '') AS id
-      FROM bets b
-      CROSS JOIN LATERAL (VALUES (b.reddit_comment_id), (b.reddit_post_id)) AS v(id)
-     WHERE v.id IS NOT NULL AND v.id <> ''`);
-  return rows.map((r) => r.id);
-}
-
 async function avgRowBytes(
   table: "social_posts" | "social_comments" | "market_data_jobs" | "market_candles" | "reddit_coverage_intervals",
 ): Promise<number | null> {
@@ -96,23 +85,13 @@ async function avgRowBytes(
 async function socialTable(params: {
   table: "social_posts" | "social_comments";
   cutoff: Date;
-  preserved: string[];
   dryRun: boolean;
   batchSize: number;
   maxBatches: number;
 }): Promise<RetentionTableReport> {
   const t = Prisma.raw(params.table);
-  const keep = params.preserved.length > 0 ? params.preserved : ["__none__"];
-  // The banbet bot's own messages are kept by author (comments only).
-  const botClause =
-    params.table === "social_comments"
-      ? Prisma.sql`AND (x.author_hash IS DISTINCT FROM ${BANBET_BOT_AUTHOR_HASH})`
-      : Prisma.empty;
-  const eligible = Prisma.sql`
-    x.posted_at < ${params.cutoff}
-    AND x.external_id <> ALL(${keep}::text[])
-    AND regexp_replace(coalesce(x.reddit_id, ''), '^t[0-9]_', '') <> ALL(${keep}::text[])
-    ${botClause}`;
+  // By publication time only. No reference — a Banbet's, the bot's — keeps it.
+  const eligible = Prisma.sql`x.posted_at < ${params.cutoff}`;
 
   const [counts] = await prisma.$queryRaw<{ eligible: number; old: number }[]>(Prisma.sql`
     SELECT count(*) FILTER (WHERE ${eligible})::int AS eligible,
@@ -212,12 +191,11 @@ export async function runDataRetention(options: { now?: Date; forceDryRun?: bool
   const dryRun = options.forceDryRun === true || !config.enabled;
   const marketDryRun = options.forceDryRun === true || !env.MARKET_RETENTION_ENABLED;
   const cutoff = new Date(now.getTime() - config.days * 86_400_000);
-  const preserved = await competitiveRedditIds();
 
   const tables: RetentionTableReport[] = [];
   for (const table of ["social_comments", "social_posts"] as const) {
     tables.push(
-      await socialTable({ table, cutoff, preserved, dryRun, batchSize: config.batchSize, maxBatches: config.maxBatches }),
+      await socialTable({ table, cutoff, dryRun, batchSize: config.batchSize, maxBatches: config.maxBatches }),
     );
   }
   tables.push(

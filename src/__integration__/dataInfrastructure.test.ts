@@ -13,6 +13,8 @@ import { RedditProviderError } from "../providers/reddit/providerErrors.js";
 import { latestCompleteCoverageEnd, recordCoverage } from "../services/reddit/sources/coverage.js";
 import { buildRedditSourcesConfig, setRedditSourcesConfigForTests } from "../services/reddit/sources/sourceConfig.js";
 import { runDataRetention } from "../services/retention/dataRetention.service.js";
+import { predictions } from "../services/arena/predictions.js";
+import type { Request } from "express";
 import type { SocialPostItem } from "../services/social/socialData.types.js";
 
 after(async () => {
@@ -192,40 +194,60 @@ test("coverage is recorded and read back across providers", async () => {
   assert.equal(latest?.toISOString(), end.toISOString());
 });
 
-test("retention: dry run counts only; enabled run deletes in batches and keeps competitive records", async () => {
+test("retention: dry run counts only; enabled run deletes in batches, banbet-linked content included, and keeps the normalized record", async () => {
   const old = new Date(Date.now() - 40 * 86_400_000);
   const plainIds = Array.from({ length: 12 }, (_, i) => `oldplain${i}`);
   await saveSocialItems([
     ...plainIds.map((id) => comment(id, `t1_${id}`, "arctic_shift", old)),
     comment("oldbet1", "t1_oldbet1", "arctic_shift", old, "!banbet GME 100 7d"),
+    comment("oldverdict1", "t1_oldverdict1", "arctic_shift", old, "BanBet Lost"),
   ]);
   await prisma.$executeRaw`INSERT INTO wsb_banbets
-    (username_hash, ticker, operator, target_price, side, status, created_at, expires_at, confirmation, reddit_comment_id)
-    VALUES ('ret_test', 'GME', '>', 100, 'bull', 'lost', now() - interval '40 days', now() - interval '33 days', 'confirmed', 't1_oldbet1')`;
+    (username_hash, ticker, operator, target_price, side, status, created_at, expires_at, confirmation, reddit_comment_id,
+     outcome_comment_id, outcome_url)
+    VALUES ('ret_test', 'GME', '>', 100, 'bull', 'lost', now() - interval '40 days', now() - interval '33 days', 'confirmed', 't1_oldbet1',
+     'oldverdict1', 'https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/')`;
   await recordCoverage({
     subreddit: "wallstreetbets", contentType: "COMMENTS", provider: "arctic_shift",
     startAt: new Date(old.getTime() - 600_000), endAt: old, status: "complete",
   });
+  const allIds = [...plainIds, "oldbet1", "oldverdict1"];
 
   setRedditSourcesConfigForTests(buildRedditSourcesConfig({ REDDIT_RETENTION_BATCH_SIZE: "10" }));
   const dry = await runDataRetention();
   assert.equal(dry.dryRun, true);
   const comments = dry.tables.find((t) => t.table === "social_comments")!;
-  assert.equal(comments.eligibleRows, 12);
-  assert.equal(comments.preservedRows, 1, "the banbet's comment is preserved");
+  assert.equal(comments.eligibleRows, 14, "a Banbet reference does not keep complete Reddit content");
+  assert.equal(comments.preservedRows, 0);
   assert.equal(comments.deletedRows, 0);
   const coverage = dry.tables.find((t) => t.table === "reddit_coverage_intervals")!;
   assert.equal(coverage.eligibleRows, 1, "only the interval that ended before the cutoff");
   assert.equal(coverage.deletedRows, 0);
-  assert.equal(await prisma.socialComments.count({ where: { externalId: { in: plainIds } } }), 12);
+  assert.equal(await prisma.socialComments.count({ where: { externalId: { in: allIds } } }), 14);
 
   setRedditSourcesConfigForTests(buildRedditSourcesConfig({ REDDIT_RETENTION_ENABLED: "true", REDDIT_RETENTION_BATCH_SIZE: "10", REDDIT_RETENTION_MAX_BATCHES: "10" }));
   const real = await runDataRetention();
   const deleted = real.tables.find((t) => t.table === "social_comments")!;
-  assert.equal(deleted.deletedRows, 12);
-  assert.equal(deleted.batches, 2, "12 rows at 10 per statement = 2 batches (the minimum batch size is 10)");
-  assert.equal(await prisma.socialComments.count({ where: { externalId: { in: plainIds } } }), 0);
-  assert.equal(await prisma.socialComments.count({ where: { externalId: "oldbet1" } }), 1);
+  assert.equal(deleted.deletedRows, 14);
+  assert.equal(deleted.batches, 2, "14 rows at 10 per statement = 2 batches (the minimum batch size is 10)");
+  assert.equal(await prisma.socialComments.count({ where: { externalId: { in: allIds } } }), 0);
+  // The competitive record survives as normalized evidence, provenance included.
+  const record = await prisma.wsbBanbets.findFirstOrThrow({
+    where: { usernameHash: "ret_test" },
+    select: { status: true, ticker: true, redditCommentId: true, outcomeCommentId: true, outcomeUrl: true },
+  });
+  assert.deepEqual(record, {
+    status: "lost", ticker: "GME", redditCommentId: "t1_oldbet1", outcomeCommentId: "oldverdict1",
+    outcomeUrl: "https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/",
+  });
+  // …and the feed still links the verdict to the official message.
+  const feed = (await predictions({ query: { type: "banbet", ticker: "GME" } } as unknown as Request)) as unknown as {
+    resultUrl: string | null;
+  }[];
+  assert.ok(
+    feed.some((b) => b.resultUrl === "https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/"),
+    "the official result link survives the comment's retention",
+  );
   assert.equal(real.tables.find((t) => t.table === "reddit_coverage_intervals")!.deletedRows, 1);
   assert.ok(await latestCompleteCoverageEnd("wallstreetbets", "COMMENTS"), "recent coverage is kept");
   assert.equal(real.marketDryRun, true, "market retention stays a dry run unless separately enabled");
