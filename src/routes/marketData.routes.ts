@@ -1,6 +1,7 @@
 import { Router } from "express";
 
 import { ok, fail, asyncHandler } from "../lib/response.js";
+import { responseCache } from "../lib/responseCache.js";
 import {
   getOptionChain,
   getMarketDataDiagnostics,
@@ -160,7 +161,14 @@ marketDataRouter.get(
     if ("error" in parsed) return fail(res, parsed.error, 400);
 
     const limit = Math.min(50, numOrUndef(req.query.limit) ?? 10);
-    return ok(res, await getStoredMovers({ session: parsed.session, limit }));
+    return ok(
+      res,
+      await responseCache.get({
+        namespace: "market.movers",
+        key: `${parsed.session}:${limit}`,
+        load: () => getStoredMovers({ session: parsed.session, limit }),
+      }),
+    );
   }),
 );
 

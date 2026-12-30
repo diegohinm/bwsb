@@ -14,6 +14,8 @@ import {
 import { providerPublishedLatestSession } from "../services/market-data/marketDataAvailability.js";
 import { DATABENTO_CONFIG } from "../services/market-data/providers/databento.config.js";
 import type { MarketDataDisplayMode, MarketQuote } from "../services/market-data/marketData.types.js";
+import { marketSyncGate } from "../services/market/marketSyncGate.js";
+import { MarketAcquisitionBusyError } from "../services/market-data/marketCoverage.js";
 
 /**
  * WORKER JOB — market quotes.
@@ -108,6 +110,9 @@ async function refreshViaDelayedBars(symbols: string[]): Promise<JobMetadata> {
     availableEnd,
     barAgeMinutes,
     symbolsFromMemory,
+    providerRequests,
+    closeBasis,
+    sessionFinalSymbols,
   } = ingestion;
 
   const base = {
@@ -130,9 +135,13 @@ async function refreshViaDelayedBars(symbols: string[]): Promise<JobMetadata> {
     latestSessionPublished: providerPublishedLatestSession(availableEnd, new Date()),
     barAgeMinutes,
     symbolsRequested: symbols.length,
-    // Answered from an earlier paid request for the same window end: equal to
-    // symbolsRequested means this run bought nothing from the provider.
+    // Answered from stored coverage: equal to symbolsRequested means this run
+    // bought nothing from the provider. providerRequests counts what it did buy.
     symbolsFromMemory,
+    providerRequests,
+    // The stored close is the last regular 1m bar, not the official auction close.
+    closeBasis,
+    sessionFinalSymbols,
   };
 
   if (quotes.length === 0) {
@@ -207,7 +216,33 @@ export async function refreshMarketQuotes(): Promise<JobMetadata> {
   if (liveIngestionEnabled || demoModeActive()) {
     return refreshViaServiceQuotes(symbols);
   }
-  return refreshViaDelayedBars(symbols);
+
+  // NO REQUEST OUTSIDE MARKET HOURS: intraday syncs during the regular session,
+  // one final closing sync after close + delay, then nothing until the next open.
+  const gate = await marketSyncGate({ scope: "scheduled" });
+  if (!gate.allowed) {
+    return {
+      status: "skipped_market_closed",
+      mode: "delayed",
+      provider: env.MARKET_DATA_PROVIDER,
+      reason: gate.reason,
+      sessionClose: gate.sessionClose,
+      newestStoredAt: gate.newestStoredAt,
+      providerRequests: 0,
+    };
+  }
+  try {
+    const result = await refreshViaDelayedBars(symbols);
+    return { ...result, syncKind: gate.kind };
+  } catch (err) {
+    // Another worker holds the acquisition lock for this dataset and schema:
+    // it is buying (or has bought) these bars. Nothing is purchased here; the
+    // next tick reads its coverage. Not a provider failure.
+    if (err instanceof MarketAcquisitionBusyError) {
+      return { status: "skipped", mode: "delayed", reason: err.message, providerRequests: 0, syncKind: gate.kind };
+    }
+    throw err;
+  }
 }
 
 // Manual run: npm run market:refresh

@@ -92,6 +92,24 @@ function commentToItem(r: SocialComments): SocialPostItem {
  * Items are written one at a time and NOT wrapped in a transaction: a single
  * malformed item must not discard a whole ingestion run.
  */
+/**
+ * The same Reddit item can arrive from two providers under two external ids
+ * (a metered hash vs the bare Reddit id). The canonical-id unique indexes
+ * (migration 20261230120000) refuse the second copy with P2002; that is a
+ * duplicate to skip, not a reason to fail the whole page and its checkpoint.
+ */
+async function skipOnUniqueConflict<T>(write: () => Promise<T>): Promise<T | null> {
+  try {
+    return await write();
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === "P2002") {
+      increment("reddit_duplicate_canonical_skipped_total");
+      return null;
+    }
+    throw err;
+  }
+}
+
 export async function saveSocialItems(
   items: SocialPostItem[],
 ): Promise<{ posts: number; comments: number }> {
@@ -101,7 +119,7 @@ export async function saveSocialItems(
 
   for (const it of items) {
     if (it.type === COMMENT_TYPE) {
-      const row = await prisma.socialComments.upsert({
+      const row = await skipOnUniqueConflict(() => prisma.socialComments.upsert({
         where: { externalId: it.id },
         create: {
           externalId: it.id,
@@ -145,11 +163,12 @@ export async function saveSocialItems(
           parentCommentId: it.parentCommentId ?? undefined,
           fetchedAt: new Date(),
         },
-      });
+      }));
+      if (!row) continue;
       pending.push({ kind: "comment", rowId: row.id, item: it });
       comments += 1;
     } else {
-      const row = await prisma.socialPosts.upsert({
+      const row = await skipOnUniqueConflict(() => prisma.socialPosts.upsert({
         where: { externalId: it.id },
         create: {
           externalId: it.id,
@@ -194,7 +213,8 @@ export async function saveSocialItems(
           isScreenshot: it.isScreenshot,
           fetchedAt: new Date(),
         },
-      });
+      }));
+      if (!row) continue;
       pending.push({ kind: "post", rowId: row.id, item: it });
       posts += 1;
     }

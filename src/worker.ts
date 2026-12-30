@@ -35,6 +35,8 @@ import {
   CONFIG_REFRESH_MS,
   refreshRedditRuntimeConfig,
 } from "./services/reddit/redditRuntimeConfig.js";
+import { withCacheBump } from "./services/cache/cacheVersions.js";
+import { dataRetention } from "./jobs/dataRetention.job.js";
 import { syncRedditComments } from "./jobs/syncRedditComments.job.js";
 import { refreshTickerStrip } from "./jobs/refreshTickerStrip.job.js";
 import { refreshMarketPulse } from "./jobs/refreshMarketPulse.job.js";
@@ -251,7 +253,7 @@ export function startSchedulers(): void {
       name: "refreshMarketQuotes",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketQuotes,
       exclusive: true,
-      run: refreshMarketQuotes,
+      run: withCacheBump(refreshMarketQuotes, ["dashboard.ticker-strip", "dashboard.trending", "market.movers"]),
       initialDelayMs: 0,
     }),
     // THE MARKET-DATA PIPELINE, in two halves that never touch Reddit.
@@ -289,7 +291,7 @@ export function startSchedulers(): void {
       name: "refreshMarketMovers",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketMovers,
       exclusive: true,
-      run: refreshMarketMovers,
+      run: withCacheBump(refreshMarketMovers, ["market.movers"]),
       initialDelayMs: 5_000,
     }),
     // ── THE REDDIT INGESTION PAIR ────────────────────────────────────────────
@@ -330,6 +332,16 @@ export function startSchedulers(): void {
       run: syncRedditComments,
       initialDelayMs: 45_000,
     }),
+    // Rolling retention, once a day, database only. DRY RUN unless
+    // REDDIT_RETENTION_ENABLED / MARKET_RETENTION_ENABLED: it reports what it
+    // would delete so the impact is reviewed before anything is removed.
+    startJobLoop({
+      name: "dataRetention",
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.dataRetention,
+      exclusive: true,
+      run: dataRetention,
+      initialDelayMs: 10 * 60_000,
+    }),
     // Pulse aggregation is now a pure database job — see refreshSocialPulse.
     // It calls no provider, so its interval is a freshness choice, not a cost.
     startJobLoop({
@@ -341,7 +353,7 @@ export function startSchedulers(): void {
     startJobLoop({
       name: "refreshTickerStrip",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshTickerStrip,
-      run: refreshTickerStrip,
+      run: withCacheBump(refreshTickerStrip, ["dashboard.ticker-strip", "dashboard.trending"]),
       // Runs on DB data only — give the first social/market runs a head start.
       initialDelayMs: 60_000,
     }),
@@ -350,7 +362,7 @@ export function startSchedulers(): void {
     startJobLoop({
       name: "refreshMarketPulse",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketPulse,
-      run: refreshMarketPulse,
+      run: withCacheBump(refreshMarketPulse, ["dashboard.market-pulse"]),
       initialDelayMs: 65_000,
     }),
     // Per-ticker social buckets: pure derivation over stored content, so the

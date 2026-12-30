@@ -4,6 +4,13 @@ import { getArcticShiftSource, type ArcticShiftSocialSource } from "../social/pr
 import { budgetAllowsSpending } from "./mindcaseBudget.service.js";
 import { benchSource, readCursor, type FetchOutcome, type RedditSource, type StreamKind, type SyncWindow } from "./redditSync.service.js";
 import type { SocialPostItem } from "../social/socialData.types.js";
+import type { AdapterResult, RedditSourceAdapter } from "./sources/adapter.js";
+import { BudgetExceededError, createPrismaSpendLedger, createSpendGate, budgetPeriod, type SpendGate, type SpendLedger } from "./sources/budget.js";
+import { REDDIT_SOURCE_CATALOG, isOperationEligible, operationFor, type RedditOperation, type RedditSourceId } from "./sources/catalog.js";
+import type { CircuitPolicy } from "./sources/circuitBreaker.js";
+import { fetchLayerAdapter, pullPushAdapter, scrapeCreatorsAdapter, socialTapAdapter } from "./sources/liveAdapters.js";
+import { selectStreamProviders, type ProviderView, type StreamDecision } from "./sources/selection.js";
+import { configurationBlocker, describeRedditSources, getRedditSourcesConfig, type RedditSourcesConfig } from "./sources/sourceConfig.js";
 
 /**
  * THE ONE PLACE THAT DECIDES WHICH UPSTREAM COLLECTS REDDIT DATA.
@@ -207,7 +214,49 @@ export type MeteredFetcher = {
 export type RouterDeps = {
   arctic?: ArcticFetcher;
   metered?: MeteredFetcher;
+  /** Live adapters by id. Defaults to the documented adapters in sources/. */
+  adapters?: Partial<Record<RedditSourceId, RedditSourceAdapter>>;
+  /** The spend gate for a paid adapter. Required before any paid request. */
+  gate?: SpendGate;
+  /** Page budget for a newest-first walk. */
+  maxPages?: number;
 };
+
+export const DEFAULT_ADAPTERS: Partial<Record<RedditSourceId, RedditSourceAdapter>> = {
+  pullpush: pullPushAdapter,
+  fetchlayer: fetchLayerAdapter,
+  socialtap: socialTapAdapter,
+  scrapecreators: scrapeCreatorsAdapter,
+};
+
+/** A no-op gate for free providers (and for tests of free paths). */
+const FREE_GATE: SpendGate = {
+  paid: false,
+  async reserve() { return null; },
+  async settle() { return 0; },
+  async fail() { return 0; },
+  async release() {},
+  get chargedUsd() { return 0; },
+};
+
+function toOutcome(result: AdapterResult): FetchOutcome {
+  return {
+    items: result.items,
+    lagSeconds: result.lagSeconds,
+    newestSeenAt: result.newestSeenAt,
+    newestSeenId: result.newestSeenId,
+    hasMore: result.hasMore,
+    order: result.order,
+    reachedWindowStart: result.reachedWindowStart,
+    oldestSeenAt: result.oldestSeenAt,
+    receivedCount: result.receivedCount,
+    pages: result.pages,
+    chargedUsd: result.chargedUsd,
+    removedRedditIds: result.removedRedditIds,
+    paginationValid: result.paginationValid,
+    ...(result.stopReason ? { stopReason: result.stopReason } : {}),
+  };
+}
 
 /**
  * Fetch one page for one resource from EXACTLY ONE upstream.
@@ -250,6 +299,31 @@ export async function fetchForSource(params: {
     // stored-only checkpoint rule for this source, which is the correct one
     // there — see the anti-pin note on commitCursor.
     return { items, lagSeconds: null };
+  }
+
+  if (decision.source !== PRIMARY_SOURCE) {
+    // ── A FAILOVER UPSTREAM, through its documented adapter ──────────────
+    const adapter = params.deps?.adapters?.[decision.source] ?? DEFAULT_ADAPTERS[decision.source];
+    if (!adapter) {
+      throw new Error(`Reddit source ${decision.source} selected but no adapter exists; refusing to guess.`);
+    }
+    const gate = params.deps?.gate ?? FREE_GATE;
+    if (REDDIT_SOURCE_CATALOG[decision.source].paid && !gate.paid) {
+      // Never let a paid request out without a reservation.
+      throw new BudgetExceededError("disabled", `${decision.source} is paid and no spend gate is wired; no request sent.`);
+    }
+    increment("reddit_cycles_served_by_failover_total");
+    setRedditActiveProvider(decision.source);
+    const result = await adapter.fetch({
+      community: resource.community,
+      stream: resource.stream,
+      threadId: resource.threadId,
+      window,
+      maxResults,
+      maxPages: params.deps?.maxPages ?? 1,
+      gate,
+    });
+    return toOutcome(result);
   }
 
   const arctic = params.deps?.arctic ?? getArcticShiftSource();
@@ -303,7 +377,9 @@ export async function benchPrimaryIfLagging(params: {
   // hand the stream to a metered provider on no evidence at all.
   if (lagSeconds === null) return false;
   if (lagSeconds <= maxLagSeconds()) return false;
-  if (!env.MINDCASE_FALLBACK_ENABLED) return false;
+  // Benching only helps when something else could serve. Without an eligible
+  // alternative it would only pause a working (if slow) archive.
+  if (!hasEligibleAlternative(resource, PRIMARY_SOURCE)) return false;
 
   await benchSource({
     community: resource.community,
@@ -331,15 +407,21 @@ export function primaryFailurePolicy(): { failureThreshold: number; cooldownMs: 
 
 export function overlapSecondsFor(source: RedditSource): number {
   // The metered provider ignores the window entirely, so its overlap only ever
-  // tuned request headroom; the primary's overlap is a real time boundary.
-  return source === PRIMARY_SOURCE
-    ? env.ARCTIC_SHIFT_OVERLAP_SECONDS
-    : env.REDDIT_SYNC_OVERLAP_SECONDS;
+  // tuned request headroom; the primary's overlap is a real time boundary, and
+  // so is a live provider's (it is the window start its walk stops at).
+  return source === "mindcase" ? env.REDDIT_SYNC_OVERLAP_SECONDS : env.ARCTIC_SHIFT_OVERLAP_SECONDS;
 }
 
 /** One-line, secret-free description of the routing policy. For the boot banner. */
 export function describeRedditRouting(): string {
+  let sources: string;
+  try {
+    sources = describeRedditSources(getRedditSourcesConfig());
+  } catch (err) {
+    sources = `[reddit-sources] INVALID: ${err instanceof Error ? err.message : String(err)}`;
+  }
   return [
+    sources,
     "[reddit-provider]",
     `primary=${PRIMARY_SOURCE}`,
     `fallback=${env.MINDCASE_FALLBACK_ENABLED ? FALLBACK_SOURCE : "disabled"}`,
@@ -349,4 +431,197 @@ export function describeRedditRouting(): string {
     `overlapSeconds=${env.ARCTIC_SHIFT_OVERLAP_SECONDS}`,
     `maxPagesPerSync=${env.ARCTIC_SHIFT_MAX_PAGES_PER_SYNC}`,
   ].join(" ");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// THE PROVIDER MANAGER — the multi-provider chain behind the same invariant.
+//
+// The invariant above becomes: at most TWO upstreams per stream per tick — the
+// one serving, plus at most one bounded recovery probe of a higher-priority
+// provider whose cooldown has expired. Never "all of them", and never a
+// try-primary-catch-secondary inside one call: a failure is recorded on that
+// provider's own cursor row and the NEXT tick reads the result.
+//
+// Eligibility, per provider, in order (the first reason wins):
+//   1. configuration   enabled, credentials, paid switch, Mindcase approval
+//   2. capability      the catalog says it can do this operation AND the
+//                      contract was read (`unverified` is never eligible)
+//   3. budget          paid providers: the shared monthly ledger is not blocked,
+//                      and a credit-funded provider has a credit (included or
+//                      prepaid) left — the reservation re-checks both atomically
+//   4. circuit         CLOSED serves, HALF_OPEN probes, OPEN waits
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type StreamRun = { source: RedditSourceId; role: "serve" | "probe" };
+
+export type StreamPlan = {
+  resource: RedditResource;
+  operation: RedditOperation;
+  decision: StreamDecision;
+  /** Execution order: the probe (bounded) first, then the serving provider. */
+  runs: StreamRun[];
+  paused: boolean;
+  retryAt?: string;
+  /** Last attempt per provider on this stream (cadence gate). */
+  lastAttemptAt: Partial<Record<RedditSourceId, Date | null>>;
+};
+
+/**
+ * Is the stream due? The comment job ticks every minute, but the stream's
+ * cadence is 60 s in market hours and 600 s outside them: a run is due only
+ * when every provider it would contact was last attempted at least one
+ * interval ago (5 s tolerance for timer jitter). Pure.
+ */
+export function streamIsDue(plan: StreamPlan, intervalMs: number, now: Date = new Date()): boolean {
+  return plan.runs.every((run) => {
+    const last = plan.lastAttemptAt[run.source];
+    return !last || now.getTime() - last.getTime() >= intervalMs - 5_000;
+  });
+}
+
+export function circuitPolicyFor(config: RedditSourcesConfig = getRedditSourcesConfig()): CircuitPolicy {
+  return {
+    failureThreshold: config.circuit.failureThreshold,
+    cooldownMs: config.circuit.cooldownMs,
+    maxCooldownMs: config.circuit.maxCooldownMs,
+    recoverySuccesses: config.circuit.recoverySuccesses,
+  };
+}
+
+/** Pure: why a provider cannot serve this operation, before circuit and budget. */
+export function staticBlocker(
+  config: RedditSourcesConfig,
+  id: RedditSourceId,
+  operation: RedditOperation,
+): string | null {
+  const configured = configurationBlocker(config, id);
+  if (configured) return configured;
+  if (!isOperationEligible(id, operation)) {
+    const contract = REDDIT_SOURCE_CATALOG[id].contracts[operation];
+    return contract === "unverified" ? "contract-unverified" : "capability-missing";
+  }
+  return null;
+}
+
+function hasEligibleAlternative(resource: RedditResource, except: RedditSourceId): boolean {
+  try {
+    const config = getRedditSourcesConfig();
+    const operation = operationFor(resource.stream, resource.threadId !== "");
+    return config.autoFailover && config.priority.some((id) => id !== except && staticBlocker(config, id, operation) === null);
+  } catch {
+    return false;
+  }
+}
+
+let ledgerSingleton: SpendLedger | null = null;
+export function spendLedger(config: RedditSourcesConfig = getRedditSourcesConfig()): SpendLedger {
+  if (!ledgerSingleton) ledgerSingleton = createPrismaSpendLedger(config);
+  return ledgerSingleton;
+}
+/** Tests only. */
+export function setSpendLedgerForTests(ledger: SpendLedger | null): void {
+  ledgerSingleton = ledger;
+}
+
+/**
+ * Plan one stream for this tick. Reads cursor rows (one per provider in the
+ * chain) and, only when a paid provider is otherwise eligible, the budget.
+ * No network.
+ */
+export async function planStream(
+  resource: RedditResource,
+  options: {
+    now?: Date;
+    config?: RedditSourcesConfig;
+    ledger?: SpendLedger | null;
+    /** Per-thread operation (postComments) instead of the community feed. */
+    threadScoped?: boolean;
+    readRow?: typeof readCursor;
+  } = {},
+): Promise<StreamPlan> {
+  const now = options.now ?? new Date();
+  const config = options.config ?? getRedditSourcesConfig();
+  const operation = operationFor(resource.stream, options.threadScoped === true);
+  const readRow = options.readRow ?? readCursor;
+
+  const views: ProviderView[] = [];
+  const lastAttemptAt: StreamPlan["lastAttemptAt"] = {};
+  // The budget summary is read once per plan, and only if a paid provider is
+  // otherwise eligible — a healthy free chain costs no ledger round-trip.
+  let summary: Awaited<ReturnType<SpendLedger["summary"]>> | null | undefined;
+  const readSummary = async () => {
+    if (summary !== undefined) return summary;
+    const ledger = options.ledger === undefined ? spendLedger(config) : options.ledger;
+    summary = ledger ? await ledger.summary(budgetPeriod(now)).catch(() => null) : null;
+    return summary;
+  };
+  for (const id of config.priority) {
+    let blocker = staticBlocker(config, id, operation);
+    if (!blocker && id === "mindcase") {
+      // Mindcase keeps its own daily guard on top of the approval flags.
+      const verdict = await budgetAllowsSpending().catch(() => ({ allowed: false }));
+      if (!verdict.allowed) blocker = "mindcase-daily-budget";
+    }
+    if (!blocker && REDDIT_SOURCE_CATALOG[id].paid && id !== "mindcase") {
+      const current = await readSummary();
+      if (!current) blocker = "budget-ledger-unavailable";
+      else if (current.level === "blocked") blocker = "monthly-budget-exhausted";
+      else {
+        const spent = current.byProvider[id];
+        const cap = config.providers[id].monthlyCapUsd;
+        if (spent && cap > 0 && spent.settledUsd + spent.reservedUsd + spent.commitmentUsd >= cap) {
+          blocker = "provider-monthly-cap";
+        }
+      }
+      if (!blocker && config.providers[id].creditFunded) {
+        const ledger = options.ledger === undefined ? spendLedger(config) : options.ledger;
+        const credits = ledger ? await ledger.credits(id, now).catch(() => null) : null;
+        if (!credits) blocker = "budget-ledger-unavailable";
+        else if (credits.remaining + credits.includedLeft < 1) blocker = "prepaid-credits-exhausted";
+      }
+    }
+    const row = await readRow(resource.community, resource.stream, options.threadScoped ? "" : resource.threadId, id);
+    lastAttemptAt[id] = row.lastAttemptAt ?? null;
+    views.push({
+      id,
+      blocker,
+      circuit: {
+        circuitState: row.circuitState,
+        consecutiveFailures: row.consecutiveFailures,
+        consecutiveSuccesses: row.consecutiveSuccesses,
+        cooldownUntil: row.cooldownUntil,
+      },
+    });
+  }
+
+  const decision = selectStreamProviders(
+    views,
+    { autoFailover: config.autoFailover, autoFailback: config.autoFailback },
+    now,
+  );
+  const runs: StreamRun[] = [];
+  if (decision.probe) runs.push({ source: decision.probe, role: "probe" });
+  if (decision.serve) runs.push({ source: decision.serve, role: "serve" });
+  if (decision.probe) increment("reddit_recovery_probes_total");
+  return {
+    resource,
+    operation,
+    decision,
+    runs,
+    paused: decision.paused,
+    ...(decision.retryAt ? { retryAt: decision.retryAt } : {}),
+    lastAttemptAt,
+  };
+}
+
+/** The spend gate for one provider run. Free providers get the no-op gate. */
+export function gateFor(source: RedditSourceId, operation: string, config: RedditSourcesConfig = getRedditSourcesConfig()): SpendGate {
+  if (!REDDIT_SOURCE_CATALOG[source].paid || source === "mindcase") return FREE_GATE;
+  return createSpendGate({ ledger: spendLedger(config), config, provider: source, operation });
+}
+
+/** One-line plan summary for logs and job metadata. Secret-free. */
+export function describePlan(plan: StreamPlan): string {
+  const states = plan.decision.states.map((s) => `${s.id}:${s.state}`).join(",");
+  return `${plan.resource.stream} ${plan.resource.community} ${plan.decision.reason} [${states}]`;
 }

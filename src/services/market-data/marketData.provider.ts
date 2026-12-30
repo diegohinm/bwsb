@@ -63,6 +63,13 @@ export interface MarketDataProvider {
     wideLookbackDays?: number;
   }): Promise<DelayedBarsResult>;
 
+  /**
+   * How far the delayed dataset is published (ISO), from FREE metadata. Lets the
+   * worker pick up a session the provider published after hours (EQUS.MINI is
+   * T+1) without polling paid endpoints. Null when unknown.
+   */
+  publishedThrough?(): Promise<string | null>;
+
   /** Previous daily close per symbol, for change / changePct. Best-effort. */
   getPreviousDailyCloses?(
     symbols: string[],

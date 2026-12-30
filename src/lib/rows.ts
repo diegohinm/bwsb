@@ -18,6 +18,12 @@ import { Prisma } from "@prisma/client";
  * strings). Money that must not pass through a float — virtual accounts,
  * portfolio positions — is deliberately NOT routed through here; those
  * repositories keep Decimal as a string.
+ *
+ * `bigint` columns (`ticker_mentions.id`, `market_snapshots.volume`, …) come
+ * back from Prisma as JS `BigInt`, which `JSON.stringify` refuses outright: one
+ * such row used to turn the whole response into a 500. They become numbers
+ * while they are exact (every id and share volume in practice). Past 2^53 they
+ * become decimal strings instead, so no digit is silently lost.
  */
 
 /** Prisma model name → (field name → database column name). */
@@ -42,11 +48,18 @@ function columnNames(model: string): Map<string, string> {
   return map;
 }
 
+/** A `bigint` column as JSON can carry it: an exact number, else a decimal string. */
+export function bigintToJson(value: bigint): number | string {
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : value.toString();
+}
+
 function toColumnValue(value: unknown): unknown {
   if (value instanceof Prisma.Decimal) {
     const n = value.toNumber();
     return Number.isFinite(n) ? n : null;
   }
+  if (typeof value === "bigint") return bigintToJson(value);
   return value;
 }
 

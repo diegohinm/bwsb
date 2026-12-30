@@ -1737,6 +1737,12 @@ model RedditIngestionCursor {
   isActive             Boolean   @default(true) @map("is_active")
   /// Set after repeated failures — the subreddit is skipped until it passes.
   cooldownUntil        DateTime? @map("cooldown_until") @db.Timestamptz(6)
+  /// Circuit breaker for THIS provider on this stream: CLOSED | OPEN | HALF_OPEN.
+  /// OPEN while `cooldown_until` is in the future; HALF_OPEN once it has passed
+  /// and until `consecutive_successes` valid probes close it again.
+  circuitState         String    @default("CLOSED") @map("circuit_state")
+  /// Consecutive VALID recovery probes while HALF_OPEN (failback stability).
+  consecutiveSuccesses Int       @default(0) @map("consecutive_successes")
   createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -2028,6 +2034,9 @@ model WsbBanbets {
   /// The bot's outcome comment. Its uniqueness is what stops one published
   /// result from being counted twice, and it is the provenance of the verdict.
   outcomeCommentId  String? @unique @map("outcome_comment_id")
+  /// Permalink of that outcome comment, kept with the record so the verdict's
+  /// provenance survives the comment's own 30-day retention.
+  outcomeUrl        String? @map("outcome_url")
 
   /// Elapsed time the bot reported, in seconds, with how coarse that figure is
   /// (`minute` | `hour` | `day` | `week`). The bot prints "14m", never
@@ -2380,6 +2389,32 @@ model MarketDataJob {
 ///
 /// The primary key is what makes filling idempotent: the worker can re-request
 /// an overlapping range and overwrite the same rows.
+/// MARKET DATA COVERAGE — which provider intervals have been bought AND stored.
+/// [range_start, range_end) per provider/dataset/schema/interval and canonical
+/// symbol. `covered`: bars returned and persisted; `empty`: the provider
+/// answered with none for a published interval (verified empty);
+/// `invalidated`: marked for re-acquisition after a provider correction. No
+/// row = unverified. See services/market-data/marketCoverage.ts.
+model MarketDataCoverage {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider          String
+  dataset           String
+  dataSchema        String    @map("schema")
+  interval          String
+  symbol            String
+  rangeStart        DateTime  @map("range_start") @db.Timestamptz(6)
+  rangeEnd          DateTime  @map("range_end") @db.Timestamptz(6)
+  status            String
+  records           Int       @default(0)
+  publishedThrough  DateTime? @map("published_through") @db.Timestamptz(6)
+  fetchedAt         DateTime  @default(now()) @map("fetched_at") @db.Timestamptz(6)
+  invalidatedAt     DateTime? @map("invalidated_at") @db.Timestamptz(6)
+  invalidatedReason String?   @map("invalidated_reason")
+
+  @@index([provider, dataset, dataSchema, interval, symbol, rangeEnd], map: "market_data_coverage_lookup_idx")
+  @@map("market_data_coverage")
+}
+
 model MarketCandle {
   ticker    String
   /// 1m | 5m | 15m | 1h | 1d — the provider's bar width, stored as written.
@@ -2571,4 +2606,116 @@ model LoungeMessages {
   @@index([sent(sort: Desc),id(sort: Desc)],map:"lounge_timeline")
   @@index([author,sent(sort: Desc)],map:"lounge_sender")
   @@map("lounge_messages")
+}
+
+/// SHARED REDDIT COVERAGE — which time ranges of a stream were actually collected.
+///
+/// Provider checkpoints say where each provider stopped; they do NOT prove that
+/// everything before that point was retrieved. One row per persisted page (or
+/// per detected gap) records the range [start_at, end_at) and what it proves:
+///   complete    every item in the range was returned (pagination exhausted)
+///   partial     some items returned, the rest of the range is not proven
+///   missing     a known hole (cold-start skip, page budget exhausted)
+///   unverified  asked, but the response proves nothing (empty, unknown lag)
+/// Historical recovery plans from the complement of the complete ranges.
+model RedditCoverageInterval {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  subreddit   String
+  /// POSTS | COMMENTS
+  contentType String   @map("content_type")
+  provider    String
+  startAt     DateTime @map("start_at") @db.Timestamptz(6)
+  endAt       DateTime @map("end_at") @db.Timestamptz(6)
+  status      String
+  /// live | recovery | cold_start
+  origin      String   @default("live")
+  items       Int      @default(0)
+  pages       Int      @default(0)
+  reason      String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([subreddit, contentType, endAt(sort: Desc)], map: "reddit_coverage_stream_idx")
+  @@index([status, subreddit, contentType, startAt], map: "reddit_coverage_status_idx")
+  @@map("reddit_coverage_intervals")
+}
+
+/// THE SHARED PAID-REDDIT BUDGET LEDGER (FetchLayer, SocialTap, ScrapeCreators).
+///
+/// Every paid request RESERVES its maximum estimated charge here before it is
+/// sent (inside a transaction holding an advisory lock, so concurrent workers
+/// cannot both pass the limit), then SETTLES to the reported or estimated
+/// charge, or is RELEASED when the provider does not bill a failure. Fixed
+/// subscription commitments and prepaid purchases are rows too, so they count
+/// toward the same monthly limit. Persistent, so a restart never resets spend.
+model RedditProviderSpend {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider     String
+  /// Budget period, UTC calendar month: YYYY-MM.
+  period       String
+  /// reservation | commitment | prepaid_purchase | adjustment
+  kind         String
+  /// reserved | settled | released
+  status       String
+  operation    String?
+  reservedUsd  Decimal   @default(0) @map("reserved_usd") @db.Decimal(12, 6)
+  estimatedUsd Decimal   @default(0) @map("estimated_usd") @db.Decimal(12, 6)
+  actualUsd    Decimal?  @map("actual_usd") @db.Decimal(12, 6)
+  /// estimated | provider_reported | provider_units | uncertain | invoiced
+  basis        String    @default("estimated")
+  units        Int       @default(0)
+  /// Of `units`, how many drew on prepaid credits (the rest: subscription units).
+  creditUnits  Int       @default(0) @map("credit_units")
+  note         String?
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  settledAt    DateTime? @map("settled_at") @db.Timestamptz(6)
+
+  @@index([period, provider], map: "reddit_provider_spend_period_idx")
+  @@index([status, createdAt], map: "reddit_provider_spend_status_idx")
+  @@map("reddit_provider_spend")
+}
+
+/// HISTORICAL RECOVERY JOBS — bounded, resumable, never started by live ingestion.
+///
+/// Created by `npm run reddit:recover` (dry-run by default). `cursor_at` is the
+/// resume position; progress is committed per persisted page, so a cancelled
+/// or crashed run resumes exactly where it stopped.
+model RedditRecoveryJob {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  subreddit     String
+  contentType   String    @map("content_type")
+  provider      String
+  rangeStart    DateTime  @map("range_start") @db.Timestamptz(6)
+  rangeEnd      DateTime  @map("range_end") @db.Timestamptz(6)
+  cursorAt      DateTime? @map("cursor_at") @db.Timestamptz(6)
+  /// planned | running | paused | completed | failed | cancelled
+  status        String    @default("planned")
+  dryRun        Boolean   @default(true) @map("dry_run")
+  maxRequests   Int       @map("max_requests")
+  maxCostUsd    Decimal   @default(0) @map("max_cost_usd") @db.Decimal(12, 6)
+  requestsMade  Int       @default(0) @map("requests_made")
+  itemsStored   Int       @default(0) @map("items_stored")
+  estRequests   Int       @default(0) @map("est_requests")
+  estCostUsd    Decimal   @default(0) @map("est_cost_usd") @db.Decimal(12, 6)
+  actualCostUsd Decimal   @default(0) @map("actual_cost_usd") @db.Decimal(12, 6)
+  /// 0 = the latest 48 h (needed by the 24h/previous-24h windows), 1 = the rest.
+  priority      Int       @default(1)
+  error         String?
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  finishedAt    DateTime? @map("finished_at") @db.Timestamptz(6)
+
+  @@index([status, priority, createdAt], map: "reddit_recovery_jobs_status_idx")
+  @@map("reddit_recovery_jobs")
+}
+
+/// CROSS-PROCESS CACHE INVALIDATION. The worker bumps a namespace's version
+/// after it writes new data; the API polls this tiny table and folds the
+/// version into its in-memory cache keys, so an API-process cache entry is
+/// superseded within one poll even though the worker cannot touch its memory.
+model CacheVersion {
+  namespace String   @id
+  version   BigInt   @default(1)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("cache_versions")
 }

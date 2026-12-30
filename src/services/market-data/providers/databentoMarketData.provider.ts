@@ -4,7 +4,22 @@ import { backoffDelayMs } from "../../../lib/backoff.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../../lib/leaseFence.js";
 import type { MarketDataProvider } from "../marketData.provider.js";
 import { DATABENTO_CONFIG } from "./databento.config.js";
+import { prisma } from "../../../lib/prisma.js";
 import { currentSession, regularBarCutoff, round2 } from "../marketData.util.js";
+import {
+  acquireCoverage,
+  aggregateMinuteBars,
+  MINUTE_DERIVED_INTERVALS,
+  prismaCoverageStore,
+  storageInterval,
+  type AcquisitionResult,
+  type CoverageKey,
+  type FetchedBar,
+  type MarketCoverageStore,
+  type Span,
+  type StoredBar,
+} from "../marketCoverage.js";
+import { getUsMarketSessionStatus, latestRegularSessionOpen } from "../../market/usMarketCalendar.js";
 import type {
   AssetType,
   CandleTimeframe,
@@ -71,98 +86,87 @@ class DatabentoHttpError extends Error {
   }
 }
 
-/** Narrow window tried first for delayed bars (covers an open session). */
+/** Narrow window tried first for delayed bars: the end of the last session. */
 const DELAYED_LOOKBACK_MINUTES = 90;
-/** Widened window for weekends/holidays — reaches the last trading session. */
-const DELAYED_WIDE_LOOKBACK_DAYS = 5;
-/** How far back to look for the previous daily close (change / changePct). */
-const DAILY_LOOKBACK_DAYS = 10;
-/** Dataset availability moves once a day; don't re-ask on every refresh. */
+/** Widened window: reaches back over the whole regular session before the end. */
+const SESSION_LOOKBACK_MS = 12 * 60 * 60_000;
+/** The dataset's daily range boundary moves once a day; don't re-ask on every refresh. */
 const RANGE_CACHE_MS = 10 * 60_000;
+/**
+ * The live publication edge moves every few minutes during a session (measured
+ * 2026-12-30 in 10-minute steps), so it is re-probed far more often than the
+ * daily range — still a free metadata call, at most one per schema per minute.
+ */
+const LIVE_EDGE_CACHE_MS = 60_000;
+/** Any symbol the equities dataset always carries will do for the edge probe. */
+const LIVE_EDGE_PROBE_SYMBOL = "SPY";
 /** Symbol → instrument_id mappings are stable within a trading day. */
 const SYMBOLOGY_CACHE_MS = 12 * 60 * 60_000;
+/** Symbology is resolved over this many days back, to span long closures. */
+const SYMBOLOGY_LOOKBACK_DAYS = 5;
 
 /** Per-dataset availability range cache (module scope: one worker process). */
 const rangeCache = new Map<
   string,
   { end: string | null; bySchema: Record<string, string>; expiresAt: number }
 >();
+/** Per dataset+schema live publication edge (see probeLiveAvailableEnd). */
+const liveEdgeCache = new Map<string, { end: string | null; expiresAt: number }>();
 /** Per-day symbology cache: instrument_id → raw symbol. */
 const symbologyCache = new Map<string, { map: Map<number, string>; expiresAt: number }>();
 
-/**
- * PAID ANSWERS THAT CANNOT HAVE CHANGED ARE NOT BOUGHT AGAIN.
+/*
+ * PAID ANSWERS ARE NOT BOUGHT TWICE — and the protection is PERSISTENT.
  *
- * Every tier of `getDelayedBars` is measured back from `effectiveEnd`, and
- * `effectiveEnd` is fixed by the dataset's availability end (a free metadata
- * call) and the regular close. While that end does not move, the same
- * `timeseries.get_range` request returns the same bars. Measured 2026-12-24:
- * EQUS.MINI published through 2026-12-23T05:00Z, so the scheduled job and the
- * demand queue re-bought the identical 19:30–21:00Z Dec 22 window (1,402
- * records) every minute for a day, and Databento answered one of them with
- * 402 `account_insufficient_funds`.
+ * This provider used to remember paid answers in a module-scope memo that
+ * expired after six hours and on every restart. Only the daily (T+1) range
+ * boundary was trusted then, so the request window stayed fixed for about a
+ * day and each expiry re-bought it: 23 of the 26 paid runs measured
+ * 2026-12-23..30 were such re-buys.
  *
- * So results are remembered per dataset and window end. A new end — the
- * dataset published more, or a live window moved — starts a fresh entry, which
- * means one real request per symbol per publication instead of one per minute.
- * Entries also age out, so a publisher correction to the same window is still
- * picked up within hours, and a symbol that had no bar is asked again sooner.
- * Module scope: one worker process; a restart costs one request.
+ * Every paid timeseries request now goes through `acquireCoverage`
+ * (marketCoverage.ts): only intervals missing from `market_data_coverage` and
+ * already published are requested; the bars go to market_candles and the
+ * coverage is written in the same transaction; concurrent workers serialize on
+ * a job_leases lock. Quotes, previous closes and candles are then READ from the
+ * stored bars.
  */
-const PAID_RESULT_MAX_AGE_MS = 6 * 60 * 60_000;
-const PAID_MISS_MAX_AGE_MS = 60 * 60_000;
 
-interface PaidResultMemo<T> {
-  key: string;
-  createdAt: number;
-  found: Map<string, T>;
-  /** Symbols the provider had nothing for, with when that was learned. */
-  missing: Map<string, number>;
-  windowStart?: string;
-  widened?: boolean;
-}
-
-const delayedBarMemo = new Map<string, PaidResultMemo<DelayedBar>>();
-const previousCloseMemo = new Map<string, PaidResultMemo<number>>();
-
-/** The entry for `key`, replacing one for an older window or past its age. */
-function paidMemo<T>(
-  store: Map<string, PaidResultMemo<T>>,
-  dataset: string,
-  key: string,
-  now: number,
-): PaidResultMemo<T> {
-  const entry = store.get(dataset);
-  if (entry && entry.key === key && now - entry.createdAt < PAID_RESULT_MAX_AGE_MS) return entry;
-  const fresh: PaidResultMemo<T> = { key, createdAt: now, found: new Map(), missing: new Map() };
-  store.set(dataset, fresh);
-  return fresh;
-}
-
-/** Split `symbols` into answers already paid for and the ones still to ask. */
-function recall<T>(memo: PaidResultMemo<T>, symbols: string[], now: number) {
-  const known = new Map<string, T>();
-  const ask: string[] = [];
-  let knownMissing = 0;
-  for (const symbol of symbols) {
-    const value = memo.found.get(symbol);
-    if (value !== undefined) known.set(symbol, value);
-    else if (now - (memo.missing.get(symbol) ?? -Infinity) < PAID_MISS_MAX_AGE_MS) knownMissing += 1;
-    else ask.push(symbol);
-  }
-  return { known, ask, knownMissing };
-}
-
-/**
- * Test hook: forget the free metadata caches and, unless kept, every
- * remembered paid answer (keeping it simulates a dataset publishing more).
- */
-export function __resetDatabentoCachesForTests(options: { keepPaidMemo?: boolean } = {}): void {
+/** Test hook: forget the free metadata caches (dataset range, symbology). */
+export function __resetDatabentoCachesForTests(): void {
   rangeCache.clear();
+  liveEdgeCache.clear();
   symbologyCache.clear();
-  if (options.keepPaidMemo) return;
-  delayedBarMemo.clear();
-  previousCloseMemo.clear();
+}
+
+/**
+ * Databento returns nanosecond precision ("…T00:00:00.000000000Z"), which
+ * Date.parse rejects; trim to milliseconds. Null for anything unparseable.
+ */
+function normalizeNanoIso(v: string | undefined): string | null {
+  if (!v) return null;
+  const trimmed = v.replace(/(\.\d{3})\d+Z$/, "$1Z");
+  const ms = Date.parse(trimmed);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
+function storedToDelayed(bar: StoredBar): DelayedBar {
+  return {
+    symbol: bar.symbol,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+    volume: bar.volume,
+    observedAt: bar.timestamp.toISOString(),
+  };
+}
+
+/** The regular session before the one that opened at `open`: [open, close). */
+function previousRegularSession(open: Date): { open: Date; close: Date } | null {
+  const prevOpen = latestRegularSessionOpen(new Date(open.getTime() - 1));
+  const close = prevOpen && getUsMarketSessionStatus(prevOpen).sessionClose;
+  return prevOpen && close ? { open: prevOpen, close: new Date(close) } : null;
 }
 
 type DbRecord = Record<string, unknown>;
@@ -220,6 +224,13 @@ function tsToIso(v: unknown): string | null {
 
 export class DatabentoMarketDataProvider implements MarketDataProvider {
   readonly name = "databento" as const;
+
+  /** Persistent coverage + bar store. Injected by tests (memoryCoverageStore). */
+  constructor(private readonly coverage: MarketCoverageStore = prismaCoverageStore) {}
+
+  private coverageKey(dataset: string, schema: string, interval: CandleTimeframe): CoverageKey {
+    return { provider: "databento", dataset, schema, interval };
+  }
 
   private get apiKey(): string | undefined {
     return env.DATABENTO_API_KEY;
@@ -321,6 +332,11 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     };
   }
 
+  /**
+   * Candles for [from, to), READ from market_candles after buying only the
+   * part not yet covered. The end is clamped to the dataset's published range
+   * (asking past it is a 422 that used to fail every CANDLES job silently).
+   */
   async getCandles(params: {
     symbol: string;
     timeframe: CandleTimeframe;
@@ -329,16 +345,61 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     session?: MarketSession | "all";
   }): Promise<MarketCandle[]> {
     if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
-    const overnight = params.session === "overnight";
-    const rows = await this.request({
-      // Overnight candles come from the dedicated overnight dataset/schema.
-      dataset: overnight ? DATABENTO_CONFIG.overnightDataset : this.equitiesDataset,
-      symbols: params.symbol.toUpperCase(),
-      schema: overnight ? DATABENTO_CONFIG.overnightSchema : ohlcvSchema(params.timeframe),
-      start: params.from,
-      end: params.to,
+    const symbol = params.symbol.toUpperCase();
+    await this.acquireCandles(params);
+    const stored = await this.coverage.bars(storageInterval(params.timeframe), [symbol], {
+      start: Date.parse(params.from),
+      end: Date.parse(params.to),
     });
-    return rows.map((r) => this.mapCandle(params.symbol.toUpperCase(), r));
+    const minutes = MINUTE_DERIVED_INTERVALS[params.timeframe];
+    const bars = stored.get(symbol) ?? [];
+    return (minutes ? aggregateMinuteBars(bars, minutes) : bars).map((b) => ({
+      symbol,
+      provider: "databento",
+      source: "databento",
+      displayMode: "delayed",
+      open: b.open ?? 0,
+      high: b.high ?? 0,
+      low: b.low ?? 0,
+      close: b.close ?? 0,
+      volume: b.volume ?? 0,
+      timestamp: b.timestamp.toISOString(),
+      isMock: false,
+      isDelayed: true,
+    }));
+  }
+
+  /**
+   * Make [from, to) covered for one symbol and interval, buying only what is
+   * missing and published. Throws on a provider or storage failure, so a
+   * CANDLES job is retried instead of being recorded as done.
+   */
+  async acquireCandles(params: {
+    symbol: string;
+    timeframe: CandleTimeframe;
+    from: string;
+    to: string;
+    session?: MarketSession | "all";
+  }): Promise<AcquisitionResult> {
+    if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
+    // Overnight candles come from the dedicated overnight dataset/schema.
+    const overnight = params.session === "overnight";
+    const dataset = overnight ? DATABENTO_CONFIG.overnightDataset : this.equitiesDataset;
+    const schema = overnight ? DATABENTO_CONFIG.overnightSchema : ohlcvSchema(params.timeframe);
+    const published = await this.datasetAvailableEnd(schema, dataset);
+    if (!published) throw new Error(`Databento ${dataset} ${schema}: publication end unknown; nothing requested`);
+    const span: Span = { start: Date.parse(params.from), end: Date.parse(params.to) };
+    if (Number.isNaN(span.start) || Number.isNaN(span.end)) throw new Error("invalid candle range");
+    return acquireCoverage({
+      store: this.coverage,
+      // 5m/15m buy and store MINUTES, under the 1m key the quote path and 1m
+      // charts already fill: one purchase per minute, whoever asks first.
+      key: this.coverageKey(dataset, schema, storageInterval(params.timeframe)),
+      symbols: [params.symbol.toUpperCase()],
+      span,
+      publishedThrough: new Date(published),
+      fetch: (symbols, s) => this.fetchBars(dataset, schema, symbols, s),
+    });
   }
 
   async getMarketMovers(params: {
@@ -375,18 +436,22 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
   /**
    * DELAYED QUOTES — the path the ingestion worker uses.
    *
-   * Reads OHLCV-1m bars from the HISTORICAL HTTP API (no live stream, no
-   * real-time entitlement) and returns the newest bar at or before `cutoffIso`.
-   * The cutoff is also the request's `end`, so data fresher than the published
-   * delay is never even received.
+   * The newest OHLCV-1m bar strictly before the window end E, per symbol,
+   * where E = min(cutoff, the dataset's published end), bounded by the regular
+   * close. Databento's `ts_event` is the bar's inclusive START and get_range's
+   * `end` is exclusive, so with E = 16:00 ET the 15:59 bar (covering
+   * 15:59:00–16:00:00) is the last one included, and on an early close the
+   * 12:59 bar. The bar starting AT the bell, which carries the closing-auction
+   * prints, is not part of the regular session window (see `closeBasis`).
    *
-   * Range strategy:
-   *   1. cutoff − 90 minutes → cutoff  (covers an open session)
-   *   2. if that is empty:  cutoff − 5 days → cutoff  (weekends, holidays, and
-   *      after-hours all resolve to the last available trading session)
+   * Two windows, narrow → wide, only for symbols still without a bar:
+   *   1. E − 90 minutes → E   (the end of the session)
+   *   2. E − 12 hours  → E    (the whole regular session)
+   * Each is acquired through coverage: an interval already bought costs nothing.
+   * (A third, ohlcv-1d tier was dropped: a UTC-day bar is stamped 00:00Z, which
+   * the regular-session filter always discarded, so it was paid for nothing.)
    *
-   * An empty result is NOT an error — it means the market has produced no bar in
-   * that range, which the caller reports as "market closed / unchanged".
+   * An empty result is NOT an error: the market produced no bar in range.
    */
   async getDelayedBars(params: {
     symbols: string[];
@@ -396,124 +461,247 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
   }): Promise<DelayedBarsResult> {
     if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
 
-    const symbols = params.symbols.map((s) => s.toUpperCase());
+    const symbols = [...new Set(params.symbols.map((s) => s.toUpperCase()))];
     const schema = DATABENTO_CONFIG.equitiesSchema;
     const cutoffMs = Date.parse(params.cutoffIso);
     const lookbackMinutes = params.lookbackMinutes ?? DELAYED_LOOKBACK_MINUTES;
-    const wideDays = params.wideLookbackDays ?? DELAYED_WIDE_LOOKBACK_DAYS;
 
     // A historical dataset publishes up to its own availability end, which lags
-    // real time (verified: EQUS.MINI ends at the previous UTC midnight). Asking
-    // for anything past it is a hard 422, so the effective end is whichever of
-    // (cutoff, availability end) is earlier. The cutoff is still a ceiling: we
-    // never request data fresher than the published delay.
+    // real time by minutes, not a day: get_dataset_range reports the daily
+    // boundary (05:00Z for ohlcv-1m), but the current session is served up to a
+    // live edge minutes behind the clock (see datasetAvailableEnd). Asking past
+    // the edge is a hard 422.
     const availableEnd = await this.datasetAvailableEnd(schema);
     const availableEndMs = availableEnd ? Date.parse(availableEnd) : cutoffMs;
     const availableMs = Math.min(cutoffMs, availableEndMs);
     const effectiveEndMs = extendedHoursEnabled ? availableMs : regularBarCutoff(availableMs);
     const effectiveEnd = new Date(effectiveEndMs).toISOString();
-
-    // Same window end as an earlier request: those bars are already paid for.
-    const nowMs = Date.now();
-    const memo = paidMemo(delayedBarMemo, this.equitiesDataset, `${schema}|${effectiveEnd}`, nowMs);
-    const recalled = recall(memo, symbols, nowMs);
-    if (recalled.ask.length === 0) {
-      return {
-        latestBySymbol: recalled.known,
-        windowStart: memo.windowStart ?? effectiveEnd,
-        windowEnd: effectiveEnd,
-        recordsFetched: 0,
-        widened: memo.widened ?? false,
-        availableEnd,
-        symbolsFromMemory: symbols.length,
-      };
-    }
-    const requested = recalled.ask;
-
-    // EQUS.MINI does not support stype_out=raw_symbol, so records come back keyed
-    // by instrument_id and have to be mapped back through symbology.resolve.
-    const symbolById = await this.resolveInstrumentIds(requested, effectiveEnd);
-
-    /**
-     * TIERED LOOKBACK, narrow → wide, and only for the symbols still missing.
-     *
-     * Measured against the live API: the 90 minutes before the availability end
-     * are late after-hours and nearly empty (7 bars for NVDA, none for SPY),
-     * while 5 days of 1-minute bars for 16 symbols is multi-megabyte and times
-     * out. So each tier widens the range AND coarsens the schema, and re-requests
-     * only the symbols that have no bar yet — cheap, and every symbol ends up
-     * with the close of the last session it actually traded in.
-     */
-    const tiers = [
-      { label: "intraday", schema, spanMs: lookbackMinutes * 60_000 },
-      { label: "session", schema, spanMs: 12 * 60 * 60_000 },
-      { label: "daily", schema: "ohlcv-1d", spanMs: wideDays * 24 * 60 * 60_000 },
-    ];
+    const key = this.coverageKey(this.equitiesDataset, schema, "1m");
+    const publishedThrough = new Date(effectiveEndMs);
 
     const latestBySymbol = new Map<string, DelayedBar>();
+    const boughtFor = new Set<string>();
     let recordsFetched = 0;
-    let widestStart = effectiveEnd;
+    let providerRequests = 0;
+    let widestStart = effectiveEndMs;
     let tiersUsed = 0;
 
-    for (const tier of tiers) {
-      const pending = requested.filter((s) => !latestBySymbol.has(s));
+    for (const spanMs of [lookbackMinutes * 60_000, SESSION_LOOKBACK_MS]) {
+      const pending = symbols.filter((s) => !latestBySymbol.has(s));
       if (pending.length === 0) break;
-
       tiersUsed += 1;
-      const start = new Date(effectiveEndMs - tier.spanMs).toISOString();
-      if (Date.parse(start) < Date.parse(widestStart)) widestStart = start;
-
-      const rows = await this.request({
-        dataset: this.equitiesDataset,
-        symbols: pending.join(","),
-        schema: tier.schema,
-        start,
-        end: effectiveEnd,
+      const span: Span = { start: effectiveEndMs - spanMs, end: effectiveEndMs };
+      widestStart = Math.min(widestStart, span.start);
+      const acquired = await acquireCoverage({
+        store: this.coverage,
+        key,
+        symbols: pending,
+        span,
+        publishedThrough,
+        fetch: (batch, s) => {
+          for (const symbol of batch) boughtFor.add(symbol);
+          return this.fetchBars(this.equitiesDataset, schema, batch, s, effectiveEnd);
+        },
       });
-      recordsFetched += rows.length;
-
-      for (const r of rows) {
-        const bar = toDelayedBar(r, symbolById);
-        if (!bar) continue;
-        if (!requested.includes(bar.symbol)) continue;
-        if (Date.parse(bar.observedAt) >= effectiveEndMs) continue; // never past the cutoff
-        const current = latestBySymbol.get(bar.symbol);
-        if (!current || Date.parse(bar.observedAt) > Date.parse(current.observedAt)) {
-          latestBySymbol.set(bar.symbol, bar);
-        }
+      recordsFetched += acquired.records;
+      providerRequests += acquired.requests;
+      const stored = await this.coverage.bars("1m", pending, span);
+      for (const [symbol, bars] of stored) {
+        const last = bars[bars.length - 1];
+        if (last && last.timestamp.getTime() < effectiveEndMs) latestBySymbol.set(symbol, storedToDelayed(last));
       }
     }
 
-    // Remember only after every tier answered: a request that threw above left
-    // nothing behind, so the next tick asks again rather than trusting half.
-    for (const symbol of requested) {
-      const bar = latestBySymbol.get(symbol);
-      if (bar) memo.found.set(symbol, bar);
-      else memo.missing.set(symbol, nowMs);
+    // Previous regular close on the SAME basis as the quote. Best-effort: a
+    // failure must not cost the quotes themselves.
+    let previousCloseBySymbol = new Map<string, number>();
+    try {
+      const prev = await this.previousRegularCloses(latestBySymbol, boughtFor);
+      previousCloseBySymbol = prev.closes;
+      recordsFetched += prev.records;
+      providerRequests += prev.requests;
+    } catch (err) {
+      console.error(`[databento] previous regular close unavailable: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (memo.windowStart === undefined || Date.parse(widestStart) < Date.parse(memo.windowStart)) {
-      memo.windowStart = widestStart;
+
+    // A bar's session is final when the window reached that session's close.
+    let sessionFinalSymbols = 0;
+    for (const bar of latestBySymbol.values()) {
+      const open = latestRegularSessionOpen(new Date(bar.observedAt));
+      const close = open && getUsMarketSessionStatus(open).sessionClose;
+      if (close && Date.parse(close) <= effectiveEndMs) sessionFinalSymbols += 1;
     }
-    memo.widened = (memo.widened ?? false) || tiersUsed > 1;
-    for (const [symbol, bar] of recalled.known) latestBySymbol.set(symbol, bar);
 
     return {
       latestBySymbol,
-      windowStart: widestStart,
+      windowStart: new Date(widestStart).toISOString(),
       windowEnd: effectiveEnd,
       recordsFetched,
       widened: tiersUsed > 1,
       availableEnd,
-      symbolsFromMemory: recalled.known.size + recalled.knownMissing,
+      symbolsFromMemory: symbols.length - boughtFor.size,
+      providerRequests,
+      previousCloseBySymbol,
+      closeBasis: "last_regular_1m_bar",
+      sessionFinalSymbols,
     };
   }
 
   /**
-   * How far this dataset's data actually goes, for one schema. Cached briefly —
-   * it only moves once a day, and the worker asks every refresh.
+   * The previous REGULAR session's last one-minute bar close, per symbol: the
+   * same basis as the quote, so change and changePct compare like with like.
+   * (They used to compare against the previous UTC-date ohlcv-1d close, which
+   * includes extended-hours trades up to 19:00 ET.) In steady state that
+   * session's tail was bought the day before, so this costs nothing.
    */
-  private async datasetAvailableEnd(schema: string): Promise<string | null> {
-    const cached = rangeCache.get(this.equitiesDataset);
+  private async previousRegularCloses(
+    latest: Map<string, DelayedBar>,
+    boughtFor: Set<string>,
+  ): Promise<{ closes: Map<string, number>; requests: number; records: number }> {
+    const groups = new Map<number, { open: Date; close: Date; symbols: string[] }>();
+    for (const [symbol, bar] of latest) {
+      const open = latestRegularSessionOpen(new Date(bar.observedAt));
+      const prev = open && previousRegularSession(open);
+      if (!prev) continue;
+      const group = groups.get(prev.close.getTime()) ?? { ...prev, symbols: [] };
+      group.symbols.push(symbol);
+      groups.set(prev.close.getTime(), group);
+    }
+    const schema = DATABENTO_CONFIG.equitiesSchema;
+    const key = this.coverageKey(this.equitiesDataset, schema, "1m");
+    const closes = new Map<string, number>();
+    let requests = 0;
+    let records = 0;
+    for (const group of groups.values()) {
+      const closeMs = group.close.getTime();
+      for (const span of [
+        { start: closeMs - DELAYED_LOOKBACK_MINUTES * 60_000, end: closeMs },
+        { start: group.open.getTime(), end: closeMs },
+      ]) {
+        const pending = group.symbols.filter((s) => !closes.has(s));
+        if (pending.length === 0) break;
+        const acquired = await acquireCoverage({
+          store: this.coverage,
+          key,
+          symbols: pending,
+          span,
+          publishedThrough: group.close,
+          fetch: (batch, s) => {
+            for (const symbol of batch) boughtFor.add(symbol);
+            return this.fetchBars(this.equitiesDataset, schema, batch, s, group.close.toISOString());
+          },
+        });
+        requests += acquired.requests;
+        records += acquired.records;
+        const stored = await this.coverage.bars("1m", pending, span);
+        for (const [symbol, bars] of stored) {
+          const last = bars[bars.length - 1];
+          if (last?.close != null) closes.set(symbol, last.close);
+        }
+      }
+    }
+    return { closes, requests, records };
+  }
+
+  /**
+   * One paid timeseries request, mapped to bars. A single symbol needs no
+   * symbology (every record is it); several are mapped back from instrument_id.
+   */
+  private async fetchBars(
+    dataset: string,
+    schema: string,
+    symbols: string[],
+    span: Span,
+    symbologyOn: string = new Date(span.end).toISOString(),
+  ): Promise<FetchedBar[]> {
+    const single = symbols.length === 1 ? symbols[0]! : null;
+    const symbolById = single ? undefined : await this.resolveInstrumentIds(symbols, symbologyOn);
+    const rows = await this.request({
+      dataset,
+      symbols: symbols.join(","),
+      schema,
+      start: new Date(span.start).toISOString(),
+      end: new Date(span.end).toISOString(),
+    });
+    const out: FetchedBar[] = [];
+    for (const r of rows) {
+      const bar = toDelayedBar(single ? { ...r, symbol: single } : r, symbolById);
+      if (!bar) continue;
+      out.push({
+        symbol: bar.symbol,
+        timestamp: new Date(bar.observedAt),
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * FREE metadata ("Access to metadata, symbology, and account management is
+   * free" — Databento metered pricing): the equities dataset's publication end.
+   * Cached for RANGE_CACHE_MS like every other availability lookup.
+   */
+  async publishedThrough(): Promise<string | null> {
+    if (!this.configured) return null;
+    return this.datasetAvailableEnd(DATABENTO_CONFIG.equitiesSchema);
+  }
+
+  /**
+   * FREE metadata: per-date condition of the equities dataset. Databento marks
+   * a date `available`, `degraded`, `pending` or `missing`, and
+   * `last_modified_date` says when any schema for that date was last
+   * (re)generated. A date modified after our coverage was fetched is a
+   * candidate correction for the operator (market:coverage revisions).
+   */
+  async datasetConditions(
+    startDate: string,
+    endDate: string,
+  ): Promise<{ date: string; condition: string; lastModifiedDate: string | null }[]> {
+    if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
+    const rows = await this.getJson<{ date?: string; condition?: string; last_modified_date?: string | null }[]>(
+      "metadata.get_dataset_condition",
+      { dataset: this.equitiesDataset, start_date: startDate, end_date: endDate },
+    );
+    return (Array.isArray(rows) ? rows : [])
+      .filter((r) => typeof r.date === "string")
+      .map((r) => ({ date: r.date!, condition: r.condition ?? "unknown", lastModifiedDate: r.last_modified_date ?? null }));
+  }
+
+  /**
+   * How far this dataset's data actually goes, for one schema: the later of the
+   * daily range boundary and the live publication edge, never past now.
+   *
+   * WHY TWO SOURCES. `metadata.get_dataset_range` reports the boundary of the
+   * last fully published day — for EQUS.MINI ohlcv-1m, 05:00Z — and trusting it
+   * alone made every intraday refresh fetch nothing newer than the previous
+   * session (T+1). The historical API in fact serves the current session up to
+   * a live edge a few minutes behind the clock: measured 2026-12-30 with free
+   * metadata calls, get_dataset_range said 05:00Z while SPY ohlcv-1m was
+   * servable to 21:10Z at 21:14Z and to 21:20Z at 21:30Z (390 regular-session
+   * bars counted for the day). The edge is probed separately
+   * (probeLiveAvailableEnd); if the probe fails the daily boundary still holds,
+   * which is the old, safe behavior.
+   */
+  private async datasetAvailableEnd(
+    schema: string,
+    dataset: string = this.equitiesDataset,
+  ): Promise<string | null> {
+    const daily = await this.datasetRangeEnd(schema, dataset);
+    const live = await this.probeLiveAvailableEnd(schema, dataset);
+    const best = Math.max(daily ? Date.parse(daily) : -Infinity, live ? Date.parse(live) : -Infinity);
+    if (!Number.isFinite(best)) return null;
+    // Never past the clock: an edge from a skewed upstream clock cannot make a
+    // bar that has not happened yet look published.
+    return new Date(Math.min(best, Date.now())).toISOString();
+  }
+
+  /** The daily range boundary from get_dataset_range. Cached RANGE_CACHE_MS. */
+  private async datasetRangeEnd(schema: string, dataset: string): Promise<string | null> {
+    const cached = rangeCache.get(dataset);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.bySchema[schema] ?? cached.end;
     }
@@ -522,29 +710,77 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
       start?: string;
       end?: string;
       schema?: Record<string, { start?: string; end?: string }>;
-    }>("metadata.get_dataset_range", { dataset: this.equitiesDataset });
-
-    const normalize = (v: string | undefined): string | null => {
-      if (!v) return null;
-      // Databento returns nanosecond precision ("…T00:00:00.000000000Z"), which
-      // Date.parse rejects; trim to milliseconds.
-      const trimmed = v.replace(/(\.\d{3})\d+Z$/, "$1Z");
-      const ms = Date.parse(trimmed);
-      return Number.isNaN(ms) ? null : new Date(ms).toISOString();
-    };
+    }>("metadata.get_dataset_range", { dataset });
 
     const bySchema: Record<string, string> = {};
     for (const [name, r] of Object.entries(payload.schema ?? {})) {
-      const end = normalize(r?.end);
+      const end = normalizeNanoIso(r?.end);
       if (end) bySchema[name] = end;
     }
-    const end = normalize(payload.end);
-    rangeCache.set(this.equitiesDataset, {
+    const end = normalizeNanoIso(payload.end);
+    rangeCache.set(dataset, {
       end,
       bySchema,
       expiresAt: Date.now() + RANGE_CACHE_MS,
     });
     return bySchema[schema] ?? end;
+  }
+
+  /**
+   * FREE probe of the live publication edge for one schema.
+   *
+   * A `metadata.get_record_count` (metadata is free) whose `end` lies in the
+   * future is refused with 422 `data_end_after_available_end`, and the refusal
+   * carries the exact edge in `detail.payload.available_end` (observed
+   * 2026-12-30; not a documented contract, so anything else — another status,
+   * another case, no payload, a network error — returns null and the daily
+   * boundary applies). Cached LIVE_EDGE_CACHE_MS, failures included, so a
+   * broken probe costs one request a minute, not one per job.
+   */
+  private async probeLiveAvailableEnd(schema: string, dataset: string): Promise<string | null> {
+    const cacheKey = `${dataset}:${schema}`;
+    const cached = liveEdgeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.end;
+
+    // Same gate as every other Databento call: never from the API process.
+    assertProviderCallsAllowed("Databento");
+    let end: string | null = null;
+    try {
+      const now = Date.now();
+      const params = new URLSearchParams({
+        dataset,
+        symbols: LIVE_EDGE_PROBE_SYMBOL,
+        schema,
+        stype_in: DATABENTO_CONFIG.stypeIn,
+        start: new Date(now - 60 * 60_000).toISOString(),
+        end: new Date(now + 60 * 60_000).toISOString(),
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${this.baseUrl}/metadata.get_record_count?${params}`, {
+          signal: leaseAwareSignal(controller.signal),
+          headers: { Authorization: this.authHeader() },
+        });
+        if (res.status === 422) {
+          const body = (await res.json().catch(() => null)) as {
+            detail?: { case?: string; payload?: { available_end?: string } };
+          } | null;
+          if (body?.detail?.case === "data_end_after_available_end") {
+            end = normalizeNanoIso(body.detail.payload?.available_end);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // The probe is an optimization over the daily boundary; a lost lease is
+      // the one failure that must still stop the job.
+      assertJobLeaseHeld();
+      end = null;
+    }
+    liveEdgeCache.set(cacheKey, { end, expiresAt: Date.now() + LIVE_EDGE_CACHE_MS });
+    return end;
   }
 
   /** instrument_id → raw symbol, for the day the bars belong to. Cached. */
@@ -557,7 +793,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     const cached = symbologyCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) return cached.map;
 
-    const startDay = new Date(Date.parse(onIso) - DELAYED_WIDE_LOOKBACK_DAYS * 24 * 60 * 60_000)
+    const startDay = new Date(Date.parse(onIso) - SYMBOLOGY_LOOKBACK_DAYS * 24 * 60 * 60_000)
       .toISOString()
       .slice(0, 10);
 
@@ -583,85 +819,7 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     return map;
   }
 
-  /**
-   * Previous daily close per symbol, used to compute change / changePct on a
-   * delayed quote. Best-effort: callers treat a failure as "change unknown"
-   * rather than failing the whole refresh.
-   */
-  async getPreviousDailyCloses(
-    symbols: string[],
-    beforeIso: string,
-  ): Promise<Map<string, number>> {
-    if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
-    const upper = symbols.map((s) => s.toUpperCase());
-    const availableEnd = await this.datasetAvailableEnd("ohlcv-1d");
-    const beforeMs = Math.min(
-      Date.parse(beforeIso),
-      availableEnd ? Date.parse(availableEnd) : Date.parse(beforeIso),
-    );
-
-    // Same daily range as an earlier request: those closes are already paid for.
-    const nowMs = Date.now();
-    const memo = paidMemo(previousCloseMemo, this.equitiesDataset, new Date(beforeMs).toISOString(), nowMs);
-    const recalled = recall(memo, upper, nowMs);
-    if (recalled.ask.length === 0) return recalled.known;
-    const requested = recalled.ask;
-
-    const symbolById = await this.resolveInstrumentIds(requested, new Date(beforeMs).toISOString());
-    const rows = await this.request({
-      dataset: this.equitiesDataset,
-      symbols: requested.join(","),
-      schema: "ohlcv-1d",
-      start: new Date(beforeMs - DAILY_LOOKBACK_DAYS * 24 * 60 * 60_000).toISOString(),
-      end: new Date(beforeMs).toISOString(),
-    });
-
-    // Keep the SECOND-newest daily bar per symbol: the newest one is the session
-    // the delayed quote itself belongs to, so "previous close" is the one before.
-    const bySymbol = new Map<string, DelayedBar[]>();
-    for (const r of rows) {
-      const bar = toDelayedBar(r, symbolById);
-      if (!bar || bar.close == null) continue;
-      const arr = bySymbol.get(bar.symbol);
-      if (arr) arr.push(bar);
-      else bySymbol.set(bar.symbol, [bar]);
-    }
-
-    const out = new Map<string, number>();
-    for (const [symbol, bars] of bySymbol) {
-      if (!requested.includes(symbol)) continue;
-      bars.sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
-      const previous = bars[1] ?? bars[0];
-      if (previous?.close != null) out.set(symbol, previous.close);
-    }
-    for (const symbol of requested) {
-      const close = out.get(symbol);
-      if (close !== undefined) memo.found.set(symbol, close);
-      else memo.missing.set(symbol, nowMs);
-    }
-    for (const [symbol, close] of recalled.known) out.set(symbol, close);
-    return out;
-  }
-
   // ── Fetch + map ────────────────────────────────────────────────────────────
-
-  private mapCandle(symbol: string, r: DbRecord): MarketCandle {
-    const hd = (r.hd ?? {}) as DbRecord;
-    return {
-      symbol,
-      provider: "databento",
-      source: "databento",
-      displayMode: "delayed",
-      open: price(r.open) ?? 0,
-      high: price(r.high) ?? 0,
-      low: price(r.low) ?? 0,
-      close: price(r.close) ?? 0,
-      volume: num(r.volume) ?? 0,
-      timestamp: tsToIso(hd.ts_event ?? r.ts_event ?? r.timestamp) ?? new Date().toISOString(),
-      isMock: false,
-      isDelayed: true,
-    };
-  }
 
   /**
    * Databento historical timeseries request (JSON lines) with timeout + one
@@ -729,7 +887,44 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     return `Basic ${Buffer.from(`${this.apiKey}:`).toString("base64")}`;
   }
 
+  /**
+   * Every billable timeseries request, LOGGED (market_provider_events): which
+   * dataset/schema/window, how many symbols and records, how long, and the
+   * outcome. Best-effort — a logging failure never fails the request. This is
+   * the usage basis for the separate Databento budget; USD per request is not
+   * returned by get_range (metadata.get_cost would give it, unvalidated here).
+   */
   private async request(query: {
+    dataset: string;
+    symbols: string;
+    schema: string;
+    start: string;
+    end: string;
+    stypeOut?: string;
+  }): Promise<DbRecord[]> {
+    const started = Date.now();
+    const meta = {
+      dataset: query.dataset,
+      schema: query.schema,
+      start: query.start,
+      end: query.end,
+      symbols: query.symbols.split(",").filter(Boolean).length,
+    };
+    try {
+      const records = await this.requestUnlogged(query);
+      void logMarketProviderEvent("ok", { ...meta, records: records.length, durationMs: Date.now() - started });
+      return records;
+    } catch (err) {
+      void logMarketProviderEvent(
+        "error",
+        { ...meta, durationMs: Date.now() - started },
+        err instanceof Error ? err.message.slice(0, 300) : String(err),
+      );
+      throw err;
+    }
+  }
+
+  private async requestUnlogged(query: {
     dataset: string;
     symbols: string;
     schema: string;
@@ -818,12 +1013,25 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
 export const liveStreamTODO =
   "Databento live streaming (DATABENTO_CONFIG.liveEnabled) requires a persistent DBN/zstd TCP client and a separate ingestion process; wire it as a background service, not an Express handler.";
 
+/**
+ * The coverage key the market worker records candles of `tf` under, so the
+ * API can compute gaps from the same rows without calling the provider.
+ */
+export function databentoCandleCoverageKey(tf: CandleTimeframe): CoverageKey {
+  return {
+    provider: "databento",
+    dataset: DATABENTO_CONFIG.equitiesDataset,
+    schema: ohlcvSchema(tf),
+    interval: storageInterval(tf),
+  };
+}
+
 function ohlcvSchema(tf: CandleTimeframe): string {
   switch (tf) {
     case "1m":
       return "ohlcv-1m";
     case "5m":
-      return "ohlcv-1m"; // aggregate client-side; 5m schema is account-dependent
+      return "ohlcv-1m"; // rolled up from stored minutes (aggregateMinuteBars)
     case "15m":
       return "ohlcv-1m";
     case "1h":
@@ -904,3 +1112,24 @@ function parseJsonLines(text: string): DbRecord[] {
 }
 
 export const databentoMarketDataProvider = new DatabentoMarketDataProvider();
+
+/** One usage row per Databento timeseries request. Never throws. */
+async function logMarketProviderEvent(
+  status: "ok" | "error",
+  metadata: Record<string, string | number>,
+  message?: string,
+): Promise<void> {
+  try {
+    await prisma.marketProviderEvents.create({
+      data: {
+        provider: "databento",
+        eventType: "timeseries.get_range",
+        status,
+        ...(message ? { message } : {}),
+        metadata,
+      },
+    });
+  } catch {
+    // Usage logging is diagnostic; the request outcome stands on its own.
+  }
+}

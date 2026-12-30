@@ -8,23 +8,15 @@ import {
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { getUsMarketSessionStatus } from "../services/market/usMarketCalendar.js";
 import { formatUsd } from "../services/reddit/mindcaseBudget.service.js";
-import { boundsForArchive, boundsForPosts } from "../services/reddit/redditSyncPlan.js";
-import {
-  checkSyncAttempts,
-  logSync,
-  postsIntervalMs,
-  runSyncUntilCurrent,
-} from "../services/reddit/redditSync.service.js";
+import { checkSyncAttempts, postsIntervalMs } from "../services/reddit/redditSync.service.js";
 import {
   benchPrimaryIfLagging,
-  decisionIsPaused,
-  PRIMARY_SOURCE,
+  describePlan,
   describeRedditRouting,
-  fetchForSource,
-  overlapSecondsFor,
-  primaryFailurePolicy,
-  resolveSourceFor,
+  planStream,
+  PRIMARY_SOURCE,
 } from "../services/reddit/redditSourceRouter.js";
+import { runPlannedStream } from "../services/reddit/streamRunner.js";
 import { meteredRedditFetcher } from "../services/reddit/meteredRedditFetcher.js";
 
 /**
@@ -78,74 +70,54 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
   const paused: string[] = [];
   const pauses: string[] = [];
   const sources: string[] = [];
+  const plans: string[] = [];
   const coverage = [];
-  const policy = primaryFailurePolicy();
 
   for (const community of communities) {
     const resource = { community, stream: "POSTS" as const, threadId: "" };
 
-    // WHO SERVES THIS CYCLE — one decision, read from durable state, made
-    // before any request is built. The budget check for the metered path lives
-    // inside this call, so it happens before that provider is ever reached.
-    const decision = await resolveSourceFor(resource);
-    if (decisionIsPaused(decision)) {
+    // WHO SERVES THIS CYCLE — one plan, read from durable state (each
+    // provider's circuit row, the catalog, the configuration and the paid
+    // budget) before any request is built.
+    const plan = await planStream(resource);
+    plans.push(describePlan(plan));
+    if (plan.paused) {
       console.warn(
-        `[reddit/posts sync] PAUSED community=${community} reason=${decision.reason}. ` +
+        `[reddit/posts sync] PAUSED community=${community} reason=${plan.decision.reason} ` +
+          `skipped=${plan.decision.skipped.map((s) => `${s.id}:${s.reason}`).join(",")}. ` +
           `No upstream request made; the API keeps serving stored data.`,
       );
       paused.push(community);
-      pauses.push(`${community}: ${decision.reason}, next probe after ${decision.retryAt ?? "cooldown"}`);
+      pauses.push(`${community}: ${plan.decision.reason}, next probe after ${plan.retryAt ?? "cooldown"}`);
       continue;
     }
-    sources.push(decision.source);
 
-    const isPrimary = decision.source === PRIMARY_SOURCE;
-    const pages = await runSyncUntilCurrent({
-      community,
-      contentType: "POSTS",
-      threadId: "",
-      priority: 0,
+    const ran = await runPlannedStream({
+      plan,
       // A community's post stream is never retired. It is the only thing that
       // discovers new threads, so letting it go quiet would end ingestion.
-      isProtected: true,
       baseIntervalMs: postsIntervalMs(),
-      // A free source asks for a full page; a metered one is sized from what
-      // the last request actually yielded, because there every row is billed.
-      bounds: isPrimary ? boundsForArchive() : boundsForPosts(),
-      source: decision.source,
-      overlapSeconds: overlapSecondsFor(decision.source),
-      failureThreshold: policy.failureThreshold,
-      cooldownMs: policy.cooldownMs,
-      // Catch-up is for the free source only. Paging a metered provider after
-      // downtime is how an outage turns into an invoice.
-      maxPages: isPrimary ? env.ARCTIC_SHIFT_MAX_PAGES_PER_SYNC : 1,
-      fetch: (maxResults, window) =>
-        fetchForSource({
-          decision,
-          resource,
-          maxResults,
-          window,
-          deps: { metered: meteredRedditFetcher },
-        }),
+      marketOpen: market.isRegularSessionOpen,
+      logStream: "posts",
+      deps: { metered: meteredRedditFetcher },
     });
+    sources.push(...ran.sources);
+    coverage.push(...ran.coverage);
 
-    attempts += pages.length;
-    for (const result of pages) {
-      if (decision.source === PRIMARY_SOURCE && result.coverage && !result.error)
-        coverage.push({ community, ...result.coverage });
-      logSync("posts", market.isRegularSessionOpen, result);
+    attempts += ran.results.length;
+    for (const result of ran.results) {
       rowsReceived += result.rowsReceived;
       newItems += result.newItems;
       duplicates += result.duplicates;
       estimatedCostUsd += result.estimatedCostUsd;
-      if (result.error) failed.push(community);
+      if (result.error) failed.push(`${community}:${result.source}`);
     }
 
-    const last = pages[pages.length - 1];
-    if (last && !last.error) {
+    const lastPrimary = [...ran.results].reverse().find((r) => r.source === PRIMARY_SOURCE);
+    if (lastPrimary && !lastPrimary.error) {
       // Lag is judged only on a cycle that actually succeeded: a failed fetch
       // reports no lag, and a failure is already counted as a failure.
-      await benchPrimaryIfLagging({ resource, lagSeconds: last.lagSeconds });
+      await benchPrimaryIfLagging({ resource, lagSeconds: lastPrimary.lagSeconds });
     }
   }
 
@@ -157,6 +129,7 @@ export async function syncRedditPosts(): Promise<JobMetadata> {
     ...(quiet ? { status: "success_without_change" as const } : {}),
     communities,
     sources,
+    plans,
     coverage,
     ...(paused.length > 0 ? { paused } : {}),
     marketOpen: market.isRegularSessionOpen,

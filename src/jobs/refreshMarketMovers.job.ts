@@ -45,9 +45,22 @@ export async function refreshMarketMovers(): Promise<JobMetadata> {
   const skipped: string[] = [];
   const failed: string[] = [];
 
+  const closed = currentSession() === "closed";
   for (const session of WORKER_MOVER_SESSIONS) {
     try {
+      // Movers are ranked from STORED quotes, which do not change while the
+      // market is closed: one snapshot of the last session is enough, not one
+      // per minute all night.
+      if (closed && (await readLatestMovers(session, 1))) {
+        skipped.push(session);
+        continue;
+      }
       const resp = await getMarketMovers({ session, limit: MOVERS_PER_SESSION });
+      if (!resp.isMock && resp.movers.length === 0) {
+        // No stored quote to rank yet (cold database): nothing honest to publish.
+        skipped.push(session);
+        continue;
+      }
 
       // A degraded (mock) response from a real provider must not overwrite the
       // last good snapshot — unless demo IS the configured mode.
@@ -113,6 +126,7 @@ export async function refreshMarketMovers(): Promise<JobMetadata> {
 
   return {
     provider: env.MARKET_DATA_PROVIDER,
+    source: "stored_quotes",
     snapshotAt,
     written,
     skippedDegraded: skipped,

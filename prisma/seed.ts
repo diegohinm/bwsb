@@ -446,6 +446,14 @@ const SOCIAL_POSTS = [
   ["seed-wsb-gme-001", "wallstreetbets", "GME nostalgia is back", ["GME"], "bullish", 0.6, 190, 77, 20],
 ] as const;
 
+/**
+ * The sentiment column speaks positive/neutral/negative (SocialSentiment); the
+ * stance column speaks bullish/neutral/bearish. The demo rows used to copy the
+ * stance into both, which served "bullish" as a sentiment and broke the Pulse
+ * contract. Same reading, the right vocabulary.
+ */
+const SENTIMENT_FOR_STANCE = { bullish: "positive", neutral: "neutral", bearish: "negative" } as const;
+
 const SOCIAL_COMMENTS = [
   ["seed-cmt-rddt-001", "seed-wsb-rddt-001", "wallstreetbets", "calls printing, in since 150", ["RDDT"], "bullish", 0.7, 34, 50],
   ["seed-cmt-poet-001", "seed-wsb-poet-001", "wallstreetbets", "this smells like a pump, be careful", ["POET"], "bearish", 0.75, 88, 40],
@@ -524,7 +532,7 @@ async function seedDemoSocial(): Promise<void> {
       score,
       commentCount: comments,
       tickers: [...tickers],
-      sentiment: stance,
+      sentiment: SENTIMENT_FOR_STANCE[stance],
       stance,
       confidence,
       isScreenshot: false,
@@ -548,7 +556,7 @@ async function seedDemoSocial(): Promise<void> {
       authorHash: `seed_author_${externalId.slice(-3)}`,
       score,
       tickers: [...tickers],
-      sentiment: stance,
+      sentiment: SENTIMENT_FOR_STANCE[stance],
       stance,
       confidence,
       postedAt: minutesAgo(minutes),

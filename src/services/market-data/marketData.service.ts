@@ -2,6 +2,7 @@ import { env, extendedHoursEnabled } from "../../config/env.js";
 import { memoryCache } from "../cache/memoryCache.js";
 import { increment } from "../../lib/metrics.js";
 import { getMarketDataProvider, mockMarketDataProvider } from "./marketDataProvider.factory.js";
+import { computeStoredMovers, type MoversScope } from "./storedMovers.service.js";
 import { currentSession, isRegularSession, round2, regularChangePct } from "./marketData.util.js";
 import { isExtendedHoursSession } from "./marketData.types.js";
 import type {
@@ -272,8 +273,14 @@ export interface DelayedQuoteIngestion {
   delayMinutes: number;
   /** How far the provider's historical data reaches, when known. */
   availableEnd: string | null;
-  /** Symbols served from an earlier paid request for the same window end. */
+  /** Symbols served entirely from stored coverage, with no paid request. */
   symbolsFromMemory: number;
+  /** Paid provider requests made, when the provider tracks them. */
+  providerRequests: number | null;
+  /** What a stored close means; see DelayedBarsResult.closeBasis. */
+  closeBasis: string | null;
+  /** Symbols whose session is fully published and covered. */
+  sessionFinalSymbols: number | null;
   /**
    * Bars discarded because they printed outside 09:30–16:00 ET while
    * ENABLE_EXTENDED_HOURS was off. Always 0 when the flag is on.
@@ -311,10 +318,16 @@ export async function getDelayedQuotesForIngestion(
   countProviderRequest(symbols.length);
   const bars = await provider.getDelayedBars({ symbols, cutoffIso: cutoff });
 
-  // Previous daily close → change / changePct. Best-effort: a failure here must
-  // not cost us the quotes themselves.
-  let previousCloses = new Map<string, number>();
-  if (bars.latestBySymbol.size > 0 && typeof provider.getPreviousDailyCloses === "function") {
+  // Previous close → change / changePct. A provider that computes it on the
+  // quote's own basis (Databento: the previous regular session's last 1m bar)
+  // returns it with the bars; otherwise the provider's daily closes are asked.
+  // Best-effort: a failure here must not cost us the quotes themselves.
+  let previousCloses = bars.previousCloseBySymbol ?? new Map<string, number>();
+  if (
+    !bars.previousCloseBySymbol &&
+    bars.latestBySymbol.size > 0 &&
+    typeof provider.getPreviousDailyCloses === "function"
+  ) {
     try {
       countProviderRequest(bars.latestBySymbol.size);
       previousCloses = await provider.getPreviousDailyCloses([...bars.latestBySymbol.keys()], cutoff);
@@ -395,6 +408,9 @@ export async function getDelayedQuotesForIngestion(
     delayMinutes,
     availableEnd: bars.availableEnd ?? null,
     symbolsFromMemory: bars.symbolsFromMemory ?? 0,
+    providerRequests: bars.providerRequests ?? null,
+    closeBasis: bars.closeBasis ?? null,
+    sessionFinalSymbols: bars.sessionFinalSymbols ?? null,
     extendedHoursBarsDropped,
     barAgeMinutes:
       newestBarMs === null ? null : Math.max(0, Math.round((nowMs - newestBarMs) / 60_000)),
@@ -466,6 +482,8 @@ export interface MarketMoversResponse {
   // the top-level fields (kept for backward compatibility).
   meta: MarketMoversMeta;
   movers: MarketMover[];
+  /** What the ranking covers. Stored-quote movers rank the TRACKED universe only. */
+  scope?: MoversScope;
 }
 
 /** Stamp each mover with its own source/session/displayMode so rows self-describe. */
@@ -555,20 +573,25 @@ export async function getMarketMovers(params: {
     recordSuccess(true);
   } else {
     try {
-      // Real provider — for overnight this uses the Databento overnight dataset.
-      countProviderRequest(1);
-      const movers = await getMarketDataProvider().getMarketMovers({ session, limit });
+      // FROM STORAGE, never from the provider: Databento has no screener, and a
+      // request path must not depend on one. The worker's stored quotes for the
+      // tracked universe are ranked instead, and the response names that scope.
+      const stored = await computeStoredMovers({ session, limit });
+      const movers = stored.movers;
       const mode = equityDisplayMode();
-      resp = buildMoversResponse({
-        session,
-        provider: env.MARKET_DATA_PROVIDER,
-        source: env.MARKET_DATA_PROVIDER,
-        displayMode: mode,
-        isMock: false,
-        updatedAt,
-        ...(mode === "delayed" ? { warning: WARN_DELAYED } : {}),
-        movers,
-      });
+      resp = {
+        ...buildMoversResponse({
+          session,
+          provider: env.MARKET_DATA_PROVIDER,
+          source: "stored_quotes",
+          displayMode: mode,
+          isMock: false,
+          updatedAt: stored.scope.asOf ?? updatedAt,
+          ...(mode === "delayed" ? { warning: WARN_DELAYED } : {}),
+          movers,
+        }),
+        scope: stored.scope,
+      };
       recordSuccess(false);
     } catch (err) {
       const msg = recordError(err);
@@ -631,6 +654,14 @@ export async function getOptionChain(params: {
   if (isMockProvider()) {
     result = await mockMarketDataProvider.getOptionChain({ ...params, underlying });
     recordSuccess(true);
+  } else if (!env.MARKET_ON_DEMAND_EXTERNAL_FETCH) {
+    // CENTRALIZED MARKET DATA: a user request never triggers a provider call.
+    // Option chains are not stored by any worker yet, so the honest answer is
+    // an empty chain that says why (no invented contracts, no paid request).
+    result = unavailableOptionChain(
+      underlying,
+      "Option chains are not collected by the market-data worker yet. No option chain is shown.",
+    );
   } else {
     try {
       countProviderRequest(1);

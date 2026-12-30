@@ -10,6 +10,6 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["prisma/**/*.ts", "src/**/*.ts"],
+  "include": ["prisma/**/*.ts", "src/**/*.ts", "e2e/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

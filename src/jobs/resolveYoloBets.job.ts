@@ -7,8 +7,10 @@ import { resolveDueYoloBets } from "../services/arena/betResolution.service.js";
  *
  * Two phases, both read-only against the outside world:
  *
- *   1. RESOLVE YOLOPULSE BETS against stored candles. Touch, not close: a
- *      target reached intraday and given back by the bell still won.
+ *   1. RESOLVE YOLOPULSE BETS against stored 1-minute candles and the coverage
+ *      ledger. Touch, not close: a target reached intraday and given back by
+ *      the bell still won. A miss is only scored when every regular-session
+ *      minute of the window is verified; otherwise the bet stays pending.
  *   0. CONFIRM BANBETS from the WSB bot's own "BanBet Created/Won/Lost"
  *      messages, which are already in `social_comments`. A bare !banbet
  *      comment is a candidate; the bot's reply is what makes it a record.
@@ -37,9 +39,10 @@ export async function resolveYoloBetsJob() {
   return {
     yoloBets: resolved,
     // Surfaced rather than swallowed: bets whose window has passed but whose
-    // bars never arrived are a DATA gap, and a silent zero here would look
-    // exactly like a quiet week.
-    unresolvableForMissingBars: resolved.unresolvable,
+    // evidence is incomplete are a DATA gap, and a silent zero here would look
+    // exactly like a quiet week. They stay active and unscored, by reason.
+    pendingVerification: resolved.pendingVerification,
+    pendingByReason: resolved.pendingByReason,
   };
 }
 

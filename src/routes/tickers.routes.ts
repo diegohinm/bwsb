@@ -174,12 +174,16 @@ tickersRouter.get(
     if (!ticker) return fail(res, "Ticker not found", 404);
 
     // Each aggregate source is best-effort: a slow/failing DB query degrades to
-    // an empty section instead of 500-ing (and hanging) the whole page.
-    const safe = async <T>(p: Promise<T>, fallback: T): Promise<T> => {
+    // an empty section instead of 500-ing (and hanging) the whole page. The
+    // section is then named in `unavailable_sections`, so a failure is never
+    // presented as "no data".
+    const unavailable: string[] = [];
+    const safe = async <T>(section: string, p: Promise<T>, fallback: T): Promise<T> => {
       try {
         return await p;
       } catch (err) {
-        console.error(`Ticker overview sub-query failed for ${symbol}:`, err);
+        console.error(`Ticker overview sub-query "${section}" failed for ${symbol}:`, err);
+        unavailable.push(section);
         return fallback;
       }
     };
@@ -197,22 +201,23 @@ tickersRouter.get(
       shortInterest,
       catalysts,
     ] = await Promise.all([
-      safe(marketRepository.latestSnapshot(symbol), null),
-      safe(metricsRepository.latest5mForTicker(symbol), null),
-      safe(mentionsRepository.stanceSplit(symbol, socialSince), [] as unknown[]),
-      safe(metricsRepository.positioningForTicker(symbol), null),
-      safe(metricsRepository.pumpForTicker(symbol), null),
-      safe(tickersRepository.narratives(symbol), [] as unknown[]),
-      safe(tickersRepository.ddQuality(symbol), [] as unknown[]),
+      safe("market", marketRepository.latestSnapshot(symbol), null),
+      safe("metrics", metricsRepository.latest5mForTicker(symbol), null),
+      safe("stance_split", mentionsRepository.stanceSplit(symbol, socialSince), [] as unknown[]),
+      safe("positioning", metricsRepository.positioningForTicker(symbol), null),
+      safe("pump_coordination", metricsRepository.pumpForTicker(symbol), null),
+      safe("narratives", tickersRepository.narratives(symbol), [] as unknown[]),
+      safe("dd_quality", tickersRepository.ddQuality(symbol), [] as unknown[]),
       // The SAME window as every other social aggregate here: only items posted
       // inside [socialSince, socialUntil], bucketed by UTC day.
       safe(
+        "mentions_over_time",
         tickersRepository.dailyMetrics(symbol, { since: new Date(socialSince), until: socialUntil }),
         [] as unknown[],
       ),
-      safe(alertsRepository.forTicker(symbol), [] as unknown[]),
-      safe(marketRepository.shortInterest(symbol), null),
-      safe(marketRepository.catalystsForTicker(symbol), [] as unknown[]),
+      safe("alerts", alertsRepository.forTicker(symbol), [] as unknown[]),
+      safe("short_interest", marketRepository.shortInterest(symbol), null),
+      safe("catalysts", marketRepository.catalystsForTicker(symbol), [] as unknown[]),
     ]);
 
     return ok(res, {
@@ -238,6 +243,8 @@ tickersRouter.get(
       alerts,
       short_interest: shortInterest,
       catalysts,
+      // Sections whose query failed and were served empty. [] when all loaded.
+      unavailable_sections: unavailable,
       disclaimer: "Signals are informational only, not investment advice.",
     });
   }),
@@ -269,12 +276,45 @@ tickersRouter.get(
   }),
 );
 
-/** GET /api/tickers/:ticker/mentions — mentions joined to their posts. */
+/** Page size for `/tickers/:ticker/mentions`; the old fixed size is the cap. */
+const MENTIONS_PAGE_MAX = 100;
+
+/** A non-negative integer query value, or `fallback` when absent. NaN when invalid. */
+function intQuery(value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return Number.NaN;
+  return Number(value);
+}
+
+/**
+ * GET /api/tickers/:ticker/mentions?limit=100&offset=0 — mentions joined to
+ * their posts, newest first.
+ *
+ * `limit` is 1–100 (default 100, the size this route always returned) and
+ * `offset` skips that many rows. A malformed value is a 400, not a silently
+ * different page. `meta.has_more` says whether another page exists.
+ */
 tickersRouter.get(
   "/tickers/:ticker/mentions",
-  asyncHandler(async (req, res) =>
-    ok(res, await mentionsRepository.withPostForTicker(req.params.ticker.toUpperCase())),
-  ),
+  asyncHandler(async (req, res) => {
+    const limit = intQuery(req.query.limit, MENTIONS_PAGE_MAX);
+    const offset = intQuery(req.query.offset, 0);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MENTIONS_PAGE_MAX) {
+      return fail(res, `limit must be an integer from 1 to ${MENTIONS_PAGE_MAX}`);
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      return fail(res, "offset must be a non-negative integer");
+    }
+    // One extra row says whether a next page exists without a COUNT(*).
+    const rows = await mentionsRepository.withPostForTicker(req.params.ticker.toUpperCase(), {
+      limit: limit + 1,
+      offset,
+    });
+    return res.json({
+      data: rows.slice(0, limit),
+      meta: { limit, offset, has_more: rows.length > limit },
+    });
+  }),
 );
 
 /** GET /api/tickers/:ticker/bets — structured bets for a ticker. */

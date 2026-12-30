@@ -1,6 +1,6 @@
 import { backoffDelayMs, isRetryableAfterAmbiguousFailure } from "../../lib/backoff.js";
 import { assertJobLeaseHeld, leaseAwareSignal, sleepUnderLease } from "../../lib/leaseFence.js";
-import { RedditProviderError } from "./providerErrors.js";
+import { RedditProviderError, sanitizeText } from "./providerErrors.js";
 import type { RedditProviderName } from "./types.js";
 
 /**
@@ -307,7 +307,7 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
         aborted ? "timeout" : "network",
         aborted
           ? `${method} ${safeUrl} timed out after ${timeoutMs}ms`
-          : `${method} ${safeUrl} failed: ${error instanceof Error ? error.message : String(error)}`,
+          : `${method} ${safeUrl} failed: ${describeNetworkError(error)}`,
       );
       if (isLastAttempt || !retryAmbiguous) throw lastError;
       await sleepUnderLease(backoffMs(retryDelayMs, attempt));
@@ -324,5 +324,38 @@ export async function requestJson<T>(options: RequestJsonOptions): Promise<T> {
 
 /** `mindcase` → `MindcaseProvider`, for log prefixes. */
 function providerLabel(provider: RedditProviderName): string {
-  return provider === "mindcase" ? "MindcaseProvider" : "ArcticShiftProvider";
+  switch (provider) {
+    case "mindcase":
+      return "MindcaseProvider";
+    case "arctic_shift":
+      return "ArcticShiftProvider";
+    default:
+      return `RedditSource:${provider}`;
+  }
+}
+
+/**
+ * The REAL reason a fetch failed. Node's fetch throws `TypeError: fetch failed`
+ * and hides the cause (ECONNRESET, ENOTFOUND, "redirect count exceeded", a TLS
+ * error) on `error.cause`; storing only the outer message is how a 301 redirect
+ * loop and a DNS failure both read "fetch failed" on the ingestion cursor.
+ * Secret-free: messages and codes only, sanitized, never headers or bodies.
+ * Pure — exported for tests.
+ */
+export function describeNetworkError(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    if (current instanceof Error) {
+      const code = (current as { code?: unknown }).code;
+      const text = `${current.message}${typeof code === "string" && !current.message.includes(code) ? ` [${code}]` : ""}`;
+      if (text && !parts.includes(text)) parts.push(text);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  const joined = parts.length > 0 ? parts.join(" <- cause: ") : String(error);
+  return sanitizeText(joined).slice(0, 400);
 }
