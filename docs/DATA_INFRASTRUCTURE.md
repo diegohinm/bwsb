@@ -309,10 +309,71 @@ session, through `requireInternalOrAdmin`. The result is shared for 10 s.
      closing sync (scheduled refresh and queue alike);
    - the dry-run retention report appears.
 3. Read the dry-run retention report, then set `REDDIT_RETENTION_ENABLED=true`.
-4. To add a paid fallback:
-   - set the provider's key and `<P>_ENABLED=true`, and
+4. On `bwsb-worker`, set `MARKET_DATA_REFRESH_SECONDS=300` (the code default;
+   production reportedly sets 60). It paces `refreshMarketQuotes` and
+   `enqueueMarketDataJobs` only. The queue drain (`MARKET_QUEUE_POLL_SECONDS`,
+   20 s) and the stored-quote movers (60 s) keep their intervals. No OHLCV bar
+   is lost: quotes keep the latest bar, candles are fetched by gap, and
+   EQUS.MINI publishes once a day (T+1). A new symbol is noticed up to 5 min
+   later.
+5. To add a paid fallback:
+   - turn the provider's auto top-up and auto-renew **off** in its dashboard;
+   - set the provider's key, `<P>_ENABLED=true`, `<P>_PREPAID_CREDITS` and
+     `<P>_PREPAID_CREDITS_AS_OF` (read from the dashboard), and
      `REDDIT_PAID_PROVIDERS_ENABLED=true`;
    - confirm the budget variables;
-   - watch the health endpoint.
-5. For the gap since 2026-12-17, do a dry run of `reddit:recover`, then
+   - watch `reddit.credits` and `reddit.budget` on the health endpoint.
+6. For the gap since 2026-12-17, do a dry run of `reddit:recover`, then
    `--execute` with a request cap, once Arctic Shift serves that range again.
+7. Measure real consumption (Databento portal, provider dashboards) for at
+   least a week before stating that any cost went down.
+
+### Rollback
+
+- **Code:** redeploy the previous commits (bwsb `521646b`, fwsb `43dc749`). The
+  schema stays compatible with them, except for the two unique indexes.
+- **Unique indexes:** if the old code must run for long, drop
+  `social_posts_canonical_reddit_id_uniq` and
+  `social_comments_canonical_reddit_id_uniq`
+  (about 5 ms on a production-sized copy). Otherwise a cross-provider
+  duplicate aborts that batch with 23505.
+- **Tables and columns:** leave them. They are additive, have RLS, and the old
+  code ignores them. Dropping them loses the coverage, checkpoint, spend and
+  provider-event history.
+- **Flags:** every new behaviour beyond step 2 has an env flag; unsetting it
+  restores the safe default without a redeploy.
+
+## 8. Verification status (2026-12-30)
+
+Full detail is in `.ai/reports/20261230-data-infrastructure-report.md`
+(part 2) and `.ai/reports/20261230-provider-validation-report.md`, outside
+this repository.
+
+- **Commits:** bwsb `b5c4973`, `2a1d3f4` and this document's follow-up; fwsb
+  `4da12c6`, `8b753af`. Branch `feat/data-infrastructure` in both repositories,
+  not pushed.
+- **Tests:** `npm test` 1568/1568; `npm run test:integration -- --only=disposable`
+  11/11; `tsc`, `eslint .` and the build are clean. fwsb: vitest 747/747, the
+  build passes.
+- **Isolated E2E** (local Postgres, API and Vite; no production credentials):
+  - Playwright: 93 passed, 15 failed, 20 skipped. Of the failures, one was this
+    branch's contract drift (fixed in fwsb `8b753af`). The other 14 are older
+    and unrelated: demo seed rows carry `sentiment`, test selectors and mocks
+    no longer match the UI, and there is no banbets fixture. The 20 skips need
+    ranked traders or banbets.
+  - A network guard on the API process logged **0 outbound connection
+    attempts** during Playwright and two route sweeps (222 requests, the
+    second with `MARKET_DATA_PROVIDER=databento`). A missing symbol only
+    enqueued jobs.
+  - Private routes answered `Cache-Control: no-store`, anonymous requests got
+    401, and no response carried another user's data.
+- **Providers:** Arctic Shift is down (HTTP 500 on every API endpoint).
+  SocialTap's keyless trial answered and matched the adapter. PullPush stays
+  unverified (its search timed out). FetchLayer and ScrapeCreators were not
+  probed (both need keys). Every paid provider stays disabled.
+- **Known, older bug:** `/api/tickers/:t/overview` and `/mentions` return 500
+  when `ticker_mentions` or `market_snapshots` holds rows (BigInt
+  serialization). Production has 0 rows in both today.
+- **Not exercised end to end:** Reddit worker failover (unit and integration
+  tests only), and real Databento billing. The portal must confirm the
+  charges.
