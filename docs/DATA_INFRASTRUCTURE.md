@@ -833,6 +833,14 @@ allowed to **show** it are separate permissions. None of them implies another:
 Changing any of these changes what the API returns. It never starts a
 provider, never spends money, and never changes what the worker fetches.
 
+**Processing and publication are authorized separately.** The worker reads the
+analytics flags from ITS environment and computes snapshots only from records
+it may process; the API reads them from ITS environment and publishes only
+what it may publish. Both services need `REDDIT_ANALYTICS_ENABLED` and the
+same `<P>_ANALYTICS_ENABLED` for a statistic to appear. With analytics off in
+the worker, the statistics jobs skip (`success_without_change`) and keep the
+previous snapshots, which the API still filters by their stamp.
+
 ### 9.2 Modes and enforcement
 
 - `disabled`: the item is not returned. Content routes answer **451** with
@@ -854,10 +862,11 @@ The **effective mode** of an item is the most restrictive of the global mode
 and the mode of every provider its stored copy came from (`provider`, or
 `reddit_posts.sources[]`). Unknown or missing provenance is `disabled`. A
 record merged from two providers is never upgraded to the more permissive one.
-Statistics are published only while **every provenance present in the stored
-corpus** (posts and comments inside the retention window, and every Banbet) is
-permitted analytics. The check fails closed and is cached for a minute per
-policy version.
+Statistics are computed **record by record** (§9.5): a record whose provenance
+is not permitted analytics is left out, the rest are counted, and the response
+says the coverage is partial. The corpus check (which provenances are stored,
+inside the retention window, and every Banbet) fails closed and is cached for
+a minute per policy version.
 
 Enforcement is in the API, before the response exists
 (`services/social/redditContentPresentation.service.ts`): allowlisted DTOs
@@ -913,33 +922,125 @@ Until then production shows no Reddit content and no Reddit-derived
 statistics. Market data, native YOLOPulse predictions and community features
 are unaffected.
 
-**Statistics need every stored provenance.** A read-only check on 2026-12-31
-(the API's own corpus query) found, inside the 30-day window, 46
-`mindcase` posts dated 2026-12-16 to 2026-12-23 beside the `arctic_shift`
-rows. With only `ARCTIC_SHIFT_ANALYTICS_ENABLED=true`, every Reddit-derived
-statistic therefore stays withheld (451 `reddit_analytics_disabled`, or listed
-in the ticker overview's `withheld_sections`) until
-about 2027-01-22. Content display is per record, so it is not affected. To
-publish statistics sooner, either set `MINDCASE_ANALYTICS_ENABLED=true` (this
-does not activate Mindcase acquisition; only if Mindcase's terms permit it) or
-remove those rows (a production deletion: needs its own approval).
+**A few unpermitted records no longer withhold every statistic.** A
+read-only check on 2026-12-31 (the API's own corpus query) found, inside the
+30-day window, 46 `mindcase` posts dated 2026-12-16 to 2026-12-23 beside the
+`arctic_shift` rows. Under the earlier rule (every stored provenance must be
+permitted) those 46 rows withheld every Reddit-derived statistic until about
+2027-01-22. Now they are excluded record by record (§9.5): with only
+`ARCTIC_SHIFT_ANALYTICS_ENABLED=true`, statistics are computed from the
+`arctic_shift` records and marked partial while the Mindcase rows are inside
+the window. Mindcase analytics stay off, and the rows are kept: neither is
+needed for this.
+
+### 9.5 Per-record analytics eligibility
+
+| Surface | How ineligible records are handled |
+|---|---|
+| Worker snapshots (Market Pulse, ticker strip and Trending, Social Pulse, ticker social metrics, arena ticker performance, WSB portfolio) | The job counts eligible records only and stamps the snapshot with the provenances it counted (`provider`, `+`-joined). The API serves a snapshot only if every stamped provenance is permitted (`stampPermitsAnalytics`); an older snapshot that counted an unpermitted source is not served, and is replaced on the next run. |
+| Live queries (Discussion summary, ticker overview `mentions_over_time`, Banbet boards and summaries, YOLOPulse leaderboard Banbet half, global ranking, seasons, trending calendar, mention sentiment) | `provider = ANY(<eligible>)` in SQL; excluded records are counted and reported. |
+| Legacy tables with no per-record provenance (`signal_scores`, `ticker_daily_metrics`, `ticker_metrics_5m`, stance events, bets/positioning/alerts/narratives/trends/screener; all empty in production on 2026-12-31) | Cannot exclude anything: served only while EVERY stored provenance is permitted (`requireCompleteRedditAnalytics`, 451 otherwise). In the ticker overview they are listed in `withheld_sections` with `reason: reddit_analytics_partial`. |
+
+Reporting: `meta.coverage.excluded` (`{items, provenances}`) turns a
+`complete` coverage into `partial`, with a warning that counts the items not
+counted; the Discussion summary returns `coverage: {complete, excluded}`; the
+ticker overview returns `social_window.excluded`. **Growth is not computed**
+when either comparison window had exclusions: the ticker strip ranks with no
+previous window, and the Discussion summary returns no Hot Tickers and
+`comparisonAvailable: false`. No surface picks the most permissive provenance
+of a merged record, and a partial window is never described as complete.
 
 ## 10. Verification status (2026-12-31)
 
-- **bwsb:** `npm test` 1,694/1,694; integration `--only=disposable` 48/48
-  (including the exposure crawler over every GET route in three modes, SSE,
-  search oracles, the SQL corpus check, and redaction); `tsc` and `eslint .`
-  clean.
-- **fwsb:** vitest 757/757 (run from PowerShell: under Git Bash, the
+- **bwsb:** `npm test` 1,709/1,709, none skipped; integration
+  `--only=disposable` 52/52 (the exposure crawler over every GET route in
+  three modes, SSE, search oracles, the SQL corpus check, redaction, and the
+  per-record eligibility regressions: Discussion summary totals and mentions,
+  ticker overview `mentions_over_time` and `social_window.excluded`, Banbet
+  counts, a legacy route still 451); `tsc` and `eslint .` clean.
+- **fwsb:** vitest 764/764 (run from PowerShell: under Git Bash, the
   lowercase `c:` path breaks one glob-import test, `publicEnv.test.ts`); script
   tests 27/27; `tsc -p e2e`; build.
 - **Isolated E2E** (disposable Postgres with fixtures; the API run with an
   explicit `preview` + analytics policy for `arctic_shift`, since the defaults
-  turn both off): Playwright 128/128, none skipped. The first run had 8
-  failures, all one stale locator (`u/<pseudonym>`); after the fix, the banbet
-  spec passed 40/40 and a fresh full run passed 128/128. The API's network
-  guard recorded no outbound request.
+  turn both off): Playwright 128/128, none skipped. The API's network guard
+  recorded no outbound request.
+- **Not covered by E2E:** a partially permitted corpus (the fixtures are all
+  `arctic_shift`); it is covered by the integration regressions above and by
+  unit tests.
 - **Still open:** production migrations (§7.5, approval); live intraday
   verification (§8, a regular session after migrating); Reddit terms are
   unread by any tool here; the FetchLayer probe is blocked without
   `FETCHLAYER_API_KEY`.
+
+## 11. Kill switches
+
+Every switch is an environment variable read at boot (a restart applies it).
+None deletes data, and none takes the API down: a paused feed or a provider
+outage leaves the stored data served and labelled by its age.
+
+| Switch | Variable(s) | Default |
+|---|---|---|
+| All Reddit acquisition (post/comment sync, Banbet stream, legacy ingestion, paced archive loop) | `REDDIT_ACQUISITION_ENABLED` (worker) | true |
+| One Reddit provider | `REDDIT_ENABLE_ARCTIC_SHIFT`, `<P>_ENABLED`; Mindcase only with its own authorization | Arctic Shift on, others off |
+| All paid Reddit providers | `REDDIT_PAID_PROVIDERS_ENABLED` | off |
+| Reddit analytics (processing in the worker, publication in the API) | `REDDIT_ANALYTICS_ENABLED`, `<P>_ANALYTICS_ENABLED` | off |
+| Previews | `REDDIT_CONTENT_DISPLAY_MODE` / `<P>_CONTENT_DISPLAY_MODE` (`metadata_only` or `disabled`) | `disabled` |
+| Full content | `REDDIT_CONTENT_FULL_DISPLAY_ENABLED` | off |
+| Username display | `<P>_USERNAME_DISPLAY_ENABLED` | off (pseudonym) |
+| Historical recovery | `REDDIT_BACKFILL_ENABLED`, `REDDIT_PAID_BACKFILL_ENABLED`; `reddit:recover` is never scheduled | free gap recovery on, paid off |
+| Destructive raw retention | `REDDIT_RETENTION_ENABLED`, `MARKET_RETENTION_ENABLED` | off (dry run) |
+| Market data acquisition (quote refresh, bar queue, prediction evidence) | `MARKET_DATA_ACQUISITION_ENABLED` (worker); `MARKET_DATA_QUEUE_ENABLED` for the queue alone | true |
+| Active prediction evidence acquisition | `MARKET_PREDICTION_ACQUISITION_ENABLED` | off |
+| Tournament settlement (`resolveYoloBets`) | `TOURNAMENT_SETTLEMENT_ENABLED` (worker) | true |
+
+A job behind `REDDIT_ACQUISITION_ENABLED`, `MARKET_DATA_ACQUISITION_ENABLED`
+or `TOURNAMENT_SETTLEMENT_ENABLED` keeps its schedule and records a healthy
+`success_without_change` run with `paused: true` (`pausedUnless`,
+`lib/jobRunner.ts`), so readiness does not report it as stale. With
+settlement paused, bets stay active and settle on the first run after it is
+switched back on; retention keeps the evidence bars of every active bet.
+
+## 12. Retention: what is configurable
+
+| Data | Control | Status |
+|---|---|---|
+| Raw posts and comments | `REDDIT_RETENTION_DAYS` (default 30), `<P>_RAW_RETENTION_DAYS` (shorter only), executed only with `REDDIT_RETENTION_ENABLED=true` | configurable; dry run by default |
+| Author references (hashed) | go with the raw row; `reddit:redact --reason account_deleted` clears them earlier | no separate period |
+| Ticker mention links | `social_post_tickers` / `social_comment_tickers` cascade with their raw row | no separate period |
+| Sentiment (`stance` on the raw row) | goes with the raw row | no separate period |
+| Aggregates and snapshots (`ticker_activity`, `*_snapshots`, `subreddit_pulse`, `ticker_social_metric`) | kept | **not configurable** |
+| Predictions (`yolo_bets`) and Banbets (`wsb_banbets`, structured fields and ids only) | kept | **not configurable** |
+| Resolution evidence (1-minute bars) | `MARKET_CANDLES_1M_RETENTION_DAYS` (30), active-bet bars kept, executed only with `MARKET_RETENTION_ENABLED=true` | configurable; dry run by default |
+
+`REDDIT_RETENTION_DAYS` accepts up to 3,650 days. The 30-day maximum is held
+by the default, not enforced: a hard cap would refuse to boot a deployment
+whose environment sets a longer value, which cannot be checked from here.
+
+## 13. Removal requests: procedure
+
+Nothing below has been run against production. Every step that writes needs
+the operator's approval for that request.
+
+1. **Record the request**: who asked, what (a post, a comment, an account, a
+   provider notice, a copyright notice), the Reddit ids or URLs, and the date.
+2. **Deleted or removed content, copyright and provider notices** (specific
+   items): `npm run reddit:redact -- --kind post|comment --ids <ids> --reason
+   author_deleted|moderator_removed|account_deleted|provider_notice|reddit_notice`
+   is a DRY RUN that prints counts only. Review it, then run it again with
+   `--execute`. It redacts in place, records a
+   `deleted_or_changed_content_events` row (open clients drop the item) and
+   invalidates every API process's cached Reddit responses.
+3. **Everything by one author (privacy request, author-id removal)**: the
+   stored author reference is `anon_` plus the first 12 hex digits of
+   SHA-256 of the Reddit username, unsalted (`hashAuthor`). Compute it
+   locally, list the ids with a read-only query (`SELECT external_id FROM
+   social_posts WHERE author_hash = $1`, and the same on `social_comments`
+   and `wsb_banbets.username_hash`), then apply step 2 with
+   `--reason account_deleted`. A by-author mode of `reddit:redact` does not
+   exist yet.
+4. **Confirm** with a read-only query that the ids now read `[deleted]`, and
+   reply to the requester.
+
+The unsalted hash means a pseudonym can be recomputed from a known username:
+it separates display from identity, but it is not anonymization.
