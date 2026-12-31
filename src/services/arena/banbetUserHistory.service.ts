@@ -4,6 +4,7 @@ import { prisma } from "../../lib/prisma.js";
 import { hashAuthor } from "../../repositories/redditContent.repository.js";
 import { toAuthorHandle } from "../../realtime/discussionEvents.js";
 import {
+  analyticsEligibleProvenances,
   provenancesPermitting,
   safeRedditLink,
   usernamesAllowedFor,
@@ -167,7 +168,10 @@ export async function readBanbetUserHistory(params: {
   // confirm that person's record while the board hides it.
   const pseudonym = PSEUDONYM.test(handle) ? handle.toLowerCase() : null;
   const usernameHash = hashAuthor(handle);
-  const shown = provenancesPermitting("metadata_only");
+  // Shown AND counted: the drawer's totals are statistics, so a record whose
+  // provenance is not permitted analytics is neither listed nor counted.
+  const counted = new Set(analyticsEligibleProvenances());
+  const shown = provenancesPermitting("metadata_only").filter((p) => counted.has(p));
   const named = shown.filter((p) => usernamesAllowedFor(p));
   const identity = {
     confirmation: "confirmed",

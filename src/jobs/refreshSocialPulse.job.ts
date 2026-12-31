@@ -6,6 +6,12 @@ import {
 } from "../repositories/socialSnapshots.repository.js";
 import { buildSubredditPulse } from "../services/social/pulseAggregator.service.js";
 import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
+import {
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+  partitionByAnalytics,
+  provenanceStamp,
+} from "../services/social/redditContentPresentation.service.js";
 import type { PulseTimeframe } from "../services/social/socialData.types.js";
 
 /**
@@ -34,6 +40,7 @@ import type { PulseTimeframe } from "../services/social/socialData.types.js";
 const TIMEFRAME_HOURS: Record<string, number> = { "1h": 1, "6h": 6, "24h": 24, "7d": 24 * 7 };
 
 export async function refreshSocialPulse(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   // Keep archived communities out of current snapshots and their score denominators.
   const subreddits = [...ACTIVE_REDDIT_COMMUNITIES];
 
@@ -44,7 +51,11 @@ export async function refreshSocialPulse(): Promise<JobMetadata> {
   );
   const sinceIso = new Date(Date.now() - lookbackHours * 3_600_000).toISOString();
 
-  const items = await readSocialItems({ sinceIso, subreddits, limit: 20_000 });
+  const read = await readSocialItems({ sinceIso, subreddits, limit: 20_000 });
+  // Only records whose provider is permitted analytics are counted; mock items
+  // keep their existing handling (they mark the snapshot as mock).
+  const { eligible, excluded } = partitionByAnalytics(read, (i) => i.provider);
+  const items = read.every((i) => i.provider === "mock") ? read : eligible.filter((i) => i.provider !== "mock");
 
   if (items.length === 0) {
     // An empty window is not an outage now that nothing is fetched: it means
@@ -57,12 +68,13 @@ export async function refreshSocialPulse(): Promise<JobMetadata> {
   }
 
   const snapshotAt = new Date().toISOString();
-  // Provenance comes from the rows themselves now. There is no sweep to have
-  // partially failed, so there is no partial-data warning to raise either — a
-  // community with nothing stored simply contributes nothing.
-  const providerName = items[0]?.provider ?? "mock";
+  // Provenance comes from the rows themselves: EVERY provider counted, so the
+  // API can check each one is permitted before publishing the snapshot.
+  const providerName = provenanceStamp(items.map((i) => i.provider)) ?? "mock";
   const isMock = items.every((i) => i.provider === "mock");
-  const warning = null;
+  const warning = excluded.items > 0
+    ? `${excluded.items} stored item(s) from sources not permitted for statistics (${excluded.provenances.join(", ")}) were not counted.`
+    : null;
 
   const perTimeframe: Record<string, number> = {};
   for (const timeframe of WORKER_PULSE_TIMEFRAMES as readonly PulseTimeframe[]) {
@@ -85,6 +97,7 @@ export async function refreshSocialPulse(): Promise<JobMetadata> {
     snapshotAt,
     // AGGREGATED, not fetched. Zero provider requests, zero cost.
     itemsAggregated: items.length,
+    itemsExcluded: excluded.items,
     subredditsAttempted: subreddits.length,
     pulseRowsPerTimeframe: perTimeframe,
     isMock,

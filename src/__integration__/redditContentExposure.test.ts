@@ -425,14 +425,122 @@ describe("Reddit content exposure across every public GET route", () => {
   });
 });
 
+describe("per-record analytics eligibility over HTTP", () => {
+  // The stored corpus holds this file's mindcase rows (a post, two comments
+  // and a won Banbet, all mentioning ZQXT). Each surface is read twice: with
+  // mindcase permitted analytics (the reference) and without it. Without it,
+  // the mindcase records drop out of the figures, the rest are still served,
+  // and the response says the window is partial.
+  async function read<T>(path: string, providers: string[]): Promise<{ status: number; body: T }> {
+    setAnalyticsCorpusReaderForTests(undefined); // the real query
+    setRedditContentPolicyForTests(testRedditPolicy({ providers }));
+    responseCache.invalidateAll();
+    memoryCache.clear();
+    resetAnalyticsPermissionCache();
+    const res = await fetch(`${origin}${path}`);
+    return { status: res.status, body: (await res.json()) as T };
+  }
+  const BOTH = ["arctic_shift", "mindcase"];
+  const ARCTIC = ["arctic_shift"];
+
+  // The crawl's mindcase rows do not name the ticker in their text (ticker
+  // extraction reads the text): one that does, so a mention is excluded too.
+  before(async () => {
+    await saveSocialItems([
+      item({
+        id: "zqxc9", redditId: "t1_zqxc9", provider: "mindcase", type: "comment", postExternalId: "zqxp1",
+        text: `${TICKER} calls ${S.mindcase} ${FILLER}`, authorHash: "anon_cccccccccccf",
+      }),
+    ]);
+  });
+
+  test("Discussion summary: counts permitted records only, reports the exclusion, computes no growth", async () => {
+    type Summary = {
+      data: {
+        topTickers: { symbol: string; mentions: number }[];
+        hotTickers: unknown[];
+        comparisonAvailable: boolean;
+        coverage: { complete: boolean; excluded: { items: number; provenances: string[] } };
+      };
+    };
+    const all = await read<Summary>("/api/discussion/summary?range=24h", BOTH);
+    const part = await read<Summary>("/api/discussion/summary?range=24h", ARCTIC);
+    assert.equal(all.status, 200);
+    assert.equal(part.status, 200, "an unpermitted provenance no longer withholds the whole summary");
+    assert.deepEqual(all.body.data.coverage, { complete: true, excluded: { items: 0, provenances: [] } });
+    assert.equal(part.body.data.coverage.complete, false);
+    assert.deepEqual(part.body.data.coverage.excluded.provenances, ["mindcase"]);
+    assert.ok(part.body.data.totalDiscussions > 0, "the permitted records are still counted");
+    assert.equal(
+      all.body.data.totalDiscussions - part.body.data.totalDiscussions,
+      part.body.data.coverage.excluded.items,
+      "exactly the excluded (mindcase) records drop out of the totals",
+    );
+    const mentions = (s: Summary) => s.data.topTickers.find((t) => t.symbol === TICKER)?.mentions ?? 0;
+    assert.ok(mentions(part.body) > 0, "the permitted mentions are still ranked");
+    assert.equal(mentions(all.body) - mentions(part.body), 1, "the mindcase mention of the ticker is not counted");
+    assert.equal(part.body.data.comparisonAvailable, false, "no growth across windows of different coverage");
+    assert.deepEqual(part.body.data.hotTickers, []);
+  });
+
+  test("Ticker overview: mentions_over_time from permitted records, social_window.excluded names the rest", async () => {
+    type Overview = {
+      data: {
+        mentions_over_time: { mentions: number }[];
+        social_window: { excluded: { items: number; provenances: string[] } | null };
+        unavailable_sections: string[];
+      };
+    };
+    const path = `/api/tickers/${TICKER}/overview?timeframe=24h`;
+    const all = await read<Overview>(path, BOTH);
+    const part = await read<Overview>(path, ARCTIC);
+    assert.equal(part.status, 200);
+    assert.deepEqual(all.body.data.social_window.excluded, { items: 0, provenances: [] });
+    const excluded = part.body.data.social_window.excluded;
+    assert.deepEqual(excluded, { items: 1, provenances: ["mindcase"] }, "the mindcase mention is reported as not counted");
+    const sum = (o: Overview) => o.data.mentions_over_time.reduce((n, d) => n + Number(d.mentions), 0);
+    assert.ok(sum(part.body) > 0);
+    assert.equal(sum(all.body) - sum(part.body), 1);
+    assert.ok(!part.body.data.unavailable_sections.includes("mentions_over_time"));
+    // Sections read from legacy tables with no per-record provenance are
+    // withheld (and named) while the window is partial, never served unfiltered.
+    assert.ok(part.body.data.unavailable_sections.includes("stance_split"));
+    assert.ok(!all.body.data.unavailable_sections.includes("stance_split"));
+  });
+
+  test("Banbets: an unpermitted Banbet is left out of the counts and the board, the rest is served", async () => {
+    type Overview = { data: { summary: { total: number; won: number; lost: number } } };
+    const all = await read<Overview>("/api/wsb/banbets/overview", BOTH);
+    const part = await read<Overview>("/api/wsb/banbets/overview", ARCTIC);
+    assert.equal(part.status, 200);
+    assert.equal(all.body.data.summary.total - part.body.data.summary.total, 1, "the mindcase Banbet");
+    assert.equal(all.body.data.summary.won - part.body.data.summary.won, 1, "it was a win");
+    assert.equal(all.body.data.summary.lost, part.body.data.summary.lost);
+    const board = await read<unknown>("/api/wsb/banbets/board?limit=100", ARCTIC);
+    assert.equal(board.status, 200, "the board is served from the permitted Banbets");
+  });
+
+  test("legacy surfaces with no per-record provenance stay withheld while any stored record is excluded", async () => {
+    const part = await read<{ error?: { code?: string; detail?: string } }>("/api/signals/realtime", ARCTIC);
+    assert.equal(part.status, 451);
+    assert.match(JSON.stringify(part.body), /reddit_analytics_disabled/);
+    assert.match(JSON.stringify(part.body), /mindcase/);
+    const all = await read<unknown>("/api/signals/realtime", BOTH);
+    assert.notEqual(all.status, 451, "served once every stored provenance is permitted");
+  });
+});
+
 describe("analytics permission against the stored corpus (SQL)", () => {
-  test("is granted only while every stored provenance is permitted", async () => {
+  test("excludes unpermitted provenances record by record; complete only when none is stored", async () => {
     setAnalyticsCorpusReaderForTests(undefined); // the real query
     const policy = testRedditPolicy({ providers: ["arctic_shift"] });
     setRedditContentPolicyForTests(policy);
     resetAnalyticsPermissionCache();
     const withMindcase = await redditAnalyticsPermission();
-    assert.equal(withMindcase.allowed, false, "mindcase rows are stored and mindcase is not permitted");
+    assert.equal(withMindcase.allowed, true, "mindcase rows are excluded, not a reason to withhold every statistic");
+    assert.equal(withMindcase.complete, false, "mindcase rows are stored and mindcase is not permitted");
+    assert.deepEqual(withMindcase.excluded, ["mindcase"]);
+    assert.deepEqual(withMindcase.permitted, ["arctic_shift"]);
     assert.match(withMindcase.reason ?? "", /mindcase/);
     assert.ok(withMindcase.provenances.includes("arctic_shift"));
 
@@ -440,19 +548,29 @@ describe("analytics permission against the stored corpus (SQL)", () => {
     await prisma.$executeRaw`DELETE FROM social_posts WHERE provider = 'mindcase'`;
     resetAnalyticsPermissionCache();
     const stillBanbet = await redditAnalyticsPermission();
-    assert.equal(stillBanbet.allowed, false, "every Banbet counts, whatever its age");
+    assert.equal(stillBanbet.complete, false, "every Banbet counts, whatever its age");
+    assert.deepEqual(stillBanbet.excluded, ["mindcase"]);
 
     await prisma.$executeRaw`DELETE FROM wsb_banbets WHERE provider = 'mindcase'`;
     resetAnalyticsPermissionCache();
     const clean = await redditAnalyticsPermission();
-    assert.deepEqual(clean, { allowed: true, reason: null, provenances: ["arctic_shift"] });
+    assert.deepEqual(clean, {
+      allowed: true, complete: true, reason: null, provenances: ["arctic_shift"], permitted: ["arctic_shift"], excluded: [],
+    });
 
     await prisma.$executeRaw`UPDATE wsb_banbets SET provider = NULL WHERE username_hash = 'anon_bbbbbbbbbbbb'`;
     resetAnalyticsPermissionCache();
     const unlabeled = await redditAnalyticsPermission();
-    assert.equal(unlabeled.allowed, false, "a row without provenance blocks statistics");
+    assert.equal(unlabeled.complete, false, "a row without provenance is never counted as permitted");
+    assert.deepEqual(unlabeled.excluded, ["<none>"]);
     assert.match(unlabeled.reason ?? "", /<none>/);
     await prisma.$executeRaw`UPDATE wsb_banbets SET provider = 'arctic_shift' WHERE username_hash = 'anon_bbbbbbbbbbbb'`;
+
+    const closed = testRedditPolicy({ providers: [] });
+    setRedditContentPolicyForTests(closed);
+    resetAnalyticsPermissionCache();
+    const none = await redditAnalyticsPermission();
+    assert.equal(none.allowed, false, "with no provider permitted there is nothing to compute from");
   });
 });
 

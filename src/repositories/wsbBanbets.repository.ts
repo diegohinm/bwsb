@@ -5,6 +5,7 @@ import { num } from "../lib/numeric.js";
 import { hashAuthor } from "./redditContent.repository.js";
 import { toAuthorHandle } from "../realtime/discussionEvents.js";
 import {
+  analyticsEligibleProvenances,
   provenancesPermitting,
   safeRedditLink,
   usernamesAllowedFor,
@@ -167,8 +168,24 @@ export async function countAwaitingOutcome(now: Date = new Date()): Promise<numb
  */
 const OFFICIAL = { confirmation: "confirmed", isMock: false } as const;
 
-/** The same predicate for the raw-SQL panels. */
-const OFFICIAL_SQL = `confirmation = 'confirmed' AND is_mock = false`;
+/**
+ * Provenances whose Banbets COUNT in a statistic: permitted analytics. A Banbet
+ * whose provenance is not is excluded from every total, rate and ranking here
+ * (record by record), instead of withholding the whole board.
+ */
+function countedProvenances(): string[] {
+  return analyticsEligibleProvenances();
+}
+
+/**
+ * The same predicate for the raw-SQL panels, eligibility included. The names
+ * come from the fixed provenance list and are checked before being inlined;
+ * `IN (NULL)` matches nothing.
+ */
+function officialSql(): string {
+  const names = countedProvenances().filter((p) => /^[a-z_]+$/.test(p)).map((p) => `'${p}'`);
+  return `confirmation = 'confirmed' AND is_mock = false AND provider IN (${names.length ? names.join(", ") : "NULL"})`;
+}
 
 /**
  * A bet whose bettor was never identified — the confirmation's parent comment
@@ -203,11 +220,18 @@ const BANBET_SELECT = {
 type BanbetRow = Prisma.WsbBanbetsGetPayload<{ select: typeof BANBET_SELECT }>;
 
 /**
- * A record LIST shows only Banbets whose provenance is cleared for display
- * (METADATA_ONLY or above): a Banbet is derived from Reddit comments.
+ * Provenances a Banbet list may show: cleared for display (METADATA_ONLY or
+ * above, a Banbet is derived from Reddit comments) AND permitted analytics
+ * (every list here sits on a statistics surface).
  */
+function shownProvenances(): string[] {
+  const counted = new Set(countedProvenances());
+  return provenancesPermitting("metadata_only").filter((p) => counted.has(p));
+}
+
+/** A record LIST: official Banbets whose provenance may be shown and counted. */
 function shown() {
-  return { ...OFFICIAL, provider: { in: provenancesPermitting("metadata_only") } };
+  return { ...OFFICIAL, provider: { in: shownProvenances() } };
 }
 
 /**
@@ -298,7 +322,7 @@ export async function readBanbetsForUser(
   limit: number,
 ): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
-    where: { appUserId, provider: { in: provenancesPermitting("metadata_only") } },
+    where: { appUserId, provider: { in: shownProvenances() } },
     orderBy: { createdAt: "desc" },
     take: limit,
     select: BANBET_SELECT,
@@ -347,7 +371,7 @@ export async function readBanbetLeaderboard(limit: number): Promise<BanbetStandi
             avg(result_pct) FILTER (WHERE result_pct IS NOT NULL) AS avg_result
        FROM wsb_banbets
       WHERE status IN ('won','lost','expired')
-        AND ${OFFICIAL_SQL}
+        AND ${officialSql()}
         AND username_hash <> $1
         -- AND the per-bet unresolved keys. Each is unique by design, so
         -- without this every bet whose bettor was never identified becomes its
@@ -483,7 +507,8 @@ export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
            avg(result_pct) FILTER (WHERE status = 'lost' AND result_pct IS NOT NULL)
                                                                  AS avg_lost
       FROM wsb_banbets
-     WHERE confirmation = 'confirmed' AND is_mock = false`;
+     WHERE confirmation = 'confirmed' AND is_mock = false
+       AND provider = ANY(${countedProvenances()}::text[])`;
 
   const r = rows[0];
   const n = (v: bigint | undefined): number => (v === undefined ? 0 : Number(v));
@@ -536,6 +561,7 @@ export async function readBanbetTopTickers(limit = 5): Promise<BanbetTickerStand
            avg(result_pct) FILTER (WHERE result_pct IS NOT NULL)      AS avg_return
       FROM wsb_banbets
      WHERE confirmation = 'confirmed' AND is_mock = false
+       AND provider = ANY(${countedProvenances()}::text[])
      GROUP BY ticker
      ORDER BY count(*) DESC, ticker ASC
      LIMIT ${limit}`;

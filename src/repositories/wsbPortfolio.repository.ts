@@ -1,5 +1,6 @@
 import { communitySnapshotKey } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
+import { stampPermitsAnalytics } from "../services/social/redditContentPresentation.service.js";
 import { num } from "../lib/numeric.js";
 import type {
   OptionSnapshotRow,
@@ -129,6 +130,15 @@ export async function saveWsbPortfolioSnapshot(
 // ── API reads ────────────────────────────────────────────────────────────────
 
 /**
+ * A real snapshot is published only if every provider it counted is permitted
+ * analytics now; one that is not is treated as not stored (the next worker run
+ * recomputes it from permitted records). Demo snapshots keep their own label.
+ */
+function publishable(row: { provider: string | null; isMock: boolean }): boolean {
+  return row.isMock || stampPermitsAnalytics(row.provider);
+}
+
+/**
  * Provenance of the newest stored run for a timeframe, or null when nothing was
  * stored. Read from the SUMMARY row rather than from the position rows: a
  * filtered page can legitimately be empty, and taking provenance from its first
@@ -142,7 +152,7 @@ async function newestRun(
     orderBy: { snapshotAt: "desc" },
     select: { snapshotAt: true, provider: true, source: true, isMock: true, warning: true },
   });
-  if (!row) return null;
+  if (!row || !publishable(row)) return null;
 
   return {
     snapshotAt: row.snapshotAt,
@@ -163,7 +173,7 @@ export async function readWsbPortfolioSummary(
     where: { timeframe: communitySnapshotKey(timeframe) },
     orderBy: { snapshotAt: "desc" },
   });
-  if (!row) return null;
+  if (!row || !publishable(row)) return null;
 
   return {
     summary: {

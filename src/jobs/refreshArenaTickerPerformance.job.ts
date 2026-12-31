@@ -2,6 +2,11 @@ import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner
 import { prisma } from "../lib/prisma.js";
 import { num } from "../lib/numeric.js";
 import {
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+  partitionByAnalytics,
+} from "../services/social/redditContentPresentation.service.js";
+import {
   ARENA_ALL_SUBREDDITS,
   ARENA_PERIODS,
   ARENA_SCOPES,
@@ -195,7 +200,11 @@ async function buildScope(
   // a shape without turning the sparkline into noise.
   const bucketMs = period === "daily" ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
 
-  const items = await readItems(start.toISOString(), subreddits);
+  // Only records whose provider is permitted analytics are counted.
+  const { eligible: items } = partitionByAnalytics(
+    await readItems(start.toISOString(), subreddits),
+    (i) => i.provider,
+  );
   const bySymbol = aggregate(items, bucketMs);
   if (bySymbol.size === 0) return { rows: 0, symbols: [] };
 
@@ -279,6 +288,7 @@ async function buildScope(
 }
 
 export async function refreshArenaTickerPerformance(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   const now = new Date();
   const snapshotAt = now.toISOString();
   const result: Record<string, unknown> = {};

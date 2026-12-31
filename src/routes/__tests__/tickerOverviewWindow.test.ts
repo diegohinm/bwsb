@@ -34,6 +34,7 @@ function stub(target: object, key: string, fn: unknown) {
 let dailyCalls: Array<unknown> = [];
 let stanceSince: string[] = [];
 let restorePolicy: () => void = () => {};
+let excludedStub = { items: 0, provenances: [] as string[] };
 
 describe("GET /tickers/:ticker/overview — social window", () => {
   let server: Server;
@@ -48,6 +49,7 @@ describe("GET /tickers/:ticker/overview — social window", () => {
       dailyCalls.push(window);
       return [];
     });
+    stub(tickersRepository, "excludedMentions", async () => excludedStub);
     stub(marketRepository, "latestSnapshot", async () => null);
     stub(marketRepository, "shortInterest", async () => null);
     stub(marketRepository, "catalystsForTicker", async () => []);
@@ -100,6 +102,34 @@ describe("GET /tickers/:ticker/overview — social window", () => {
       assert.equal(declared.bucket, "utc_day");
     });
   }
+
+  it("with an unpermitted provenance stored: counts per record, names the exclusion, withholds the legacy sections as partial", async () => {
+    restorePolicy();
+    restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], corpus: ["arctic_shift", "mindcase"] });
+    excludedStub = { items: 46, provenances: ["mindcase"] };
+    dailyCalls = [];
+    stanceSince = [];
+    try {
+      const res = await fetch(`${baseUrl}/tickers/RDDT/overview?timeframe=24h`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        data: {
+          withheld_sections: { reason: string; sections: string[] } | null;
+          unavailable_sections: string[];
+          social_window: { excluded: { items: number; provenances: string[] } | null };
+        };
+      };
+      assert.equal(dailyCalls.length, 1, "mentions_over_time is computed from the permitted records");
+      assert.deepEqual(body.data.social_window.excluded, { items: 46, provenances: ["mindcase"] });
+      assert.equal(stanceSince.length, 0, "a legacy table with no provenance is not queried");
+      assert.equal(body.data.withheld_sections?.reason, "reddit_analytics_partial");
+      assert.ok(body.data.withheld_sections?.sections.includes("stance_split"));
+      assert.ok(!body.data.withheld_sections?.sections.includes("mentions_over_time"));
+      assert.ok(!body.data.unavailable_sections.includes("mentions_over_time"));
+    } finally {
+      excludedStub = { items: 0, provenances: [] };
+    }
+  });
 
   it("withholds every Reddit-derived section, without querying it, when analytics are not permitted", async () => {
     restorePolicy();

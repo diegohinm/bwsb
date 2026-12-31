@@ -1,6 +1,12 @@
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { readSocialItems } from "../repositories/socialSnapshots.repository.js";
 import {
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+  partitionByAnalytics,
+  provenanceStamp,
+} from "../services/social/redditContentPresentation.service.js";
+import {
   readLastQuotes,
   saveWsbPortfolioSnapshot,
 } from "../repositories/wsbPortfolio.repository.js";
@@ -33,6 +39,7 @@ import {
 const MAX_ITEMS = 5_000;
 
 export async function refreshWsbPortfolio(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   // One clock for the whole run: every timeframe classifies DTE against the
   // same instant, so two snapshots taken by one run cannot disagree on a bucket.
   const now = new Date();
@@ -43,7 +50,11 @@ export async function refreshWsbPortfolio(): Promise<JobMetadata> {
 
   for (const timeframe of WSB_TIMEFRAMES as readonly WsbTimeframe[]) {
     const sinceIso = new Date(now.getTime() - WSB_TIMEFRAME_MS[timeframe]).toISOString();
-    const items = await readSocialItems({ sinceIso, limit: MAX_ITEMS });
+    // Positions are extracted only from records whose provider is permitted analytics.
+    const { eligible: items, excluded } = partitionByAnalytics(
+      await readSocialItems({ sinceIso, limit: MAX_ITEMS }),
+      (i) => i.provider,
+    );
 
     if (items.length === 0) {
       perTimeframe[timeframe] = { items: 0, skipped: "no stored social content" };
@@ -68,16 +79,19 @@ export async function refreshWsbPortfolio(): Promise<JobMetadata> {
     const aggregate = buildPortfolio(positions, prices);
     // Provenance is inherited from the content the positions came from — the
     // portfolio is exactly as real as its source material.
-    const provider = items[0]?.provider ?? "mock";
+    // EVERY provider counted, so the API can check each one before publishing.
+    const provider = provenanceStamp(items.map((i) => i.provider)) ?? "mock";
     const isMock = items.every((i) => i.provider === "mock");
 
     const written = await saveWsbPortfolioSnapshot(
       {
         timeframe,
         provider,
-        source: items[0]?.source ?? provider,
+        source: provider,
         isMock,
-        warning: null,
+        warning: excluded.items > 0
+          ? `${excluded.items} stored item(s) from sources not permitted for statistics (${excluded.provenances.join(", ")}) were not counted.`
+          : null,
         summary: aggregate.summary,
         options: aggregate.options,
         stocks: aggregate.stocks,

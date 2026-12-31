@@ -3,6 +3,11 @@ import { Prisma } from "@prisma/client";
 import { ACTIVE_REDDIT_COMMUNITIES } from "../../config/redditCommunities.js";
 import { prisma } from "../../lib/prisma.js";
 import { sharedResult } from "../../lib/sharedResult.js";
+import { getRedditContentPolicy } from "../../config/redditContentPolicy.js";
+import {
+  analyticsEligibleProvenances,
+  type AnalyticsExclusion,
+} from "../social/redditContentPresentation.service.js";
 
 /**
  * REDDIT SOURCE COVERAGE — did ingestion actually deliver content for the
@@ -20,8 +25,9 @@ import { sharedResult } from "../../lib/sharedResult.js";
  * under a LIVE badge.
  *
  * So every window-based dashboard read carries this, judged against the newest
- * REAL stored item (active communities, mock and provider-less rows excluded —
- * the same rows the snapshots count):
+ * ELIGIBLE stored item (active communities; mock rows, provider-less rows and
+ * rows whose provenance is not permitted analytics excluded — the same rows the
+ * snapshots count):
  *
  *   none      nothing stored inside the window at all: the window is not
  *             covered, and a zero there is NOT a confirmed zero
@@ -31,6 +37,11 @@ import { sharedResult } from "../../lib/sharedResult.js";
  *
  * This judges INGESTED DATA ONLY. It does not decide whether Reddit itself was
  * quiet — nothing the API stores can — it says how far our copy reaches.
+ *
+ * Records stored inside the window but NOT counted because their provenance is
+ * not permitted analytics are reported as `excluded`, and make a window that
+ * would otherwise be complete `partial`: a statistic computed without them is
+ * not a statistic over everything that was stored.
  */
 
 export type RedditCoverageStatus = "complete" | "partial" | "none";
@@ -52,6 +63,11 @@ export interface RedditCoverage {
   verifiedThrough?: string | null;
   /** Real items stored INSIDE the window, by kind. Absent when not read. */
   sample?: { posts: number; comments: number } | null;
+  /**
+   * Items stored inside the window and NOT counted: their provenance is not
+   * permitted analytics (or is missing). Absent when not read.
+   */
+  excluded?: AnalyticsExclusion | null;
 }
 
 /**
@@ -105,6 +121,12 @@ export function partialCoverageWarning(coverage: RedditCoverage | null | undefin
   if (coverage.sample) {
     reasons.push(`${coverage.sample.posts} post(s) and ${coverage.sample.comments} comment(s) are stored for the window`);
   }
+  if (coverage.excluded && coverage.excluded.items > 0) {
+    reasons.push(
+      `${coverage.excluded.items} stored item(s) from sources not permitted for statistics ` +
+        `(${coverage.excluded.provenances.join(", ")}) are not counted`,
+    );
+  }
   return reasons.length ? `Partial data: ${reasons.join("; ")}.` : "Partial data.";
 }
 
@@ -119,21 +141,22 @@ async function countWindowSample(window: { start: string; end: string }) {
   const scope = Prisma.join(communities);
   const start = new Date(window.start);
   const end = new Date(window.end);
+  const eligible = analyticsEligibleProvenances();
   const rows = await prisma.$queryRaw<{ posts: number; comments: number }[]>(Prisma.sql`
     SELECT
       (SELECT count(*) FROM social_posts p
         WHERE p.subreddit IN (${scope}) AND p.posted_at > ${start} AND p.posted_at <= ${end}
-          AND p.provider IS NOT NULL AND p.provider <> 'mock')::int AS posts,
+          AND p.provider <> 'mock' AND p.provider = ANY(${eligible}::text[]))::int AS posts,
       (SELECT count(*) FROM social_comments m
         WHERE m.subreddit IN (${scope}) AND m.posted_at > ${start} AND m.posted_at <= ${end}
-          AND m.provider IS NOT NULL AND m.provider <> 'mock')::int AS comments`);
+          AND m.provider <> 'mock' AND m.provider = ANY(${eligible}::text[]))::int AS comments`);
   return { posts: Number(rows[0]?.posts ?? 0), comments: Number(rows[0]?.comments ?? 0) };
 }
 
 const sampleCache = new Map<string, { at: number; value: Promise<{ posts: number; comments: number }> }>();
 
 export function readWindowSample(window: { start: string; end: string }) {
-  const key = `${window.start}|${window.end}`;
+  const key = `${window.start}|${window.end}|${getRedditContentPolicy().version}`;
   const now = Date.now();
   const hit = sampleCache.get(key);
   if (hit && now - hit.at < 30_000) return hit.value;
@@ -180,6 +203,7 @@ export function classifyRedditCoverage(params: {
 async function readNewestRedditItemAt(): Promise<string | null> {
   const communities = [...ACTIVE_REDDIT_COMMUNITIES];
   if (communities.length === 0) return null;
+  const eligible = analyticsEligibleProvenances();
 
   const rows = await prisma.$queryRaw<{ newest: Date | null }[]>(Prisma.sql`
     SELECT max(n.newest) AS newest
@@ -188,12 +212,12 @@ async function readNewestRedditItemAt(): Promise<string | null> {
         SELECT max(x.posted_at) AS newest FROM (
           (SELECT p.posted_at FROM social_posts p
             WHERE p.subreddit = c.sub AND p.posted_at <= now()
-              AND p.provider IS NOT NULL AND p.provider <> 'mock'
+              AND p.provider <> 'mock' AND p.provider = ANY(${eligible}::text[])
             ORDER BY p.posted_at DESC LIMIT 1)
           UNION ALL
           (SELECT m.posted_at FROM social_comments m
             WHERE m.subreddit = c.sub AND m.posted_at <= now()
-              AND m.provider IS NOT NULL AND m.provider <> 'mock'
+              AND m.provider <> 'mock' AND m.provider = ANY(${eligible}::text[])
             ORDER BY m.posted_at DESC LIMIT 1)
         ) x
       ) n`);
@@ -209,13 +233,70 @@ async function readNewestRedditItemAt(): Promise<string | null> {
  */
 export const newestRedditItemAt = sharedResult(readNewestRedditItemAt, 30_000);
 
-/** Coverage of `[windowStart, windowEnd]`, reading the newest item (cached). */
+/**
+ * Items stored inside `(start, end]` for the active communities that are NOT
+ * counted by any statistic: provenance missing, or not permitted analytics.
+ * Mock rows are demo content, never coverage, and are left out as before.
+ */
+async function countWindowExcluded(window: { start: string; end: string }): Promise<AnalyticsExclusion> {
+  const communities = [...ACTIVE_REDDIT_COMMUNITIES];
+  if (communities.length === 0) return { items: 0, provenances: [] };
+  const scope = Prisma.join(communities);
+  const start = new Date(window.start);
+  const end = new Date(window.end);
+  const eligible = analyticsEligibleProvenances();
+  const rows = await prisma.$queryRaw<{ provider: string; n: number }[]>(Prisma.sql`
+    SELECT coalesce(x.provider, '<none>') AS provider, count(*)::int AS n FROM (
+      SELECT p.provider FROM social_posts p
+       WHERE p.subreddit IN (${scope}) AND p.posted_at > ${start} AND p.posted_at <= ${end}
+         AND (p.provider IS NULL OR (p.provider <> 'mock' AND NOT (p.provider = ANY(${eligible}::text[]))))
+      UNION ALL
+      SELECT m.provider FROM social_comments m
+       WHERE m.subreddit IN (${scope}) AND m.posted_at > ${start} AND m.posted_at <= ${end}
+         AND (m.provider IS NULL OR (m.provider <> 'mock' AND NOT (m.provider = ANY(${eligible}::text[]))))
+    ) x GROUP BY 1`);
+  return {
+    items: rows.reduce((sum, r) => sum + Number(r.n), 0),
+    provenances: rows.map((r) => r.provider).sort(),
+  };
+}
+
+const excludedCache = new Map<string, { at: number; value: Promise<AnalyticsExclusion> }>();
+
+/** Cached like readWindowSample: the Dashboard panels share one window. */
+export function readWindowExcluded(window: { start: string; end: string }): Promise<AnalyticsExclusion> {
+  const key = `${window.start}|${window.end}|${getRedditContentPolicy().version}`;
+  const now = Date.now();
+  const hit = excludedCache.get(key);
+  if (hit && now - hit.at < 30_000) return hit.value;
+  const value = countWindowExcluded(window);
+  excludedCache.clear();
+  excludedCache.set(key, { at: now, value });
+  value.catch(() => excludedCache.delete(key));
+  return value;
+}
+
+/** Records not counted make an otherwise complete window partial. Pure — exported for tests. */
+export function withExclusions(coverage: RedditCoverage, excluded: AnalyticsExclusion): RedditCoverage {
+  const out: RedditCoverage = { ...coverage, excluded };
+  if (excluded.items > 0 && out.status === "complete") out.status = "partial";
+  return out;
+}
+
+/**
+ * Coverage of `[windowStart, windowEnd]`: the newest eligible item (cached), and
+ * what was stored in the window but not counted.
+ */
 export async function readRedditCoverage(params: {
   windowStart: string;
   windowEnd: string;
   toleranceSeconds: number;
 }): Promise<RedditCoverage> {
-  return classifyRedditCoverage({ newestItemAt: await newestRedditItemAt(), ...params });
+  const [newestItemAt, excluded] = await Promise.all([
+    newestRedditItemAt(),
+    readWindowExcluded({ start: params.windowStart, end: params.windowEnd }),
+  ]);
+  return withExclusions(classifyRedditCoverage({ newestItemAt, ...params }), excluded);
 }
 
 /** "2026-12-17T18:06:45.000Z" → "2026-12-17 18:06 UTC" — for messages. */

@@ -6,6 +6,7 @@ import {
   BUCKET_MS,
   type BucketSize,
 } from "../../repositories/tickerSocialMetrics.repository.js";
+import { analyticsEligibleProvenances } from "../social/redditContentPresentation.service.js";
 
 /**
  * Reddit mention & sentiment series for ONE ticker.
@@ -146,6 +147,8 @@ export async function getSeries(params: {
   const where = {
     tickers: { hasSome: [ticker] },
     postedAt: { gte: queryStart },
+    // Only records whose provider is permitted analytics are counted.
+    provider: { in: analyticsEligibleProvenances() },
     ...(params.subreddits?.length ? { subreddit: { in: params.subreddits } } : {}),
   };
   const select = { postedAt: true, stance: true, authorHash: true } as const;

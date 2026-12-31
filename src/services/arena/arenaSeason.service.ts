@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../lib/prisma.js";
+import { analyticsEligibleProvenances } from "../social/redditContentPresentation.service.js";
 import {
   ARENA_TIME_ZONE,
   wallClockInZone,
@@ -211,7 +212,9 @@ function banbetCountsSql(start: Date, end: Date): Prisma.Sql {
       )::bigint AS competitors
     FROM wsb_banbets
     WHERE confirmation = 'confirmed'
-      AND is_mock = false`;
+      AND is_mock = false
+      -- Counted only where the provenance is permitted analytics.
+      AND provider = ANY(${analyticsEligibleProvenances()}::text[])`;
 }
 
 /** Runs one counting statement. Injectable so tests need no database. */

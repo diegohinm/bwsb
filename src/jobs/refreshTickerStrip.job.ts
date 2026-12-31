@@ -16,6 +16,12 @@ import {
 } from "../repositories/socialSnapshots.repository.js";
 import { buildTopMentioned, buildSubredditPulse } from "../services/social/pulseAggregator.service.js";
 import {
+  analyticsAllowedFor,
+  analyticsEligibleProvenances,
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+} from "../services/social/redditContentPresentation.service.js";
+import {
   PULSE_TIMEFRAME_MS,
   type PulseTimeframe,
   type SocialPostItem,
@@ -31,7 +37,8 @@ import {
  *
  *   1. read recent social_posts/social_comments for the timeframe window
  *   2. drop anything from the mock social provider — demo content must never
- *      be counted as a mention
+ *      be counted as a mention — and anything whose provider is not permitted
+ *      analytics (content policy): those records are excluded, not counted
  *   3. rank symbols by mention volume (same aggregator the Pulse page uses),
  *      over each item's `tickers` — the display projection of the sanitized
  *      ticker associations written at ingestion
@@ -55,9 +62,14 @@ function sentimentOf(stance: SocialStance) {
   return stance === "bullish" ? "positive" : stance === "bearish" ? "negative" : "neutral";
 }
 
-/** Content from a real Reddit source. The mock provider's items are excluded. */
+/**
+ * Content that may be counted: a real Reddit source (the mock provider's items
+ * are excluded) whose provider is permitted analytics, in an active community.
+ */
 export function realSocialItems(items: SocialPostItem[]): SocialPostItem[] {
-  return items.filter((it) => it.provider !== "mock" && isActiveCommunity(it.subreddit));
+  return items.filter(
+    (it) => it.provider !== "mock" && analyticsAllowedFor(it.provider) && isActiveCommunity(it.subreddit),
+  );
 }
 
 /** Every real provider that contributed content, stable and human-readable. */
@@ -139,25 +151,37 @@ async function rollingRanking(now: number) {
   const { end, complete } = await readCoverage(now);
   const fresh = end > 0 && now - end <= stripStaleAfterSeconds() * 1000;
   const reference = fresh ? end : now;
+  const span = { postedAt: { gt: new Date(reference - 2 * tapeConfig.period), lte: new Date(reference) },
+    subreddit: DEFAULT_ACTIVE_COMMUNITY, tickers: { isEmpty: false } };
+  const eligible = analyticsEligibleProvenances().filter((p) => p !== "mock");
   const query = {
-    where: { postedAt: { gt: new Date(reference - 2 * tapeConfig.period), lte: new Date(reference) },
-      provider: { not: "mock" }, subreddit: DEFAULT_ACTIVE_COMMUNITY, tickers: { isEmpty: false } },
+    where: { ...span, provider: { in: eligible } },
     select: { postedAt: true, tickers: true, confidence: true, stance: true, provider: true },
   };
-  const [posts, comments] = await Promise.all([
+  // Ticker-bearing records in the same two periods that are NOT counted
+  // (provider missing or not permitted analytics; mock is demo, not coverage).
+  const notCounted = { ...span, OR: [{ provider: null }, { provider: { notIn: [...eligible, "mock"] } }] };
+  const [posts, comments, excludedPosts, excludedComments] = await Promise.all([
     prisma.socialPosts.findMany(query), prisma.socialComments.findMany(query),
+    prisma.socialPosts.count({ where: notCounted }), prisma.socialComments.count({ where: notCounted }),
   ]);
   const items = [...posts, ...comments];
-  const { top, previous } = rankWindows(items, reference, fresh && complete);
+  const excludedItems = excludedPosts + excludedComments;
+  // GROWTH NEEDS COMPARABLE COVERAGE. With records excluded from either
+  // period, the two periods no longer describe the same share of what was
+  // stored, so no previous count is published and no growth is computed.
+  const { top, previous } = rankWindows(items, reference, fresh && complete && excludedItems === 0);
   const tape: TapeWindow = { asOf: fresh ? new Date(end).toISOString() : null, previous, empty: !top.length };
   const providers = [...new Set(items.filter(r => +r.postedAt! > reference - tapeConfig.period)
     .map(r => r.provider))].sort().join("+");
-  return { top, tape, providers };
+  return { top, tape, providers, excludedItems };
 }
 
 export async function refreshTickerStrip(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   const snapshotAt = new Date().toISOString();
   const perTimeframe: Record<string, number> = {};
+  /** Items read and not counted: mock, or provider not permitted analytics. */
   const mockItemsExcluded: Record<string, number> = {};
   let totalRows = 0;
   let tape: TapeWindow | undefined;
@@ -166,6 +190,7 @@ export async function refreshTickerStrip(): Promise<JobMetadata> {
     if (timeframe === "24h" && isActiveCommunity(DEFAULT_ACTIVE_COMMUNITY)) {
       const result = await rollingRanking(Date.parse(snapshotAt));
       tape = result.tape;
+      mockItemsExcluded[timeframe] = result.excludedItems;
       const quotes = await readLatestQuotes(result.top.map(t => t.symbol));
       const rows = buildTrendingRows(result, quotes, timeframe);
       perTimeframe[timeframe] = await saveTrendingTickers(rows, snapshotAt);

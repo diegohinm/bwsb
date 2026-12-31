@@ -22,9 +22,13 @@ import {
   presentSocialItem,
   provenancesPermitting,
   provenancesWithAnalytics,
+  partitionByAnalytics,
+  provenanceStamp,
   redditAnalyticsPermission,
+  requireCompleteRedditAnalytics,
   requireRedditAnalytics,
   requireRedditContent,
+  stampPermitsAnalytics,
   resetAnalyticsPermissionCache,
   safeRedditLink,
   searchableSocialItem,
@@ -365,18 +369,33 @@ describe("analytics permission", () => {
     assert.equal(reads, 0);
   });
 
-  it("is off when ANY stored provenance lacks permission, including a missing one", async () => {
+  it("a few stored records from a provider without permission EXCLUDE those records, they do not withhold every statistic", async () => {
     const policy = testRedditPolicy({ providers: ["arctic_shift"] });
     resetAnalyticsPermissionCache();
     const mixed = await redditAnalyticsPermission(async () => ["arctic_shift", "mindcase"], policy);
-    assert.equal(mixed.allowed, false);
-    assert.match(mixed.reason ?? "", /mindcase/);
+    assert.equal(mixed.allowed, true, "statistics are published from the permitted records");
+    assert.equal(mixed.complete, false, "but the corpus is not complete");
+    assert.deepEqual(mixed.permitted, ["arctic_shift"]);
+    assert.deepEqual(mixed.excluded, ["mindcase"]);
+    assert.match(mixed.reason ?? "", /excluded.*mindcase/);
     resetAnalyticsPermissionCache();
     const unlabeled = await redditAnalyticsPermission(async () => ["arctic_shift", null], policy);
-    assert.equal(unlabeled.allowed, false);
-    assert.match(unlabeled.reason ?? "", /<none>/);
+    assert.equal(unlabeled.allowed, true);
+    assert.deepEqual(unlabeled.excluded, ["<none>"], "a missing provenance is never permitted");
     resetAnalyticsPermissionCache();
-    assert.equal((await redditAnalyticsPermission(async () => ["arctic_shift"], policy)).allowed, true);
+    const clean = await redditAnalyticsPermission(async () => ["arctic_shift"], policy);
+    assert.equal(clean.allowed, true);
+    assert.equal(clean.complete, true);
+    assert.deepEqual(clean.excluded, []);
+  });
+
+  it("is off when no provider is permitted analytics, even with analytics globally on", async () => {
+    resetAnalyticsPermissionCache();
+    let reads = 0;
+    const policy = build({ REDDIT_ANALYTICS_ENABLED: "true", REDDIT_CONTENT_DISPLAY_MODE: "preview" });
+    const result = await redditAnalyticsPermission(async () => { reads += 1; return ["arctic_shift"]; }, policy);
+    assert.equal(result.allowed, false);
+    assert.equal(reads, 0, "nothing to count from, so the corpus is not read");
   });
 
   it("caches per policy version, and fails closed without caching when the check fails", async () => {
@@ -397,7 +416,49 @@ describe("analytics permission", () => {
     resetAnalyticsPermissionCache();
     const failing = await redditAnalyticsPermission(async () => { throw new Error("db down"); }, policy);
     assert.equal(failing.allowed, false);
+    assert.equal(failing.complete, false);
     assert.equal((await redditAnalyticsPermission(async () => ["arctic_shift"], policy)).allowed, true, "the failure was not cached");
+  });
+});
+
+describe("per-record analytics eligibility", () => {
+  const policy = testRedditPolicy({ providers: ["arctic_shift"] });
+
+  it("splits records by provenance and reports what it excluded", () => {
+    const items = [
+      { id: 1, provider: "arctic_shift" },
+      { id: 2, provider: "mindcase" },
+      { id: 3, provider: null },
+      { id: 4, provider: "arctic_shift" },
+      { id: 5, provider: "made_up" },
+    ];
+    const { eligible, excluded } = partitionByAnalytics(items, (i) => i.provider, policy);
+    assert.deepEqual(eligible.map((i) => i.id), [1, 4]);
+    assert.equal(excluded.items, 3);
+    assert.deepEqual(excluded.provenances, ["<none>", "made_up", "mindcase"]);
+  });
+
+  it("a merged record is eligible only if EVERY provenance is: never the most permissive", () => {
+    const { eligible } = partitionByAnalytics(
+      [{ sources: ["arctic_shift", "mindcase"] }, { sources: ["arctic_shift"] }],
+      (i) => i.sources,
+      policy,
+    );
+    assert.equal(eligible.length, 1);
+  });
+
+  it("publishes a worker snapshot only if every provenance on its stamp is permitted", () => {
+    assert.equal(stampPermitsAnalytics("arctic_shift", policy), true);
+    assert.equal(stampPermitsAnalytics("arctic_shift+mindcase", policy), false);
+    assert.equal(stampPermitsAnalytics("arctic_shift,mindcase", policy), false, "comma-joined stamps too");
+    assert.equal(stampPermitsAnalytics(null, policy), false);
+    assert.equal(stampPermitsAnalytics("", policy), false);
+    assert.equal(stampPermitsAnalytics("arctic_shift", build({})), false, "nothing is permitted by default");
+  });
+
+  it("stamps the counted provenances sorted, de-duplicated and joined", () => {
+    assert.equal(provenanceStamp(["pullpush", "arctic_shift", "pullpush", null, ""]), "arctic_shift+pullpush");
+    assert.equal(provenanceStamp([]), null);
   });
 });
 
@@ -410,6 +471,7 @@ describe("route guards", () => {
     const app = express();
     app.get("/content", requireRedditContent, (_req, res) => { res.json({ ok: true }); });
     app.get("/analytics", requireRedditAnalytics, (_req, res) => { res.json({ ok: true }); });
+    app.get("/legacy", requireCompleteRedditAnalytics, (_req, res) => { res.json({ ok: true }); });
     server = await new Promise<Server>((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   };
@@ -435,11 +497,24 @@ describe("route guards", () => {
 
   it("passes, stamped with the policy version, when permitted", async () => {
     restore = useTestRedditPolicy();
-    for (const path of ["/content", "/analytics"]) {
+    for (const path of ["/content", "/analytics", "/legacy"]) {
       const res = await fetch(base + path);
       assert.equal(res.status, 200, path);
       assert.match(res.headers.get("x-reddit-content-policy") ?? "", /^[0-9a-f]{12}$/);
     }
+  });
+
+  it("with records excluded from the corpus: per-record surfaces pass, surfaces with no per-record provenance answer 451", async () => {
+    restore();
+    restore = useTestRedditPolicy({ providers: ["arctic_shift"], corpus: ["arctic_shift", "mindcase"] });
+    const perRecord = await fetch(base + "/analytics");
+    assert.equal(perRecord.status, 200);
+    const legacy = await fetch(base + "/legacy");
+    assert.equal(legacy.status, 451);
+    assert.equal(legacy.headers.get("cache-control"), "no-store");
+    const body = (await legacy.json()) as { reason: string; detail?: string };
+    assert.equal(body.reason, "reddit_analytics_disabled");
+    assert.match(body.detail ?? "", /mindcase/);
   });
 });
 

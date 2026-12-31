@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import type { StoredMarketPulse } from "../../../repositories/marketPulse.repository.js";
 import type { StoredTrendingTicker } from "../../../repositories/socialSnapshots.repository.js";
-import { classifyRedditCoverage, type RedditCoverage } from "../redditCoverage.js";
+import {
+  classifyRedditCoverage,
+  partialCoverageWarning,
+  withExclusions,
+  type RedditCoverage,
+} from "../redditCoverage.js";
 import { assembleMarketPulse, FORMULA_VERSION, MIN_CLASSIFIED_MENTIONS } from "../marketPulse.service.js";
 import { assembleTickerStrip, currentRanking, type AssembleInput } from "../tickerStrip.service.js";
 import { assembleTrendingTickers } from "../trendingTickers.service.js";
+import { useTestRedditPolicy } from "../../social/__tests__/redditPolicyFixture.js";
+// These surfaces count only records whose provider is permitted analytics, and
+// the production default permits none: the file runs under an explicit policy
+// that permits the providers its fixtures use. (Mock exclusion is the code's
+// own rule, independent of the policy.)
+let restoreRedditPolicy: () => void = () => {};
+before(() => {
+  restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+});
+after(() => restoreRedditPolicy());
 
 /**
  * Regressions for the 2026-12-20 dashboard audit: Reddit ingestion had stored
@@ -89,6 +104,39 @@ function pulseRow(overrides: Partial<StoredMarketPulse> = {}): StoredMarketPulse
     ...overrides,
   };
 }
+
+describe("records excluded from the statistics", () => {
+  const complete = classifyRedditCoverage({
+    newestItemAt: "2026-11-10T15:59:00.000Z",
+    windowStart: "2026-11-09T16:00:00.000Z",
+    windowEnd: "2026-11-10T16:00:00.000Z",
+    toleranceSeconds: 900,
+  });
+
+  it("make an otherwise complete window partial, and the warning says what was not counted", () => {
+    assert.equal(complete.status, "complete");
+    const partial = withExclusions(complete, { items: 46, provenances: ["mindcase"] });
+    assert.equal(partial.status, "partial", "partial data is never described as complete");
+    assert.deepEqual(partial.excluded, { items: 46, provenances: ["mindcase"] });
+    assert.match(partialCoverageWarning(partial) ?? "", /46 stored item\(s\) from sources not permitted for statistics \(mindcase\) are not counted/);
+  });
+
+  it("leave a window with nothing excluded as it was", () => {
+    const same = withExclusions(complete, { items: 0, provenances: [] });
+    assert.equal(same.status, "complete");
+    assert.equal(partialCoverageWarning(same), null);
+  });
+
+  it("never turn an uncovered window into a partial one", () => {
+    const none = classifyRedditCoverage({
+      newestItemAt: null,
+      windowStart: "2026-11-09T16:00:00.000Z",
+      windowEnd: "2026-11-10T16:00:00.000Z",
+      toleranceSeconds: 900,
+    });
+    assert.equal(withExclusions(none, { items: 3, provenances: ["mindcase"] }).status, "none");
+  });
+});
 
 describe("Market Pulse — a zero over an uncovered window is not a measurement", () => {
   it("names the ingestion gap instead of claiming Reddit was quiet", () => {

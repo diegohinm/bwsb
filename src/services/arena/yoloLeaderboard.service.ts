@@ -3,7 +3,7 @@ import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../lib/prisma.js";
 import { toAuthorHandle } from "../../realtime/discussionEvents.js";
-import { usernamesAllowedFor } from "../social/redditContentPresentation.service.js";
+import { analyticsEligibleProvenances, usernamesAllowedFor } from "../social/redditContentPresentation.service.js";
 import { YOLO_SCORE_CONFIG } from "./yoloScore.config.js";
 import { yoloPeriodBounds, type YoloPeriod } from "./yoloPeriods.js";
 
@@ -244,6 +244,8 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
     WHERE ${windowClause}
       AND b.confirmation = 'confirmed'
       AND b.is_mock = false
+      -- Only Banbets whose provenance is permitted analytics are ranked.
+      AND b.provider = ANY(${analyticsEligibleProvenances()}::text[])
       -- The awaiting_outcome state is deliberately absent: a bet past its
       -- deadline with no verdict from the bot is unresolved, and an unresolved
       -- bet has nothing to contribute to a ranking.
@@ -547,6 +549,7 @@ async function currentStreaks(
             FROM wsb_banbets
            WHERE username_hash IN (${Prisma.join(userKeys)})
              AND confirmation = 'confirmed'
+             AND provider = ANY(${analyticsEligibleProvenances()}::text[])
              AND status IN ('won','lost','expired')
              AND resolved_at IS NOT NULL AND resolved_at < ${before}
            ORDER BY username_hash, resolved_at DESC`);
@@ -630,6 +633,7 @@ export async function readArenaSummary(
       -- directly above a table that correctly excluded them.
      WHERE confirmation = 'confirmed'
        AND is_mock = false
+       AND provider = ANY(${analyticsEligibleProvenances()}::text[])
        AND ${createdClause}`);
 
   const total = Number(row?.total ?? 0);

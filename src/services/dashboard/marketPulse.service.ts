@@ -6,6 +6,7 @@ import {
 import type { PulseTimeframe } from "../social/socialData.types.js";
 import { netSentimentLabel } from "../tickers/tickerMentionSentiment.service.js";
 import { readRedditCoverage, utcMinute, type RedditCoverage } from "./redditCoverage.js";
+import { stampPermitsAnalytics } from "../social/redditContentPresentation.service.js";
 
 /**
  * MARKET PULSE — the Dashboard's 0..100 crowd-direction gauge.
@@ -400,7 +401,13 @@ export async function getDashboardMarketPulse(params: {
   timeframe: PulseTimeframe;
   now?: Date;
 }): Promise<MarketPulseResponse> {
-  const snapshot = await readLatestMarketPulse(params.timeframe);
+  const stored = await readLatestMarketPulse(params.timeframe);
+  // A snapshot is published only if every provenance it counted is permitted
+  // analytics NOW. One that is not (computed before a provider lost its
+  // permission, or by a worker under another policy) is not served: the next
+  // worker run recomputes the window from eligible records only.
+  const withheld = !!stored && stored.provider !== null && !stampPermitsAnalytics(stored.provider);
+  const snapshot = withheld ? null : stored;
   const staleAfterSeconds = pulseStaleAfterSeconds();
   // Judged against the SNAPSHOT's own window: the question is whether the
   // content it counted reached the period it claims to describe.
@@ -411,11 +418,15 @@ export async function getDashboardMarketPulse(params: {
         toleranceSeconds: staleAfterSeconds,
       })
     : null;
-  return assembleMarketPulse({
+  const result = assembleMarketPulse({
     timeframe: params.timeframe,
     snapshot,
     now: params.now ?? new Date(),
     staleAfterSeconds,
     coverage,
   });
+  return withheld ? { ...result, warning: WARN_WITHHELD_SNAPSHOT } : result;
 }
+
+const WARN_WITHHELD_SNAPSHOT =
+  "The latest Market Pulse counted sources that are not permitted for statistics; it is recalculated from permitted sources on the next worker run.";

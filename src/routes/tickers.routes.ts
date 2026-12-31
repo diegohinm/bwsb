@@ -28,6 +28,7 @@ import {
   analyticsAllowedFor,
   presentContent,
   redditAnalyticsPermission,
+  requireCompleteRedditAnalytics,
   requireRedditAnalytics,
   safeRedditLink,
   sendRedditUnavailable,
@@ -205,10 +206,16 @@ tickersRouter.get(
     // The Reddit-derived sections are WITHHELD — not queried at all — unless
     // analytics are permitted; market sections are served either way. Withheld
     // sections are named, so the page says why they are empty.
+    //
+    // A section computed RECORD BY RECORD from stored posts and comments counts
+    // only permitted provenances and is served whenever analytics are on. A
+    // section read from a legacy table with no per-record provenance cannot
+    // exclude anything, so it is served only while the whole stored corpus is
+    // permitted (`permission.complete`).
     const permission = await redditAnalyticsPermission();
     const withheld: string[] = [];
-    const social = <T>(section: string, p: () => Promise<T>, fallback: T): Promise<T> => {
-      if (permission.allowed) return safe(section, p(), fallback);
+    const social = <T>(section: string, p: () => Promise<T>, fallback: T, perRecord = false): Promise<T> => {
+      if (permission.allowed && (perRecord || permission.complete)) return safe(section, p(), fallback);
       withheld.push(section);
       return Promise.resolve(fallback);
     };
@@ -239,11 +246,21 @@ tickersRouter.get(
         "mentions_over_time",
         () => tickersRepository.dailyMetrics(symbol, { since: new Date(socialSince), until: socialUntil }),
         [] as unknown[],
+        true,
       ),
       social("alerts", () => alertsRepository.forTicker(symbol), [] as unknown[]),
       safe("short_interest", marketRepository.shortInterest(symbol), null),
       safe("catalysts", marketRepository.catalystsForTicker(symbol), [] as unknown[]),
     ]);
+    // What the per-record sections did NOT count, so the page can say the
+    // window is partial instead of presenting it as complete.
+    const excluded = permission.allowed
+      ? await safe(
+          "mentions_coverage",
+          tickersRepository.excludedMentions(symbol, { since: new Date(socialSince), until: socialUntil }),
+          null,
+        )
+      : null;
 
     return ok(res, {
       ticker,
@@ -264,15 +281,19 @@ tickersRouter.get(
         since: socialSince,
         until: socialUntil.toISOString(),
         bucket: "utc_day",
+        // Records in the window mentioning the ticker and NOT counted (provider
+        // not permitted analytics). Null when not read.
+        excluded,
       },
       alerts,
       short_interest: shortInterest,
       catalysts,
       // Sections whose query failed and were served empty. [] when all loaded.
       unavailable_sections: [...unavailable, ...withheld],
-      // Sections not served because Reddit analytics are not permitted.
+      // Sections not served: analytics not permitted at all, or (partial)
+      // read from a legacy table that cannot exclude the records not permitted.
       withheld_sections: withheld.length > 0
-        ? { reason: "reddit_analytics_disabled", sections: withheld }
+        ? { reason: permission.allowed ? "reddit_analytics_partial" : "reddit_analytics_disabled", sections: withheld }
         : null,
       disclaimer: "Signals are informational only, not investment advice.",
     });
@@ -375,7 +396,8 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/bets — structured bets for a ticker. */
 tickersRouter.get(
   "/tickers/:ticker/bets",
-  requireRedditAnalytics,
+  // Legacy tables with no per-record provenance: all-or-nothing.
+  requireCompleteRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await betsRepository.forTicker(req.params.ticker.toUpperCase())),
   ),
@@ -384,7 +406,8 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/positioning — latest positioning index. */
 tickersRouter.get(
   "/tickers/:ticker/positioning",
-  requireRedditAnalytics,
+  // Legacy tables with no per-record provenance: all-or-nothing.
+  requireCompleteRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await metricsRepository.positioningForTicker(req.params.ticker.toUpperCase())),
   ),
@@ -393,7 +416,8 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/alerts — alerts for a ticker. */
 tickersRouter.get(
   "/tickers/:ticker/alerts",
-  requireRedditAnalytics,
+  // Legacy tables with no per-record provenance: all-or-nothing.
+  requireCompleteRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await alertsRepository.forTicker(req.params.ticker.toUpperCase())),
   ),
@@ -402,7 +426,8 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/narratives — narrative events + transitions. */
 tickersRouter.get(
   "/tickers/:ticker/narratives",
-  requireRedditAnalytics,
+  // Legacy tables with no per-record provenance: all-or-nothing.
+  requireCompleteRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await metricsRepository.narrativesForTicker(req.params.ticker.toUpperCase())),
   ),

@@ -1405,7 +1405,8 @@ model MarketPulseSnapshots {
   subreddits            String[]  @default([])
   /// Real social provider(s) behind the counts. Null when there were none.
   provider              String?
-  /// Mock-provider or provider-less items seen in the window and NOT counted.
+  /// Items seen in the window and NOT counted: mock, provider-less, or whose
+  /// provider is not permitted analytics (content policy).
   excludedItemCount     Int       @default(0) @map("excluded_item_count")
   minClassifiedMentions Int       @map("min_classified_mentions")
   formulaVersion        String    @map("formula_version")

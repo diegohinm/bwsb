@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import type { StoredQuote } from "../../../repositories/marketSnapshots.repository.js";
 import type { StoredTrendingTicker } from "../../../repositories/socialSnapshots.repository.js";
@@ -10,6 +10,16 @@ import {
   competitionRanks,
   displayCompanyName,
 } from "../trendingTickers.service.js";
+import { useTestRedditPolicy } from "../../social/__tests__/redditPolicyFixture.js";
+// These surfaces count only records whose provider is permitted analytics, and
+// the production default permits none: the file runs under an explicit policy
+// that permits the providers its fixtures use. (Mock exclusion is the code's
+// own rule, independent of the policy.)
+let restoreRedditPolicy: () => void = () => {};
+before(() => {
+  restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+});
+after(() => restoreRedditPolicy());
 
 /**
  * The Dashboard Trending Tickers read contract.

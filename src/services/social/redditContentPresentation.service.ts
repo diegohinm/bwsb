@@ -348,7 +348,23 @@ export const requireRedditContent: RequestHandler = (_req, res, next) => {
   next();
 };
 
-export type AnalyticsPermission = { allowed: boolean; reason: string | null; provenances: string[] };
+export type AnalyticsPermission = {
+  /** Statistics may be published: analytics are on and at least one provenance is permitted. */
+  allowed: boolean;
+  /**
+   * EVERY provenance present in the stored corpus is permitted, so nothing is
+   * excluded anywhere. Only the strict guard (`requireCompleteRedditAnalytics`)
+   * needs this; record-level surfaces exclude and report instead.
+   */
+  complete: boolean;
+  reason: string | null;
+  /** Provenances present in the stored corpus (inside the raw-retention window, and every Banbet). */
+  provenances: string[];
+  /** Provenances whose records statistics are computed from. */
+  permitted: string[];
+  /** Stored provenances whose records are excluded from every statistic. */
+  excluded: string[];
+};
 
 type CorpusReader = (sinceDays: number) => Promise<(string | null)[]>;
 
@@ -356,22 +372,31 @@ let corpusCache: { at: number; version: string; value: AnalyticsPermission } | n
 const CORPUS_TTL_MS = 60_000;
 
 /**
- * May derived Reddit statistics be published right now?
+ * May derived Reddit statistics be published right now, and from which records?
  *
- * Statistics are computed from every stored row, so they may only be shown if
- * EVERY provenance present in the analyzed corpus is permitted analytics: the
- * check is on the data actually stored (inside the raw-retention window, and
- * every Banbet), not on the configured chain. A row with no provenance blocks
- * them. Cached for a minute per policy version — one tiny DISTINCT query.
+ * ELIGIBILITY IS PER RECORD. A statistic is computed only from records whose
+ * provenance is permitted analytics; the rest are excluded and the exclusion is
+ * reported as incomplete coverage. So a handful of rows from a provider that is
+ * not permitted no longer withholds every statistic: it is simply not counted.
+ * Publication needs analytics on and at least one permitted provenance.
+ *
+ * `complete` says whether the stored corpus (inside the raw-retention window,
+ * and every Banbet) holds ONLY permitted provenances. It matters to surfaces
+ * whose stored statistics carry no per-record provenance and so cannot exclude
+ * anything (see requireCompleteRedditAnalytics). A row with no provenance is
+ * never permitted. Cached for a minute per policy version — one small DISTINCT
+ * query — and fails closed, uncached, when the corpus cannot be read.
  */
 export async function redditAnalyticsPermission(
   readCorpus: CorpusReader = corpusReader,
   policy: RedditContentPolicy = getRedditContentPolicy(),
   now: () => number = Date.now,
 ): Promise<AnalyticsPermission> {
-  if (!policy.analyticsEnabled) {
-    return { allowed: false, reason: "REDDIT_ANALYTICS_ENABLED=false", provenances: [] };
-  }
+  const closed = (reason: string): AnalyticsPermission =>
+    ({ allowed: false, complete: false, reason, provenances: [], permitted: [], excluded: [] });
+  if (!policy.analyticsEnabled) return closed("REDDIT_ANALYTICS_ENABLED=false");
+  const permitted = provenancesWithAnalytics(policy);
+  if (permitted.length === 0) return closed("no provider is permitted analytics (<PROVIDER>_ANALYTICS_ENABLED)");
   if (corpusCache && corpusCache.version === policy.version && now() - corpusCache.at < CORPUS_TTL_MS) {
     return corpusCache.value;
   }
@@ -380,15 +405,20 @@ export async function redditAnalyticsPermission(
     stored = await readCorpus(policy.retentionDays);
   } catch {
     // Fail closed, and do not cache: the next request checks again.
-    return { allowed: false, reason: "analytics permission could not be verified", provenances: [] };
+    return closed("analytics permission could not be verified");
   }
   const labels = [...new Set(stored.map((p) => p ?? "<none>"))].sort();
-  const blocked = policy.enforcement
-    ? labels.filter((p) => !isContentProvenance(p) || !policy.providers[p].analytics)
+  const excluded = policy.enforcement
+    ? labels.filter((p) => !isContentProvenance(p) || !analyticsAllowedFor(p, policy))
     : [];
-  const value: AnalyticsPermission = blocked.length === 0
-    ? { allowed: true, reason: null, provenances: labels }
-    : { allowed: false, reason: `analytics not permitted for: ${blocked.join(", ")}`, provenances: labels };
+  const value: AnalyticsPermission = {
+    allowed: true,
+    complete: excluded.length === 0,
+    reason: excluded.length === 0 ? null : `records excluded from statistics (analytics not permitted): ${excluded.join(", ")}`,
+    provenances: labels,
+    permitted,
+    excluded,
+  };
   corpusCache = { at: now(), version: policy.version, value };
   return value;
 }
@@ -420,19 +450,115 @@ async function readStoredProvenances(sinceDays: number): Promise<(string | null)
   return rows.map((r) => r.provider);
 }
 
-/** Guard for routes that publish statistics derived from Reddit content. */
-export const requireRedditAnalytics: RequestHandler = (_req, res, next) => {
-  redditAnalyticsPermission()
-    .then((permission) => {
-      if (!permission.allowed) {
-        sendRedditUnavailable(res, "reddit_analytics_disabled", permission.reason ?? undefined);
-        return;
-      }
-      res.setHeader("X-Reddit-Content-Policy", getRedditContentPolicy().version);
-      next();
-    })
-    .catch(next);
-};
+function analyticsGuard(requireComplete: boolean): RequestHandler {
+  return (_req, res, next) => {
+    redditAnalyticsPermission()
+      .then((permission) => {
+        if (!permission.allowed) {
+          sendRedditUnavailable(res, "reddit_analytics_disabled", permission.reason ?? undefined);
+          return;
+        }
+        if (requireComplete && !permission.complete) {
+          sendRedditUnavailable(res, "reddit_analytics_disabled", permission.reason ?? undefined);
+          return;
+        }
+        res.setHeader("X-Reddit-Content-Policy", getRedditContentPolicy().version);
+        next();
+      })
+      .catch(next);
+  };
+}
+
+/**
+ * Guard for routes that publish statistics derived from Reddit content and
+ * compute them from PERMITTED RECORDS ONLY (record-level provenance filters,
+ * or worker snapshots stamped with the provenances they counted).
+ */
+export const requireRedditAnalytics: RequestHandler = analyticsGuard(false);
+
+/**
+ * Guard for routes whose stored statistics carry NO per-record provenance (the
+ * legacy signal, trend, screener, alert and bet-extraction tables), so nothing
+ * can be excluded from them: published only while the whole stored corpus is
+ * permitted. Fails closed exactly as the per-record guard does.
+ */
+export const requireCompleteRedditAnalytics: RequestHandler = analyticsGuard(true);
+
+// ── Analytics eligibility, per record ───────────────────────────────────────
+
+/** Stored provenances that may feed a statistic, for SQL filters. Never null: empty matches nothing. */
+export function analyticsEligibleProvenances(policy: RedditContentPolicy = getRedditContentPolicy()): string[] {
+  return provenancesWithAnalytics(policy);
+}
+
+/**
+ * Is a worker-computed statistic, stamped with the provenances it counted
+ * ("arctic_shift", "arctic_shift+pullpush", or comma-joined), publishable now?
+ * Every provenance on the stamp must be permitted, so a snapshot computed
+ * before a provider lost its permission (or by a worker with a different
+ * policy) is not served. No stamp, no publication.
+ */
+export function stampPermitsAnalytics(
+  stamp: string | null | undefined,
+  policy: RedditContentPolicy = getRedditContentPolicy(),
+): boolean {
+  if (!stamp) return false;
+  const list = stamp.split(/[+,]/).map((p) => p.trim()).filter(Boolean);
+  return list.length > 0 && analyticsAllowedFor(list, policy);
+}
+
+/** The stamp for a set of counted provenances: sorted, de-duplicated, "+"-joined; null when none. */
+export function provenanceStamp(provenances: Iterable<string | null | undefined>): string | null {
+  const list = [...new Set([...provenances].filter((p): p is string => typeof p === "string" && p.trim() !== ""))].sort();
+  return list.length > 0 ? list.join("+") : null;
+}
+
+/** Records excluded from a statistic, for its coverage note. */
+export type AnalyticsExclusion = { items: number; provenances: string[] };
+
+/**
+ * Split records by whether their provenance may feed a statistic. Pure. The
+ * worker uses it before aggregating; `excluded` is what the snapshot reports.
+ */
+export function partitionByAnalytics<T>(
+  items: readonly T[],
+  provenanceOf: (item: T) => ProvenanceInput,
+  policy: RedditContentPolicy = getRedditContentPolicy(),
+): { eligible: T[]; excluded: AnalyticsExclusion } {
+  const eligible: T[] = [];
+  const excludedProvenances = new Set<string>();
+  let excludedItems = 0;
+  for (const item of items) {
+    const p = provenanceOf(item);
+    if (analyticsAllowedFor(p, policy)) {
+      eligible.push(item);
+      continue;
+    }
+    excludedItems += 1;
+    const labels = provenances(p);
+    if (labels.length === 0) excludedProvenances.add("<none>");
+    for (const label of labels) if (!analyticsAllowedFor(label, policy)) excludedProvenances.add(label);
+  }
+  return { eligible, excluded: { items: excludedItems, provenances: [...excludedProvenances].sort() } };
+}
+
+/**
+ * May this process COMPUTE Reddit-derived statistics? Processing and publication
+ * are authorized separately: the worker's own policy authorizes processing, the
+ * API's authorizes publication, and the API never publishes a snapshot whose
+ * stamp it does not permit (stampPermitsAnalytics).
+ */
+export function analyticsProcessingEnabled(policy: RedditContentPolicy = getRedditContentPolicy()): boolean {
+  return policy.analyticsEnabled && provenancesWithAnalytics(policy).length > 0;
+}
+
+/** The run metadata a statistics job records when its policy does not authorize processing. */
+export function analyticsProcessingSkipped(): { status: "success_without_change"; reason: string } {
+  return {
+    status: "success_without_change",
+    reason: "Reddit analytics processing is not enabled in this process's content policy; previous snapshots kept.",
+  };
+}
 
 // ── Social items (Pulse, ticker social feed) ─────────────────────────────────
 

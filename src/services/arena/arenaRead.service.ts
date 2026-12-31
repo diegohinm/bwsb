@@ -1,4 +1,5 @@
 import { prisma } from "../../lib/prisma.js";
+import { stampPermitsAnalytics } from "../social/redditContentPresentation.service.js";
 import { num } from "../../lib/numeric.js";
 import {
   PUBLIC_DELAY_MINUTES,
@@ -88,11 +89,15 @@ export async function readTickerRanking(
 
   if (!newest._max.snapshotAt) return { rows: [], meta: emptyMeta };
 
-  const rows = await prisma.arenaTickerPerformanceSnapshots.findMany({
+  const stored = await prisma.arenaTickerPerformanceSnapshots.findMany({
     where: { scope, period, snapshotAt: newest._max.snapshotAt },
     orderBy: { rank: "asc" },
     take: limit,
   });
+  // A ranking counted from a provider not permitted analytics now is not served:
+  // the next worker run recomputes it from permitted records only.
+  const rows = stored.filter((r) => stampPermitsAnalytics(r.providerSocial));
+  if (rows.length === 0) return { rows: [], meta: emptyMeta };
 
   // One lookup for the company names rather than a join per row.
   const catalog = await prisma.tickers.findMany({

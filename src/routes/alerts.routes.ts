@@ -7,7 +7,7 @@ import { requireAuth } from "../middleware/requireAuth.js";
 import { alertsRepository } from "../repositories/alerts.repository.js";
 import { generateAndPersistAlerts } from "../services/alerts/alertEngine.service.js";
 import { DEMO_USER_ID } from "../types/domain.js";
-import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
+import { requireCompleteRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const alertsRouter = Router();
 
@@ -18,7 +18,7 @@ const generateLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, key: "ale
 /** GET /api/alerts — evidence-based alerts, most recent first. */
 alertsRouter.get(
   "/alerts",
-  requireRedditAnalytics,
+  requireCompleteRedditAnalytics,
   asyncHandler(async (_req, res) => ok(res, await alertsRepository.list())),
 );
 

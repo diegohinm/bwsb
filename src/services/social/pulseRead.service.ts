@@ -8,9 +8,11 @@ import { mockSocialDataProvider } from "./socialDataProvider.factory.js";
 import { assemblePulseResponse, assembleTickerFeed } from "./socialData.assemble.js";
 import { getRedditContentPolicy } from "../../config/redditContentPolicy.js";
 import {
+  partitionByAnalytics,
   presentPulseResponse,
   presentTickerFeedResponse,
   searchableSocialItem,
+  type AnalyticsExclusion,
 } from "./redditContentPresentation.service.js";
 import { newestRedditItemAt, utcMinute } from "../dashboard/redditCoverage.js";
 import {
@@ -92,7 +94,7 @@ export async function getStoredSubredditPulse(params: {
   const cached = memoryCache.get<PublicSubredditPulseResponse>(key);
   if (cached) return cached;
 
-  const [items, meta] = await Promise.all([
+  const [stored, meta] = await Promise.all([
     readSocialItems({
       sinceIso: windowStart(params.timeframe),
       limit: MAX_ITEMS,
@@ -100,6 +102,10 @@ export async function getStoredSubredditPulse(params: {
     }),
     readLatestPulseMeta(params.timeframe),
   ]);
+  // Statistics are computed from records whose provider is permitted analytics
+  // only. Whether anything is stored at all is still judged on every record, so
+  // excluding records never turns a real window into demo data.
+  const { eligible: items, excluded } = partitionByAnalytics(stored, (i) => i.provider);
 
   let response: SubredditPulseResponse;
   // Nothing stored at all → demo data, as before. Once the worker HAS published
@@ -108,7 +114,7 @@ export async function getStoredSubredditPulse(params: {
   // see pulseAggregator#overallPulse), never swapped for demo data. That used to
   // hold only for a community SUBSET; with every tracked community selected an
   // empty window still fell back to demo numbers.
-  if (items.length === 0 && !meta) {
+  if (stored.length === 0 && !meta) {
     response = await mockSocialDataProvider.getSubredditPulse({
       timeframe: params.timeframe,
       ...(params.q ? { q: params.q } : {}),
@@ -136,6 +142,7 @@ export async function getStoredSubredditPulse(params: {
     if (items.length === 0 && !params.q) {
       response.warning = await emptyWindowWarning(params.timeframe);
     }
+    response.warning = withExclusionNote(response.warning, excluded);
   }
 
   response.availableSubreddits = [...ACTIVE_REDDIT_COMMUNITIES];
@@ -166,7 +173,7 @@ export async function getStoredTickerSocialFeed(params: {
       ? params.subreddit.replace(/^r\//i, "")
       : undefined;
 
-  const [items, meta] = await Promise.all([
+  const [stored, meta] = await Promise.all([
     readSocialItems({
       sinceIso: windowStart(params.timeframe),
       limit: MAX_ITEMS,
@@ -175,9 +182,11 @@ export async function getStoredTickerSocialFeed(params: {
     }),
     readLatestPulseMeta(params.timeframe),
   ]);
+  // The ticker match is itself derived: only records permitted analytics count.
+  const { eligible: items, excluded } = partitionByAnalytics(stored, (i) => i.provider);
 
   let response: TickerSocialFeedResponse;
-  if (items.length === 0 && !meta) {
+  if (stored.length === 0 && !meta) {
     response = await mockSocialDataProvider.getTickerSocialFeed({ ...params, subreddit: subreddit ?? (ACTIVE_REDDIT_COMMUNITIES.length === 1 ? ACTIVE_REDDIT_COMMUNITIES[0] : "all") });
     response.warning = WARN_NO_DATA;
   } else {
@@ -188,9 +197,19 @@ export async function getStoredTickerSocialFeed(params: {
       updatedAt: meta?.snapshotAt ?? new Date().toISOString(),
       ...(meta?.warning ? { warning: meta.warning } : {}),
     });
+    response.warning = withExclusionNote(response.warning, excluded);
   }
 
   const shown = presentTickerFeedResponse(response, items);
   memoryCache.set(key, shown, READ_CACHE_SECONDS);
   return shown;
+}
+
+/** Append the "not counted" note to a response warning. Unchanged when nothing was excluded. */
+function withExclusionNote(warning: string | null | undefined, excluded: AnalyticsExclusion): string | undefined {
+  if (excluded.items === 0) return warning ?? undefined;
+  const note =
+    `Partial data: ${excluded.items} stored item(s) from sources not permitted for statistics ` +
+    `(${excluded.provenances.join(", ")}) are not counted.`;
+  return warning ? `${warning} ${note}` : note;
 }

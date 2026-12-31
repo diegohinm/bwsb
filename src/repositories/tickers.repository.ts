@@ -3,6 +3,11 @@ import { ACTIVE_REDDIT_COMMUNITIES, communitySnapshotKey } from "../config/reddi
 import { prisma } from "../lib/prisma.js";
 import { toDbRow, toDbRows } from "../lib/rows.js";
 import type { Ticker } from "../types/domain.js";
+import {
+  analyticsEligibleProvenances,
+  stampPermitsAnalytics,
+  type AnalyticsExclusion,
+} from "../services/social/redditContentPresentation.service.js";
 
 /** Columns the ticker endpoints expose. */
 const TICKER_COLUMNS = {
@@ -111,9 +116,14 @@ export const tickersRepository = {
 
     const trending = await prisma.trendingTickerSnapshots.findMany({
       where: { timeframe: communitySnapshotKey(timeframe), snapshotAt },
-      select: { symbol: true, mentionCount: true },
+      select: { symbol: true, mentionCount: true, providerSocial: true },
     });
-    const mentions = new Map(trending.map((r) => [r.symbol.toUpperCase(), r.mentionCount ?? 0]));
+    // Only rows counted from providers permitted analytics now (stampPermitsAnalytics).
+    const mentions = new Map(
+      trending
+        .filter((r) => stampPermitsAnalytics(r.providerSocial))
+        .map((r) => [r.symbol.toUpperCase(), r.mentionCount ?? 0]),
+    );
 
     const rows = catalog
       .map((t) => ({ ...t, mention_count: mentions.get(t.ticker.toUpperCase()) ?? null }))
@@ -225,17 +235,21 @@ export const tickersRepository = {
     }
 
     // Legacy daily rollups have no community attribution. Count active items
-    // directly so a mixed historical day cannot enter the General chart.
+    // directly so a mixed historical day cannot enter the General chart. Only
+    // records whose provider is permitted analytics are counted.
     const scope = Prisma.join([...ACTIVE_REDDIT_COMMUNITIES]);
+    const eligible = analyticsEligibleProvenances();
     return prisma.$queryRaw(Prisma.sql`
       WITH items AS (
         SELECT posted_at, author_hash, stance, tickers FROM social_posts
         WHERE posted_at >= ${since} AND posted_at <= ${until}
           AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+          AND provider = ANY(${eligible}::text[])
         UNION ALL
         SELECT posted_at, author_hash, stance, tickers FROM social_comments
         WHERE posted_at >= ${since} AND posted_at <= ${until}
           AND subreddit IN (${scope}) AND cardinality(tickers) > 0
+          AND provider = ANY(${eligible}::text[])
       ), daily AS (
         SELECT (posted_at AT TIME ZONE 'UTC')::date AS day,
                count(*) FILTER (WHERE matched)::int AS mentions,
@@ -252,6 +266,31 @@ export const tickersRepository = {
              mentions::float / total AS mention_share
       FROM daily WHERE mentions > 0 ORDER BY day
     `);
+  },
+
+  /**
+   * Records mentioning `ticker` inside the window that are NOT counted by
+   * dailyMetrics: provider missing or not permitted analytics.
+   */
+  async excludedMentions(ticker: string, window: { since: Date; until: Date }): Promise<AnalyticsExclusion> {
+    const scope = Prisma.join([...ACTIVE_REDDIT_COMMUNITIES]);
+    const eligible = analyticsEligibleProvenances();
+    const rows = await prisma.$queryRaw<{ provider: string; n: bigint }[]>(Prisma.sql`
+      SELECT coalesce(provider, '<none>') AS provider, count(*)::bigint AS n FROM (
+        SELECT provider FROM social_posts
+         WHERE posted_at >= ${window.since} AND posted_at <= ${window.until}
+           AND subreddit IN (${scope}) AND ${ticker} = ANY(tickers)
+           AND (provider IS NULL OR NOT (provider = ANY(${eligible}::text[])))
+        UNION ALL
+        SELECT provider FROM social_comments
+         WHERE posted_at >= ${window.since} AND posted_at <= ${window.until}
+           AND subreddit IN (${scope}) AND ${ticker} = ANY(tickers)
+           AND (provider IS NULL OR NOT (provider = ANY(${eligible}::text[])))
+      ) x GROUP BY 1`);
+    return {
+      items: rows.reduce((sum, r) => sum + Number(r.n), 0),
+      provenances: rows.map((r) => r.provider).sort(),
+    };
   },
 
   async narratives(ticker: string) {

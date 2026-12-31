@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import type { StoredQuote } from "../../repositories/marketSnapshots.repository.js";
 import type { SocialPostItem } from "../../services/social/socialData.types.js";
 import { buildTrendingRows, rankTrending, realSocialItems } from "../refreshTickerStrip.job.js";
+import { useTestRedditPolicy } from "../../services/social/__tests__/redditPolicyFixture.js";
+// These surfaces count only records whose provider is permitted analytics, and
+// the production default permits none: the file runs under an explicit policy
+// that permits the providers its fixtures use. (Mock exclusion is the code's
+// own rule, independent of the policy.)
+let restoreRedditPolicy: () => void = () => {};
+before(() => {
+  restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+});
+after(() => restoreRedditPolicy());
 
 /**
  * The worker half of the ticker strip: what gets counted as a mention and what
@@ -60,6 +70,25 @@ describe("refreshTickerStrip — counting", () => {
     ], "24h");
     assert.deepEqual(ranking.top.map((row) => row.symbol), ["NVDA"]);
     assert.equal(ranking.real.length, 1);
+  });
+
+  it("counts only providers permitted analytics, and stamps only what it counted", () => {
+    const undo = useTestRedditPolicy({ providers: ["arctic_shift"] });
+    try {
+      const items = [
+        item({ id: "a", provider: "arctic_shift", tickers: ["NVDA"] }),
+        item({ id: "m1", provider: "mindcase", tickers: ["GME"] }),
+        item({ id: "m2", provider: "mindcase", tickers: ["GME"] }),
+      ];
+      assert.deepEqual(realSocialItems(items).map((i) => i.id), ["a"]);
+      const ranking = rankTrending(items, "24h");
+      assert.deepEqual(ranking.top.map((t) => t.symbol), ["NVDA"], "GME is not ranked from excluded records");
+      const rows = buildTrendingRows(ranking, [], "24h");
+      assert.deepEqual([...new Set(rows.map((r) => r.providerSocial))], ["arctic_shift"]);
+    } finally {
+      undo();
+      restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+    }
   });
 
   it("never counts mock-provider content as a mention", () => {

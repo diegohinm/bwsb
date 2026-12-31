@@ -5,6 +5,7 @@ import {
   SOCIAL_TIMEFRAME_MS,
   type SocialTimeframe,
 } from "./calendarVocabulary.js";
+import { analyticsEligibleProvenances } from "../social/redditContentPresentation.service.js";
 
 /**
  * WHICH TICKERS THE PUBLIC CALENDAR IS ABOUT.
@@ -92,6 +93,8 @@ export async function rankTrendingTickers(options: {
   const where = {
     postedAt: { gte: windowStart },
     subreddit: { in: [...subreddits] },
+    // Only records whose provider is permitted analytics are counted.
+    provider: { in: analyticsEligibleProvenances() },
   };
   const select = { subreddit: true, stance: true, tickers: true } as const;
 

@@ -16,6 +16,13 @@ import {
   PULSE_TIMEFRAME_MS,
   type PulseTimeframe,
 } from "../services/social/socialData.types.js";
+import {
+  analyticsAllowedFor,
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+} from "../services/social/redditContentPresentation.service.js";
+import type { RedditContentPolicy } from "../config/redditContentPolicy.js";
+import { getRedditContentPolicy } from "../config/redditContentPolicy.js";
 
 /**
  * WORKER JOB — Market Pulse.
@@ -26,8 +33,10 @@ import {
  *   1. count stored ticker mentions (item × distinct ticker) posted inside the
  *      window, grouped by provider / kind / persisted stance — one SQL aggregate
  *      over social_posts + social_comments, every row, no sampling cap
- *   2. drop groups from the mock provider or with no recorded provider: demo
- *      content must never move the gauge
+ *   2. drop groups from the mock provider, with no recorded provider, or whose
+ *      provider is not permitted analytics: demo content must never move the
+ *      gauge, and neither may content nobody authorized statistics for. They
+ *      are counted as excluded, so the API can say the window is partial
  *   3. apply the formula (services/dashboard/marketPulse.service.ts)
  *   4. append the result, WITH every input count, to market_pulse_snapshots
  *
@@ -55,13 +64,16 @@ export interface MentionTally {
   subreddits: string[];
   /** Real providers, sorted and joined with "+". Null when none contributed. */
   provider: string | null;
-  /** Ticker-bearing items from the mock provider or with no provider. */
+  /** Ticker-bearing items NOT counted: mock, provider-less, or not permitted analytics. */
   excludedItems: number;
   latestMentionAt: string | null;
 }
 
 /** Fold the SQL groups into one tally over REAL content. Pure — exported for tests. */
-export function tallyMentionGroups(groups: MentionGroup[]): MentionTally {
+export function tallyMentionGroups(
+  groups: MentionGroup[],
+  policy: RedditContentPolicy = getRedditContentPolicy(),
+): MentionTally {
   const stance: StanceCounts = { bullish: 0, neutral: 0, bearish: 0, unclassified: 0 };
   const tickers = new Set<string>();
   const subreddits = new Set<string>();
@@ -74,7 +86,7 @@ export function tallyMentionGroups(groups: MentionGroup[]): MentionTally {
   let latest: number | null = null;
 
   for (const g of groups) {
-    if (!isRealProvider(g.provider)) {
+    if (!isRealProvider(g.provider) || !analyticsAllowedFor(g.provider, policy)) {
       excludedItems += g.items;
       continue;
     }
@@ -148,6 +160,7 @@ export function buildMarketPulseSnapshot(params: {
 }
 
 export async function refreshMarketPulse(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   const now = new Date();
   const snapshotAt = now.toISOString();
   const perTimeframe: Record<string, { score: number | null; classified: number }> = {};

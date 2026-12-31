@@ -3,12 +3,14 @@ import { Router } from "express";
 import { ok, asyncHandler } from "../lib/response.js";
 import { metricsRepository } from "../repositories/metrics.repository.js";
 import { computeBreadth } from "../services/scoring/breadthConcentration.service.js";
-import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
+import { requireCompleteRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const trendsRouter = Router();
 
 // Every trend is a statistic derived from stored Reddit content (path-scoped: this router sees all /api traffic).
-trendsRouter.use("/trends", requireRedditAnalytics);
+// Legacy tables with no per-record provenance: published only while the whole
+// stored corpus is permitted analytics (requireCompleteRedditAnalytics).
+trendsRouter.use("/trends", requireCompleteRedditAnalytics);
 
 // Map public trend routes to internal classification names.
 const CLASSIFICATION: Record<string, string> = {

@@ -5,6 +5,10 @@ import { env } from "../../config/env.js";
 import { increment } from "../../lib/metrics.js";
 import { DISPLAY_THRESHOLD } from "../extraction/tickerExtraction.service.js";
 import { BUCKET_MINUTES, bucketStartFor } from "../social/tickerActivity.service.js";
+import {
+  analyticsEligibleProvenances,
+  type AnalyticsExclusion,
+} from "../social/redditContentPresentation.service.js";
 
 /**
  * The Discussion summary — totals, sentiment split and ticker rankings for the
@@ -200,11 +204,19 @@ export type DiscussionSummaryResult = {
   hotTickers: HotTicker[];
   minimumHotMentions: number;
   /**
-   * False when the comparison window held no ticker mentions at all. Hotness
-   * is then unmeasurable, and the UI should say so instead of presenting a
-   * volume ranking as a trend.
+   * False when hotness is unmeasurable: the comparison window held no ticker
+   * mentions at all, or records were excluded from either window (see
+   * `coverage`), so the two windows do not describe the same share of what was
+   * stored. The UI should say so instead of presenting a volume ranking as a
+   * trend; `hotTickers` is then empty.
    */
   comparisonAvailable: boolean;
+  /**
+   * What the figures were computed from. Only records whose provider is
+   * permitted analytics are counted; `excluded` is what was stored in the
+   * window and NOT counted. `complete` is false whenever anything was excluded.
+   */
+  coverage: { complete: boolean; excluded: AnalyticsExclusion };
 };
 
 /**
@@ -222,7 +234,7 @@ export type DiscussionSummaryResult = {
  * caller: an optional filter that nothing passes is one refactor away from
  * being passed again.
  */
-function filterSql(alias: string, query: SummaryQuery, from: Date, to: Date): Prisma.Sql {
+function scopeSql(alias: string, query: SummaryQuery, from: Date, to: Date): Prisma.Sql[] {
   const parts: Prisma.Sql[] = [
     Prisma.sql`${Prisma.raw(alias)}.posted_at >= ${from} AND ${Prisma.raw(alias)}.posted_at <= ${to}`,
   ];
@@ -230,7 +242,37 @@ function filterSql(alias: string, query: SummaryQuery, from: Date, to: Date): Pr
   if (query.subreddits && query.subreddits.length > 0) {
     parts.push(Prisma.sql`${Prisma.raw(alias)}.subreddit IN (${Prisma.join(query.subreddits)})`);
   }
+  return parts;
+}
+
+/**
+ * The window and communities, AND the analytics eligibility of each record:
+ * only records whose provider is permitted analytics are counted (an empty
+ * list matches nothing).
+ */
+function filterSql(alias: string, query: SummaryQuery, from: Date, to: Date): Prisma.Sql {
+  const parts = scopeSql(alias, query, from, to);
+  parts.push(Prisma.sql`${Prisma.raw(alias)}.provider = ANY(${analyticsEligibleProvenances()}::text[])`);
   return Prisma.join(parts, " AND ");
+}
+
+/** Records in the window and communities that are NOT counted: provider missing or not permitted. */
+async function excludedRecords(query: SummaryQuery, from: Date, to: Date): Promise<AnalyticsExclusion> {
+  const eligible = analyticsEligibleProvenances();
+  const notCounted = (alias: string) =>
+    Prisma.sql`(${Prisma.raw(alias)}.provider IS NULL OR NOT (${Prisma.raw(alias)}.provider = ANY(${eligible}::text[])))`;
+  const rows = await prisma.$queryRaw<{ provider: string; n: bigint }[]>(Prisma.sql`
+      SELECT coalesce(x.provider, '<none>') AS provider, count(*)::bigint AS n FROM (
+        SELECT p.provider FROM social_posts p
+         WHERE ${Prisma.join(scopeSql("p", query, from, to), " AND ")} AND ${notCounted("p")}
+        UNION ALL
+        SELECT c.provider FROM social_comments c
+         WHERE ${Prisma.join(scopeSql("c", query, from, to), " AND ")} AND ${notCounted("c")}
+      ) x GROUP BY 1`);
+  return {
+    items: rows.reduce((sum, r) => sum + Number(r.n), 0),
+    provenances: rows.map((r) => r.provider).sort(),
+  };
 }
 
 export type MentionCounts = Map<
@@ -262,8 +304,11 @@ async function mentionCounts(
   query: SummaryQuery,
   from: Date,
   to: Date,
+  aggregatesUsable = true,
 ): Promise<MentionCounts> {
-  if (env.DISCUSSION_USE_AGGREGATIONS && query.range !== "custom") {
+  // The buckets carry no provenance, so they answer only for a window where
+  // every stored record is eligible; otherwise the scan filters record by record.
+  if (aggregatesUsable && env.DISCUSSION_USE_AGGREGATIONS && query.range !== "custom") {
     increment("discussion_summary_from_aggregations");
     return aggregatedMentionCounts(query, from, to);
   }
@@ -524,15 +569,26 @@ export async function readDiscussionSummary(
 
   const buckets = mentionWindows(window, useAggregations(query));
 
+  // What is stored and NOT counted, for the headline window and across both
+  // mention windows (the buckets are usable only where nothing is excluded).
+  const [excluded, excludedAcross] = await Promise.all([
+    excludedRecords(query, window.from, window.to),
+    excludedRecords(query, buckets.previousFrom, buckets.currentTo),
+  ]);
+  const aggregatesUsable = excludedAcross.items === 0;
+
   const [currentTotals, currentMentions, previousMentions] = await Promise.all([
     // Totals keep the EXACT window: they are a headline count of the
     // conversation, read straight from an indexed range on posted_at, and
     // rounding them to a bucket edge would make a live feed show new rows while
     // the number above it stayed put.
     totals(query, window.from, window.to),
-    mentionCounts(query, buckets.currentFrom, buckets.currentTo),
-    mentionCounts(query, buckets.previousFrom, buckets.previousTo),
+    mentionCounts(query, buckets.currentFrom, buckets.currentTo, aggregatesUsable),
+    mentionCounts(query, buckets.previousFrom, buckets.previousTo, aggregatesUsable),
   ]);
+  // Growth compares two windows; with records excluded from either one they no
+  // longer describe the same share of what was stored, so no growth is computed.
+  const comparable = excludedAcross.items === 0;
 
   const totalDiscussions = currentTotals.posts + currentTotals.comments;
   const denominator = totalDiscussions || 1;
@@ -570,8 +626,11 @@ export async function readDiscussionSummary(
       bearishPercent: pct(currentTotals.stance.bearish ?? 0),
     },
     topTickers,
-    hotTickers: computeHotTickers(currentMentions, previousMentions, floor, TOP_TICKER_LIMIT),
+    hotTickers: comparable
+      ? computeHotTickers(currentMentions, previousMentions, floor, TOP_TICKER_LIMIT)
+      : [],
     minimumHotMentions: floor,
-    comparisonAvailable: previousMentions.size > 0,
+    comparisonAvailable: comparable && previousMentions.size > 0,
+    coverage: { complete: excluded.items === 0 && excludedAcross.items === 0, excluded },
   };
 }

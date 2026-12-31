@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
+import { analyticsEligibleProvenances } from "../social/redditContentPresentation.service.js";
 import { YOLO_SCORE_CONFIG } from "./yoloScore.config.js";
 import { yoloPeriodBounds, type YoloPeriod } from "./yoloPeriods.js";
 
@@ -26,6 +27,7 @@ export function competitiveScores(period: YoloPeriod, now: Date, user?: string) 
         ON a.reddit_username_normalized=lower(trim(b.display_username))
         AND a.verification_status='verified' AND a.verified_at IS NOT NULL
       WHERE ${window} AND b.confirmation='confirmed' AND NOT b.is_mock
+        AND b.provider = ANY(${analyticsEligibleProvenances()}::text[])
         AND left(b.username_hash,11)<>'unresolved_' AND b.username_hash<>'anon_unknown'
         AND lower(trim(b.display_username)) ~ '^[a-z0-9_-]{3,20}$'
       ${user ? Prisma.sql`AND a.user_id=${user}::uuid` : Prisma.empty}

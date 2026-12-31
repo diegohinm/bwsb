@@ -1,6 +1,7 @@
 import { communitySnapshotKey } from "../config/redditCommunities.js";
 import { prisma } from "../lib/prisma.js";
 import { PULSE_TIMEFRAME_MS, type PulseTimeframe } from "../services/social/socialData.types.js";
+import { stampPermitsAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * Per-ticker social metrics — the handoff between worker and API for the
@@ -177,8 +178,10 @@ export async function readSentiment(
   timeframe: PulseTimeframe,
   tickers?: string[],
 ): Promise<Map<string, TickerSentiment>> {
+  // Grouped by provenance stamp too, so buckets counted from a provider that is
+  // not permitted analytics now are left out (stampPermitsAnalytics).
   const groups = await prisma.tickerSocialMetricSnapshots.groupBy({
-    by: ["ticker"],
+    by: ["ticker", "provider"],
     where: {
       bucketSize: communitySnapshotKey(BUCKET_FOR_TIMEFRAME[timeframe]),
       bucketStart: { gte: windowStart(timeframe) },
@@ -187,17 +190,18 @@ export async function readSentiment(
     _sum: { bullishCount: true, neutralCount: true, bearishCount: true, mentions: true },
   });
 
-  const out = new Map<string, TickerSentiment>();
+  const sums = new Map<string, { bullish: number; neutral: number; bearish: number }>();
   for (const g of groups) {
-    out.set(
-      g.ticker.toUpperCase(),
-      toSentiment({
-        bullish: g._sum.bullishCount ?? 0,
-        neutral: g._sum.neutralCount ?? 0,
-        bearish: g._sum.bearishCount ?? 0,
-      }),
-    );
+    if (!stampPermitsAnalytics(g.provider)) continue;
+    const key = g.ticker.toUpperCase();
+    const acc = sums.get(key) ?? { bullish: 0, neutral: 0, bearish: 0 };
+    acc.bullish += g._sum.bullishCount ?? 0;
+    acc.neutral += g._sum.neutralCount ?? 0;
+    acc.bearish += g._sum.bearishCount ?? 0;
+    sums.set(key, acc);
   }
+  const out = new Map<string, TickerSentiment>();
+  for (const [key, counts] of sums) out.set(key, toSentiment(counts));
   return out;
 }
 
@@ -219,12 +223,14 @@ export async function readTrend(
       bucketStart: { gte: windowStart(timeframe) },
     },
     orderBy: { bucketStart: "asc" },
-    select: { ticker: true, bucketStart: true, mentions: true },
+    select: { ticker: true, bucketStart: true, mentions: true, provider: true },
   });
 
   const bySymbol = new Map<string, TrendSeries["points"]>(symbols.map((s) => [s, []]));
   let newest: Date | null = null;
   for (const r of rows) {
+    // A bucket counted from a provider not permitted analytics now is not served.
+    if (!stampPermitsAnalytics(r.provider)) continue;
     const key = r.ticker.toUpperCase();
     bySymbol.get(key)?.push({
       timestamp: r.bucketStart.toISOString(),

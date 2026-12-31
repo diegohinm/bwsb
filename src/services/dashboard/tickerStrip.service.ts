@@ -17,6 +17,7 @@ import {
   getMarketDataStatusWithIngestion,
   type QuoteIngestion,
 } from "../market-data/marketDataAvailability.js";
+import { stampPermitsAnalytics } from "../social/redditContentPresentation.service.js";
 import {
   partialCoverageWarning,
   readRedditCoverage,
@@ -195,7 +196,12 @@ const WARN_NO_SNAPSHOT =
 const WARN_NO_VERIFIED_ROWS =
   "The latest ranking has no rows from a verified Reddit source.";
 
-/** A row whose mentions we can vouch for: a real provider and a real count. */
+/**
+ * A row whose mentions we can vouch for: a real provider, a real count, and a
+ * provenance stamp that is permitted analytics NOW. A row counted from a
+ * provider that is not permitted (computed before it lost its permission, or by
+ * a worker under another policy) is not served; the next run recomputes it.
+ */
 function isVerifiedRow(r: StoredTrendingTicker): r is StoredTrendingTicker & {
   mentionCount: number;
   providerSocial: string;
@@ -203,6 +209,7 @@ function isVerifiedRow(r: StoredTrendingTicker): r is StoredTrendingTicker & {
   return (
     r.providerSocial != null &&
     r.providerSocial !== "mock" &&
+    stampPermitsAnalytics(r.providerSocial) &&
     r.mentionCount != null &&
     r.mentionCount > 0
   );

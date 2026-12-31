@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import type { MentionGroup } from "../../repositories/marketPulse.repository.js";
 import {
@@ -11,6 +11,16 @@ import {
   isRealProvider,
   tallyMentionGroups,
 } from "../refreshMarketPulse.job.js";
+import { testRedditPolicy, useTestRedditPolicy } from "../../services/social/__tests__/redditPolicyFixture.js";
+// These surfaces count only records whose provider is permitted analytics, and
+// the production default permits none: the file runs under an explicit policy
+// that permits the providers its fixtures use. (Mock exclusion is the code's
+// own rule, independent of the policy.)
+let restoreRedditPolicy: () => void = () => {};
+before(() => {
+  restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+});
+after(() => restoreRedditPolicy());
 
 /**
  * The worker half of the Market Pulse: which stored mentions are counted, how
@@ -102,6 +112,23 @@ describe("tallyMentionGroups", () => {
   it("joins multiple real providers into one stable label", () => {
     const t = tallyMentionGroups([group({ provider: "mindcase" }), group({ provider: "arctic_shift" })]);
     assert.equal(t.provider, "arctic_shift+mindcase");
+  });
+
+  it("counts only providers permitted analytics: the rest are excluded, not a reason to withhold the window", () => {
+    const arcticOnly = testRedditPolicy({ providers: ["arctic_shift"] });
+    const t = tallyMentionGroups(
+      [
+        group({ provider: "arctic_shift", stance: "bullish", mentions: 12, items: 10 }),
+        group({ provider: "mindcase", stance: "bearish", mentions: 50, items: 46, newest: "2026-11-10T15:59:00.000Z" }),
+      ],
+      arcticOnly,
+    );
+    assert.equal(t.mentions, 12, "mention count recalculated from eligible records");
+    assert.equal(t.stance.bullish, 12);
+    assert.equal(t.stance.bearish, 0, "sentiment recalculated from eligible records");
+    assert.equal(t.provider, "arctic_shift", "the stamp names only what was counted");
+    assert.equal(t.excludedItems, 46, "the exclusion is recorded");
+    assert.equal(t.latestMentionAt, "2026-11-10T15:00:00.000Z", "an excluded record is not the newest counted one");
   });
 
   it("is empty — no provider, no timestamp — over nothing", () => {

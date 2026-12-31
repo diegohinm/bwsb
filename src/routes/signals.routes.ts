@@ -8,7 +8,7 @@ import { marketRepository } from "../repositories/market.repository.js";
 import { tickersRepository } from "../repositories/tickers.repository.js";
 import { detectBagholder } from "../services/extraction/bagholderDetector.service.js";
 import { classifyPsychology } from "../services/extraction/psychologyClassifier.service.js";
-import { presentContent, requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
+import { presentContent, requireCompleteRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const signalsRouter = Router();
 
@@ -18,7 +18,9 @@ function sourcesOf(p: { sources?: unknown }): string[] {
 }
 
 // Every signal is derived from stored Reddit content (path-scoped: this router sees all /api traffic).
-signalsRouter.use("/signals", requireRedditAnalytics);
+// Legacy tables with no per-record provenance: published only while the whole
+// stored corpus is permitted analytics (requireCompleteRedditAnalytics).
+signalsRouter.use("/signals", requireCompleteRedditAnalytics);
 
 /** GET /api/signals/realtime — latest per-ticker sentiment snapshot. */
 signalsRouter.get(

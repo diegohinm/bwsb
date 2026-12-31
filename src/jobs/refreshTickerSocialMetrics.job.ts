@@ -2,6 +2,12 @@ import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { prisma } from "../lib/prisma.js";
 import {
+  analyticsProcessingEnabled,
+  analyticsProcessingSkipped,
+  partitionByAnalytics,
+  provenanceStamp,
+} from "../services/social/redditContentPresentation.service.js";
+import {
   BUCKET_MS,
   BUCKET_SIZES,
   replaceBuckets,
@@ -37,7 +43,7 @@ const WINDOW_MS: Record<BucketSize, number> = {
 const STANCES = new Set(["bullish", "neutral", "bearish"]);
 
 /** Rows of the two content tables, reduced to what the aggregation needs. */
-type Item = { postedAt: Date | null; tickers: string[]; stance: string | null };
+type Item = { postedAt: Date | null; tickers: string[]; stance: string | null; provider: string | null };
 
 function floorTo(date: Date, sizeMs: number): Date {
   return new Date(Math.floor(date.getTime() / sizeMs) * sizeMs);
@@ -45,7 +51,7 @@ function floorTo(date: Date, sizeMs: number): Date {
 
 async function readItems(sinceIso: string): Promise<Item[]> {
   const where = { subreddit: { in: [...ACTIVE_REDDIT_COMMUNITIES] }, postedAt: { gte: new Date(sinceIso) } };
-  const select = { postedAt: true, tickers: true, stance: true } as const;
+  const select = { postedAt: true, tickers: true, stance: true, provider: true } as const;
   const [posts, comments] = await Promise.all([
     prisma.socialPosts.findMany({ where, select }),
     prisma.socialComments.findMany({ where, select }),
@@ -92,28 +98,29 @@ function bucketize(items: Item[], sizeMs: number) {
 }
 
 export async function refreshTickerSocialMetrics(): Promise<JobMetadata> {
+  if (!analyticsProcessingEnabled()) return analyticsProcessingSkipped();
   const now = Date.now();
   // One read of the widest window feeds every bucket size — re-reading per size
   // would be four scans of the same rows.
   const widest = Math.max(...Object.values(WINDOW_MS));
-  const items = await readItems(new Date(now - widest).toISOString());
+  const read = await readItems(new Date(now - widest).toISOString());
 
-  if (items.length === 0) {
+  if (read.length === 0) {
     throw new Error(
       "No stored social content in the 7d window; ticker social metrics left untouched.",
     );
   }
 
-  // Provenance follows the content the metrics were derived from.
-  const sample = await prisma.socialPosts.findFirst({
-    where: { subreddit: { in: [...ACTIVE_REDDIT_COMMUNITIES] }, postedAt: { gte: new Date(now - widest) } },
-    orderBy: { postedAt: "desc" },
-    select: { provider: true, source: true },
-  });
-  const provider = sample?.provider ?? "mock";
+  // Counted: records whose provider is permitted analytics. Everything else is
+  // excluded, and the run says how much.
+  const { eligible: items, excluded } = partitionByAnalytics(read, (i) => i.provider);
+
+  // Provenance follows the content the metrics were derived from: EVERY
+  // provider counted, so the API can check each one before publishing a bucket.
+  const provider = provenanceStamp(items.map((i) => i.provider)) ?? "mock";
   const meta = {
     provider,
-    source: sample?.source ?? provider,
+    source: provider,
     isMock: provider === "mock",
   };
 
@@ -128,7 +135,10 @@ export async function refreshTickerSocialMetrics(): Promise<JobMetadata> {
   }
 
   return {
-    itemsScanned: items.length,
+    itemsScanned: read.length,
+    itemsCounted: items.length,
+    itemsExcluded: excluded.items,
+    excludedProvenances: excluded.provenances,
     rowsPerBucketSize: perBucket,
     provider,
     isMock: meta.isMock,

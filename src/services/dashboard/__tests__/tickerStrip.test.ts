@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 
 import type { StoredQuote } from "../../../repositories/marketSnapshots.repository.js";
 import type { StoredTrendingTicker } from "../../../repositories/socialSnapshots.repository.js";
@@ -8,6 +8,16 @@ import {
   stripStaleAfterSeconds,
   type AssembleInput,
 } from "../tickerStrip.service.js";
+import { useTestRedditPolicy } from "../../social/__tests__/redditPolicyFixture.js";
+// These surfaces count only records whose provider is permitted analytics, and
+// the production default permits none: the file runs under an explicit policy
+// that permits the providers its fixtures use. (Mock exclusion is the code's
+// own rule, independent of the policy.)
+let restoreRedditPolicy: () => void = () => {};
+before(() => {
+  restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+});
+after(() => restoreRedditPolicy());
 
 /**
  * The Dashboard ticker strip's read contract.
@@ -183,6 +193,22 @@ describe("ticker strip — no fabricated rows or prices", () => {
       data.map((d) => d.symbol),
       ["NVDA"],
     );
+  });
+
+  it("does not serve a row counted from a provider that is not permitted analytics now", () => {
+    const undo = useTestRedditPolicy({ providers: ["arctic_shift"] });
+    try {
+      const rows = [
+        row({ symbol: "MIXD", providerSocial: "arctic_shift+mindcase" }),
+        row({ symbol: "MIND", providerSocial: "mindcase" }),
+        row({ symbol: "NVDA" }),
+      ];
+      const { data } = assembleTickerStrip(input({ rows }));
+      assert.deepEqual(data.map((d) => d.symbol), ["NVDA"]);
+    } finally {
+      undo();
+      restoreRedditPolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mindcase", "mock"] });
+    }
   });
 
   it("drops rows with no recorded provider or no mention count instead of filling them in", () => {

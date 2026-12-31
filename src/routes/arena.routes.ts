@@ -32,7 +32,8 @@ export const arenaRouter = Router();
 // Ticker standings are built from Reddit mention aggregates (path-scoped: this router sees all /api traffic).
 arenaRouter.use("/arena/tickers", requireRedditAnalytics);
 arenaRouter.use("/arena/summary", requireRedditAnalytics);
-arenaRouter.use("/arena/me", requireRedditAnalytics);
+// /arena/me is the signed-in user's own virtual-trading performance: native,
+// no Reddit data, so no Reddit guard.
 
 const MAX_LIMIT = 100;
 
