@@ -327,8 +327,8 @@ describe("item presentation", () => {
     authorHash: "anon_abc123",
     createdAt: "2026-12-30T15:00:00.000Z",
     tickers: ["NVDA"],
-    sentiment: "bullish",
-    stance: "long",
+    sentiment: "positive",
+    stance: "bullish",
     confidence: 0.8,
     isScreenshot: false,
   } as SocialPostItem;

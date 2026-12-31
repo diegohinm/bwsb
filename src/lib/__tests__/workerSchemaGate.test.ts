@@ -2,8 +2,15 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { afterEach, describe, it } from "node:test";
 
-import { actOnSchemaVerdict } from "../../worker.js";
-import { resetSchemaGateForTests, setSchemaGateStateForTests, type SchemaGateState } from "../schemaGate.js";
+// The verdict logic lives in lib/schemaGate.ts, not in the worker entrypoint:
+// importing worker.ts would load config/requireConnectionEnv.ts, which (rightly)
+// exits a process that has no database credentials. The test needs none.
+import {
+  actOnSchemaVerdict,
+  resetSchemaGateForTests,
+  setSchemaGateStateForTests,
+  type SchemaGateState,
+} from "../schemaGate.js";
 
 /**
  * The worker and the schema gate: an incompatible database means NO job loop,

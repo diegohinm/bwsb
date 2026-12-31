@@ -2,12 +2,27 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { globalQuery } from "../services/arena/globalRanking.js";
+import { useTestRedditPolicy } from "../services/social/__tests__/redditPolicyFixture.js";
 
 // No application connection. Load the production parameterized query into a
 // disposable PostgreSQL server, with no network and no mounted volumes.
+//
+// Banbet points are Reddit-derived statistics: they count only Banbets whose
+// provider is permitted analytics. The query is built under an explicit policy
+// permitting arctic_shift; a mindcase Banbet (not permitted) must change nothing.
 test("verified consolidation, periods, corrections, replay and unlink", () => {
-  const q = globalQuery("monthly", new Date("2026-12-20T12:00Z"),1,10);
-  const args=q.values.map(v=>v instanceof Date ? "'"+v.toISOString()+"'" : Number(v)).join(",");
+  const restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"] });
+  const q = (() => {
+    try {
+      return globalQuery("monthly", new Date("2026-12-20T12:00Z"),1,10);
+    } finally {
+      restorePolicy();
+    }
+  })();
+  const literal=(v:unknown):string => v instanceof Date ? "'"+v.toISOString()+"'"
+    : Array.isArray(v) ? "ARRAY["+v.map((s)=>"'"+String(s).replace(/'/g,"''")+"'").join(",")+"]::text[]"
+    : String(Number(v));
+  const args=q.values.map(literal).join(",");
   const id="00000000-0000-0000-0000-000000000001";
   const run="execute board("+args+");";
   const input=`
@@ -21,11 +36,12 @@ test("verified consolidation, periods, corrections, replay and unlink", () => {
       insert into yolo_bets(user_id,status,ticker) values ('${id}','active','ABC');
       raise exception 'Duplicate accepted';
     exception when unique_violation then null; end $$;
-    create temp table wsb_banbets(id int primary key,display_username text,username_hash text,confirmation text,is_mock boolean,status text,score_delta numeric,resolved_at timestamptz default '2026-12-05');
+    create temp table wsb_banbets(id int primary key,display_username text,username_hash text,confirmation text,is_mock boolean,status text,score_delta numeric,provider text,resolved_at timestamptz default '2026-12-05');
     insert into yolo_bets values ('${id}','won',500),('${id}','lost',-50),('${id}','won',200),
       ('${id}','active',900),('${id}','cancelled',800); insert into yolo_bets values ('${id}','won',700,'2026-11-01');
-    insert into wsb_banbets select i,'Trader','abc','confirmed',false,'won',v from unnest(array[100,100,150]) with ordinality x(v,i);
+    insert into wsb_banbets select i,'Trader','abc','confirmed',false,'won',v,'arctic_shift' from unnest(array[100,100,150]) with ordinality x(v,i);
     insert into wsb_banbets select * from wsb_banbets on conflict do nothing;
+    insert into wsb_banbets values (99,'Trader','abc','confirmed',false,'won',10000,'mindcase');
     insert into reddit_accounts values ('${id}','trader','pending',null);
     prepare board as ${q.text};
     ${run}

@@ -8,6 +8,7 @@ import { disconnectPrisma, prisma } from "../lib/prisma.js";
 import { hashAuthor } from "../repositories/redditContent.repository.js";
 import { readYoloLeaderboard } from "../services/arena/yoloLeaderboard.service.js";
 import { yoloPeriodBounds } from "../services/arena/yoloPeriods.js";
+import { useTestRedditPolicy } from "../services/social/__tests__/redditPolicyFixture.js";
 
 /**
  * DAILY, WEEKLY, MONTHLY AND ALL-TIME, EXERCISED WITH DATA.
@@ -88,7 +89,14 @@ async function clean(): Promise<void> {
   await prisma.wsbBanbets.deleteMany({ where: { externalId: { startsWith: MARKER } } });
 }
 
+// Banbet boards are Reddit-derived statistics, and handles are shown only when
+// usernames are permitted: this suite tests the period arithmetic, so it runs
+// under an explicit policy that permits both for its fixtures' provider (the
+// default permits neither). In-memory, like every test policy; never .env.
+let restorePolicy: () => void = () => {};
+
 before(async () => {
+  restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], usernames: true });
   await clean();
   await prisma.wsbBanbets.createMany({
     data: [
@@ -195,6 +203,7 @@ before(async () => {
 });
 
 after(async () => {
+  restorePolicy();
   await clean();
   await disconnectPrisma();
 });

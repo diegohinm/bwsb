@@ -457,6 +457,7 @@ describe("per-record analytics eligibility over HTTP", () => {
   test("Discussion summary: counts permitted records only, reports the exclusion, computes no growth", async () => {
     type Summary = {
       data: {
+        totalDiscussions: number;
         topTickers: { symbol: string; mentions: number }[];
         hotTickers: unknown[];
         comparisonAvailable: boolean;

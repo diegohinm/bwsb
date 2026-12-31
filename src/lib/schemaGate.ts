@@ -179,3 +179,43 @@ export function prismaSchemaQuery(client: {
       ),
   };
 }
+
+/**
+ * What the worker does with the schema gate's first verdict.
+ *
+ *   compatible    start the schedulers
+ *   unreachable   start them once a retry verifies the schema (the gate keeps
+ *                 checking; a database that comes back is the normal case)
+ *   incompatible  start NOTHING and exit non-zero. No job loop, no retention,
+ *                 no provider request, no queued job: every one of them would
+ *                 fail against tables this database does not have (the
+ *                 2026-12-30 incident). Exiting is what makes the platform see
+ *                 it: the deploy fails and the previous instance keeps running.
+ *
+ * Called by worker.ts main(). It lives here, not in worker.ts, so tests can
+ * exercise it without importing the worker entrypoint (which refuses to load
+ * without database credentials). `exit` is called once, with the exit code.
+ */
+export function actOnSchemaVerdict(
+  first: SchemaGateState,
+  deps: { start: () => void; exit: (code: number) => void; whenCompatible?: (fn: () => void) => void },
+): "started" | "waiting" | "refused" {
+  if (first.status === "compatible") {
+    deps.start();
+    return "started";
+  }
+  if (first.status === "incompatible") {
+    console.error(
+      "[worker] REFUSING TO START: the database schema is older than this build. No job was scheduled. " +
+        "Apply the pending migrations (docs/DATA_INFRASTRUCTURE.md §7), then deploy again.",
+    );
+    deps.exit(1);
+    return "refused";
+  }
+  console.warn("[worker] database schema not verified yet — schedulers start once it is");
+  (deps.whenCompatible ?? onSchemaCompatible)(() => {
+    console.log("[worker] database schema verified — starting schedulers");
+    deps.start();
+  });
+  return "waiting";
+}
