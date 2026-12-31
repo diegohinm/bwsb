@@ -22,6 +22,7 @@ import { verifyEmailTransport } from "./services/email/email.service.js";
 import { closeSessionPool, sessionMiddleware } from "./lib/sessionStore.js";
 import {
   connectPrismaAtBoot,
+  prisma,
   prismaPool,
   registerPrismaShutdown,
   registerProcessSafetyNet,
@@ -64,6 +65,8 @@ import { meAccountRouter } from "./routes/meAccount.routes.js";
 import { internalRedditRouter } from "./routes/internalReddit.routes.js";
 import { dataPipelineHealthRouter } from "./routes/dataPipelineHealth.routes.js";
 import { startCacheVersionPolling } from "./services/cache/cacheVersions.js";
+import { onSchemaCompatible, prismaSchemaQuery, startSchemaGate } from "./lib/schemaGate.js";
+import { schemaGateMiddleware } from "./middleware/schemaGate.js";
 import { internalRedditEventsRouter } from "./routes/internalRedditEvents.routes.js";
 import { community } from "./community/routes.js";
 import { attachDiscussionSocket } from "./realtime/discussionSocket.js";
@@ -108,6 +111,12 @@ app.use(cookieParser());
 // optionalAuth: a probe carrying a session cookie must not wait on a session
 // lookup in Postgres, or a slow database would make liveness slow or fail.
 app.use(healthProbeRouter);
+
+// Application routes answer 503 at once while the database schema is known to
+// be incompatible with this build (lib/schemaGate.ts) instead of reaching a
+// query that cannot succeed. /health stays 503 until the schema is verified;
+// /version stays available for diagnosis.
+app.use(["/api", "/auth"], schemaGateMiddleware);
 
 // Legacy express-session (PostgreSQL-backed) — retained only for the optional/
 // future Reddit OAuth handshake (req.session.oauthState / userId).
@@ -188,9 +197,21 @@ app.use(errorHandler);
 // setup). It never delays the port and never rejects — see lib/prisma.ts.
 void connectPrismaAtBoot();
 
+// SCHEMA GATE: verify the database has every migration and object this build
+// needs before /health reports healthy (lib/schemaGate.ts). Read-only, never
+// migrates. Retried until compatible, so applying the migrations to a running
+// incompatible deploy makes it ready without a restart.
+void startSchemaGate({
+  db: prismaSchemaQuery(prisma),
+  requireHistory: env.NODE_ENV === "production",
+  label: "api",
+});
+
 // Cross-process cache invalidation: workers bump cache_versions after writing
 // snapshots; the API polls it and drops the affected response-cache namespaces.
-if (SERVICE_ROLE !== "worker") startCacheVersionPolling();
+// Only once the schema is verified: cache_versions is one of the tables an
+// older schema lacks, and polling it would fail every interval.
+if (SERVICE_ROLE !== "worker") onSchemaCompatible(() => startCacheVersionPolling());
 
 // 0.0.0.0, not the default loopback: a container's health check and its load
 // balancer reach the process from outside its own network namespace, so binding

@@ -81,11 +81,14 @@ USER node
 
 EXPOSE 3000
 
-# Liveness of the API: GET /health touches no database and no provider (the
-# DB check is /health/ready, deliberately not used: a slow database must not
-# mark the container unhealthy). The image has no curl/wget; node's fetch is
-# the client. Worker containers serve no HTTP: compose.yaml disables this
-# check for them.
+# Health of the API: GET /health touches no database and no provider per probe
+# (the DB check is /health/ready, deliberately not used: a slow database must
+# not mark the container unhealthy). It does answer 503 until the boot-time
+# schema check has verified the database has every migration this build needs
+# (src/lib/schemaGate.ts), so a container ahead of its database never turns
+# healthy. Pure liveness is /health/live. The image has no curl/wget; node's
+# fetch is the client. Worker containers serve no HTTP: compose.yaml disables
+# this check for them.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 

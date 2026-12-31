@@ -79,8 +79,11 @@ services:
     ports:
       # Loopback only: reachable from this machine, not from the network.
       - "127.0.0.1:8081:3000"
-    # HTTP availability = GET /health, which touches nothing (no DB, no
-    # provider). Database connectivity is GET /health/ready, deliberately NOT
+    # HTTP availability = GET /health: no DB or provider round-trip per probe,
+    # but 503 until the boot-time schema check has verified the database
+    # (src/lib/schemaGate.ts) — an unmigrated database keeps the api unhealthy,
+    # so the workers below do not start against it. Run `npm run db:setup`
+    # first. Database connectivity is GET /health/ready, deliberately NOT
     # used here. Same probe as the Dockerfile HEALTHCHECK, restated to add
     # start_interval; the image has no curl/wget, so node's own fetch is the client.
     healthcheck:

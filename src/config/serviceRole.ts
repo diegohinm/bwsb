@@ -1,5 +1,6 @@
 import { env } from "./env.js";
 import { assertJobLeaseHeld } from "../lib/leaseFence.js";
+import { assertSchemaNotIncompatible } from "../lib/schemaGate.js";
 
 /**
  * Process role guard — the hard boundary between the API and the ingestion
@@ -40,10 +41,13 @@ export class ProviderRoleError extends Error {
  * Throw unless this process may call external data providers — and, inside an
  * exclusive worker job, unless that job still holds its lease (a run that lost
  * it must not pay for a request the new lease holder will make too; see
- * lib/leaseFence.ts).
+ * lib/leaseFence.ts) — and never while the schema gate has found the database
+ * incompatible with this build: a provider answer that cannot be stored is a
+ * purchase thrown away (lib/schemaGate.ts).
  */
 export function assertProviderCallsAllowed(provider: string): void {
   if (!providerCallsAllowed) throw new ProviderRoleError(provider);
+  assertSchemaNotIncompatible();
   if (provider === "Mindcase" && !env.MINDCASE_FALLBACK_ENABLED) {
     throw new Error("Mindcase disabled. Paid fallback requires explicit spending approval.");
   }

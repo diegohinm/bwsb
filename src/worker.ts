@@ -18,12 +18,19 @@ import { WORKER_JOB_INTERVAL_SECONDS } from "./config/workerSchedule.js";
 import { describePrismaPool } from "./config/databasePool.js";
 import { isMainModule, startJobLoop, type JobLoopHandle } from "./lib/jobRunner.js";
 import {
+  disconnectPrisma,
   prisma,
   prismaPool,
   registerPrismaShutdown,
   registerProcessSafetyNet,
 } from "./lib/prisma.js";
 import { withDbRetry } from "./lib/dbRetry.js";
+import {
+  onSchemaCompatible,
+  prismaSchemaQuery,
+  startSchemaGate,
+  type SchemaGateState,
+} from "./lib/schemaGate.js";
 import { setTickerAllowlist } from "./services/social/tickerExtractor.service.js";
 import { refreshMarketQuotes } from "./jobs/refreshMarketQuotes.job.js";
 import { enqueueMarketDataWork } from "./jobs/enqueueMarketDataJobs.job.js";
@@ -557,6 +564,44 @@ function activeJobNames(): string[] {
   return names;
 }
 
+/**
+ * What the worker does with the schema gate's first verdict.
+ *
+ *   compatible    start the schedulers
+ *   unreachable   start them once a retry verifies the schema (the gate keeps
+ *                 checking; a database that comes back is the normal case)
+ *   incompatible  start NOTHING and exit non-zero. No job loop, no retention,
+ *                 no provider request, no queued job: every one of them would
+ *                 fail against tables this database does not have (the
+ *                 2026-12-30 incident). Exiting is what makes the platform see
+ *                 it: the deploy fails and the previous instance keeps running.
+ *
+ * Exported for tests. `exit` is called once, with the exit code.
+ */
+export function actOnSchemaVerdict(
+  first: SchemaGateState,
+  deps: { start: () => void; exit: (code: number) => void; whenCompatible?: (fn: () => void) => void },
+): "started" | "waiting" | "refused" {
+  if (first.status === "compatible") {
+    deps.start();
+    return "started";
+  }
+  if (first.status === "incompatible") {
+    console.error(
+      "[worker] REFUSING TO START: the database schema is older than this build. No job was scheduled. " +
+        "Apply the pending migrations (docs/DATA_INFRASTRUCTURE.md §7), then deploy again.",
+    );
+    deps.exit(1);
+    return "refused";
+  }
+  console.warn("[worker] database schema not verified yet — schedulers start once it is");
+  (deps.whenCompatible ?? onSchemaCompatible)(() => {
+    console.log("[worker] database schema verified — starting schedulers");
+    deps.start();
+  });
+  return "waiting";
+}
+
 async function main(): Promise<void> {
   banner();
 
@@ -590,8 +635,24 @@ async function main(): Promise<void> {
     { timeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS },
   );
 
-  startSchedulers();
-  console.log("[worker] ready.");
+  // SCHEMA GATE before any scheduler (lib/schemaGate.ts). Read-only, never migrates.
+  const first = await startSchemaGate({
+    db: prismaSchemaQuery(prisma),
+    requireHistory: env.NODE_ENV === "production",
+    label: "worker",
+  });
+  const outcome = actOnSchemaVerdict(first, {
+    start: () => {
+      startSchedulers();
+      console.log("[worker] ready.");
+    },
+    exit: (code) => {
+      process.exitCode = code;
+      // Release the pool, then leave: nothing else is running.
+      void disconnectPrisma().finally(() => process.exit(code));
+    },
+  });
+  if (outcome === "refused") return;
 }
 
 // GUARDED, so importing this module in a test does not boot a second worker —

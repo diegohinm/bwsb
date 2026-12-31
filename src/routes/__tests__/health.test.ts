@@ -16,6 +16,8 @@ import {
   type ReadinessDatabase,
   type ReadinessOptions,
 } from "../health.routes.js";
+import { createSchemaGateMiddleware } from "../../middleware/schemaGate.js";
+import type { SchemaGateState } from "../../lib/schemaGate.js";
 
 /**
  * The three health questions over a real HTTP server: /health (liveness, touches
@@ -348,5 +350,103 @@ describe("GET /health/ready", () => {
     } finally {
       await close(server);
     }
+  });
+});
+
+describe("the schema gate on the probes (a deploy ahead of its database)", () => {
+  const state = (status: SchemaGateState["status"]): (() => SchemaGateState) => () => ({
+    status,
+    since: new Date().toISOString(),
+  });
+
+  async function probeApp(status: SchemaGateState["status"]) {
+    const app = express();
+    app.use(createHealthProbeRouter({ checkDatabase: async () => undefined, schemaState: state(status) }));
+    app.use(["/api", "/auth"], createSchemaGateMiddleware(state(status)));
+    app.get("/api/arena/bets", (_req, res) => {
+      res.json({ data: [] });
+    });
+    app.get("/version", (_req, res) => {
+      res.json({ version: "x" });
+    });
+    return listen(app);
+  }
+
+  for (const status of ["verifying", "unreachable", "incompatible"] as const) {
+    it(`/health answers 503 while the schema is ${status}; /health/live stays 200`, async () => {
+      const { server, baseUrl } = await probeApp(status);
+      try {
+        const health = await fetch(`${baseUrl}/health`);
+        assert.equal(health.status, 503);
+        const body = (await health.json()) as { status: string; ok: boolean; schema: string };
+        assert.equal(body.ok, false);
+        assert.equal(body.schema, status);
+        assert.equal(body.status, status === "incompatible" ? "schema_incompatible" : "starting");
+        assert.match(health.headers.get("cache-control") ?? "", /no-store/);
+
+        const live = await fetch(`${baseUrl}/health/live`);
+        assert.equal(live.status, 200);
+        assert.equal(((await live.json()) as { status: string }).status, "ok");
+
+        // An unverified or incompatible schema can never produce a ready status.
+        const ready = await fetch(`${baseUrl}/health/ready`);
+        assert.equal(ready.status, 503);
+        const readyBody = (await ready.json()) as { checks: { database: { status: string }; schema: { status: string } } };
+        assert.equal(readyBody.checks.database.status, "ok");
+        assert.equal(readyBody.checks.schema.status, status);
+      } finally {
+        await close(server);
+      }
+    });
+  }
+
+  it("a verified schema answers 200 on every probe", async () => {
+    const { server, baseUrl } = await probeApp("compatible");
+    try {
+      assert.equal((await fetch(`${baseUrl}/health`)).status, 200);
+      assert.equal((await fetch(`${baseUrl}/health/live`)).status, 200);
+      const ready = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(ready.status, 200);
+      assert.equal(((await ready.json()) as { checks: { schema: { status: string } } }).checks.schema.status, "compatible");
+      assert.equal((await fetch(`${baseUrl}/api/arena/bets`)).status, 200);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("application routes answer 503 without reaching their handler while incompatible; /version still answers", async () => {
+    const { server, baseUrl } = await probeApp("incompatible");
+    try {
+      const api = await fetch(`${baseUrl}/api/arena/bets`);
+      assert.equal(api.status, 503);
+      assert.equal(api.headers.get("retry-after"), "60");
+      const body = (await api.json()) as { reason: string; message: string };
+      assert.equal(body.reason, "schema_incompatible");
+      assert.doesNotMatch(JSON.stringify(body), /migration|_prisma|market_data_coverage/, "no internal detail in public responses");
+      assert.equal((await fetch(`${baseUrl}/version`)).status, 200);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("only a definitive incompatibility blocks application routes", async () => {
+    for (const status of ["off", "verifying", "unreachable"] as const) {
+      const { server, baseUrl } = await probeApp(status);
+      try {
+        assert.equal((await fetch(`${baseUrl}/api/arena/bets`)).status, 200, status);
+      } finally {
+        await close(server);
+      }
+    }
+  });
+
+  it("server.ts starts the gate at boot, mounts its middleware before the routes and polls cache_versions only once verified", async () => {
+    const source = await readFile(new URL("../../server.ts", import.meta.url), "utf8");
+    assert.match(source, /startSchemaGate\(\{[\s\S]*requireHistory: env\.NODE_ENV === "production"/);
+    const gate = source.indexOf('app.use(["/api", "/auth"], schemaGateMiddleware)');
+    const firstApi = source.indexOf('app.use("/api",');
+    assert.ok(gate > 0 && firstApi > gate, "the gate middleware must precede every /api router");
+    assert.match(source, /onSchemaCompatible\(\(\) => startCacheVersionPolling\(\)\)/);
+    assert.doesNotMatch(source, /migrate deploy|db:setup/, "booting never migrates");
   });
 });

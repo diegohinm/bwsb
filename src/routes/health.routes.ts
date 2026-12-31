@@ -5,9 +5,10 @@ import { env } from "../config/env.js";
 import { snapshot } from "../lib/metrics.js";
 import { pendingBootConnect, prisma } from "../lib/prisma.js";
 import { requireInternalOrAdmin } from "../middleware/requireInternalOrAdmin.js";
+import { schemaGateState, type SchemaGateState } from "../lib/schemaGate.js";
 
 /**
- * The two public probes, /health and /health/ready, as their own router.
+ * The public probes, /health, /health/live and /health/ready, as their own router.
  *
  * server.ts mounts it BEFORE the session store and optionalAuth: a probe that
  * carries a `yt_session` cookie (a browser hitting /health) would otherwise pay
@@ -16,9 +17,46 @@ import { requireInternalOrAdmin } from "../middleware/requireInternalOrAdmin.js"
  */
 export function createHealthProbeRouter(readiness: ReadinessOptions = {}): Router {
   const router = Router();
-  router.get("/health", liveness);
+  const schema = readiness.schemaState ?? schemaGateState;
+  router.get("/health", deployGate(schema));
+  router.get("/health/live", liveness);
   router.get("/health/ready", createReadinessHandler(readiness));
   return router;
+}
+
+/** Whether a gate state lets a probe answer healthy: off (no gate in this process) or verified. */
+function schemaPermits(state: SchemaGateState): boolean {
+  return state.status === "off" || state.status === "compatible";
+}
+
+/**
+ * GET /health — the platform's health check (render.yaml healthCheckPath).
+ *
+ * Liveness PLUS the boot-time schema verdict, read from memory: still no
+ * database round-trip per probe, so a slow database cannot make it slow or
+ * fail once the schema has been verified. Until then (verifying, unreachable)
+ * and whenever the database lacks migrations this build needs (incompatible),
+ * it answers 503, so a deploy that is ahead of its database never passes the
+ * platform's health check and never receives traffic: the previous instance
+ * keeps serving. The response names only the state; what is missing goes to
+ * the log and to the operator-only pipeline health endpoint.
+ */
+function deployGate(schema: () => SchemaGateState) {
+  return (_req: Request, res: Response): void => {
+    const state = schema();
+    if (schemaPermits(state)) {
+      liveness(_req, res);
+      return;
+    }
+    res.set("Cache-Control", "no-store");
+    res.status(503).json({
+      status: state.status === "incompatible" ? "schema_incompatible" : "starting",
+      ok: false,
+      service: BRANDING.serviceName,
+      schema: state.status,
+      timestamp: new Date().toISOString(),
+    });
+  };
 }
 
 /** The probes with the real database check; mounted first in server.ts. */
@@ -33,7 +71,7 @@ export const healthRouter = Router();
 healthRouter.use(healthProbeRouter);
 
 /**
- * GET /health — the platform's liveness probe.
+ * GET /health/live (and /health once the schema is verified) — liveness.
  *
  * Deliberately touches NOTHING: no database round-trip, no provider, no cache.
  * A health check that queries Postgres turns a slow database into a restart
@@ -86,6 +124,17 @@ healthRouter.get("/health/metrics", requireInternalOrAdmin, (_req: Request, res:
     ...snapshot(),
     timestamp: new Date().toISOString(),
   });
+});
+
+/**
+ * GET /health/schema — OPERATOR ONLY: the schema gate's full verdict (which
+ * migrations, tables, columns and indexes are missing). Outside /api so it
+ * still answers while the gate blocks application routes, and after
+ * optionalAuth like /health/metrics. Names of database objects only, no URL.
+ */
+healthRouter.get("/health/schema", requireInternalOrAdmin, (_req: Request, res: Response) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ service: BRANDING.serviceName, role: env.SERVICE_ROLE, ...schemaGateState() });
 });
 
 export interface DatabaseCheck {
@@ -147,6 +196,8 @@ export interface ReadinessOptions {
   startupWaitMs?: number;
   /** Clock seam for tests. */
   now?: () => number;
+  /** The schema gate's state (lib/schemaGate.ts); injected in tests. */
+  schemaState?: () => SchemaGateState;
 }
 
 /** Resolves when `promise` settles (either way) or after `ms`, whichever is first. */
@@ -198,6 +249,7 @@ export function createReadinessHandler(options: ReadinessOptions = {}): RequestH
   const startupWaitMs = options.startupWaitMs ?? 5_000;
   const cacheMs = options.cacheMs ?? 5_000;
   const now = options.now ?? Date.now;
+  const schema = options.schemaState ?? schemaGateState;
 
   let last: { at: number; result: DatabaseCheck } | undefined;
   let inFlight: Promise<DatabaseCheck> | undefined;
@@ -250,13 +302,15 @@ export function createReadinessHandler(options: ReadinessOptions = {}): RequestH
       last = { at: now(), result };
     }
     const database = last.result;
-    const ready = database.status === "ok";
+    const schemaState = schema();
+    // An incompatible (or not yet verified) schema can never read as ready.
+    const ready = database.status === "ok" && schemaPermits(schemaState);
     res.set("Cache-Control", "no-store");
     res.status(ready ? 200 : 503).json({
       status: ready ? "ready" : "unavailable",
       ok: ready,
       service: BRANDING.serviceName,
-      checks: { database },
+      checks: { database, schema: { status: schemaState.status } },
       timestamp: new Date().toISOString(),
     });
   };
