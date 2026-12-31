@@ -98,12 +98,12 @@ describe("probes run before the session store and optionalAuth", () => {
     }
   });
 
-  it("server.ts mounts healthProbeRouter before sessionMiddleware and optionalAuth", async () => {
-    const source = await readFile(new URL("../../server.ts", import.meta.url), "utf8");
+  it("the app (app.ts, built by server.ts) mounts healthProbeRouter before sessionMiddleware and optionalAuth", async () => {
+    const source = await readFile(new URL("../../app.ts", import.meta.url), "utf8");
     const probes = source.indexOf("app.use(healthProbeRouter)");
     const session = source.indexOf("app.use(sessionMiddleware)");
     const auth = source.indexOf("app.use(optionalAuth)");
-    assert.ok(probes > 0 && session > 0 && auth > 0, "expected mounts not found in server.ts");
+    assert.ok(probes > 0 && session > 0 && auth > 0, "expected mounts not found in app.ts");
     assert.ok(probes < session, "probes must be mounted before the session store");
     assert.ok(probes < auth, "probes must be mounted before optionalAuth");
   });
@@ -442,11 +442,13 @@ describe("the schema gate on the probes (a deploy ahead of its database)", () =>
 
   it("server.ts starts the gate at boot, mounts its middleware before the routes and polls cache_versions only once verified", async () => {
     const source = await readFile(new URL("../../server.ts", import.meta.url), "utf8");
+    const app = await readFile(new URL("../../app.ts", import.meta.url), "utf8");
     assert.match(source, /startSchemaGate\(\{[\s\S]*requireHistory: env\.NODE_ENV === "production"/);
-    const gate = source.indexOf('app.use(["/api", "/auth"], schemaGateMiddleware)');
-    const firstApi = source.indexOf('app.use("/api",');
+    assert.match(source, /const app = createApp\(\);/, "server.ts serves the app app.ts builds");
+    const gate = app.indexOf('app.use(["/api", "/auth"], schemaGateMiddleware)');
+    const firstApi = app.indexOf('app.use("/api",');
     assert.ok(gate > 0 && firstApi > gate, "the gate middleware must precede every /api router");
     assert.match(source, /onSchemaCompatible\(\(\) => startCacheVersionPolling\(\)\)/);
-    assert.doesNotMatch(source, /migrate deploy|db:setup/, "booting never migrates");
+    for (const text of [source, app]) assert.doesNotMatch(text, /migrate deploy|db:setup/, "booting never migrates");
   });
 });

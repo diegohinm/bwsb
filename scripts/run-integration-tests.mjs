@@ -19,6 +19,8 @@
  * required for pass 2: without it pass 2 FAILS. It is never skipped.
  *
  * `--only=supabase` or `--only=disposable` runs a single pass.
+ * `--files=<substring>` runs only the files whose name contains it (still in
+ * its own pass and, for disposable files, its own fresh database).
  * The container's password is random, and neither it nor any URL is printed.
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -181,7 +183,10 @@ async function main(argv) {
     console.error('[integration] --only must be "supabase" or "disposable"')
     return 1
   }
-  const { supabase, disposable } = partitionIntegrationFiles(findIntegrationFiles())
+  const subset = argv.find((arg) => arg.startsWith('--files='))?.slice('--files='.length)
+  const { supabase, disposable } = partitionIntegrationFiles(
+    findIntegrationFiles().filter((file) => !subset || path.basename(file).includes(subset)),
+  )
   const results = []
 
   if (only !== 'disposable' && supabase.length > 0) {
