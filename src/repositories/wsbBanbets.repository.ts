@@ -1,6 +1,14 @@
+import type { Prisma } from "@prisma/client";
+
 import { prisma } from "../lib/prisma.js";
 import { num } from "../lib/numeric.js";
 import { hashAuthor } from "./redditContent.repository.js";
+import { toAuthorHandle } from "../realtime/discussionEvents.js";
+import {
+  provenancesPermitting,
+  safeRedditLink,
+  usernamesAllowedFor,
+} from "../services/social/redditContentPresentation.service.js";
 import type {
   BanbetOperator,
   BanbetSide,
@@ -169,20 +177,59 @@ const OFFICIAL_SQL = `confirmation = 'confirmed' AND is_mock = false`;
  */
 const UNIDENTIFIED_BETTOR = hashAuthor(null);
 
-type BanbetRow = Awaited<ReturnType<typeof prisma.wsbBanbets.findFirst>>;
+/**
+ * Exactly the columns a public record is built from. An implicit SELECT *
+ * names every column of the CURRENT schema, so a deploy running ahead of its
+ * migrations failed on a column none of these responses uses (P2022).
+ */
+const BANBET_SELECT = {
+  id: true,
+  displayUsername: true,
+  usernameHash: true,
+  provider: true,
+  ticker: true,
+  operator: true,
+  targetPrice: true,
+  side: true,
+  status: true,
+  resultPct: true,
+  createdAt: true,
+  expiresAt: true,
+  resolvedAt: true,
+  subreddit: true,
+  sourceUrl: true,
+} as const satisfies Prisma.WsbBanbetsSelect;
+
+type BanbetRow = Prisma.WsbBanbetsGetPayload<{ select: typeof BANBET_SELECT }>;
 
 /**
- * Never expose the username hash. A source that does not allow showing handles
- * yields a stable anonymous label instead.
+ * A record LIST shows only Banbets whose provenance is cleared for display
+ * (METADATA_ONLY or above): a Banbet is derived from Reddit comments.
  */
-function displayFor(row: NonNullable<BanbetRow>): string {
-  return row.displayUsername?.trim() || "Anonymous trader";
+function shown() {
+  return { ...OFFICIAL, provider: { in: provenancesPermitting("metadata_only") } };
 }
 
-function toBanbet(row: NonNullable<BanbetRow>): WsbBanbet {
+/**
+ * The name shown for a bettor. The Reddit username only where the record's
+ * provenance permits usernames; otherwise the stable pseudonym from the hash
+ * (never the hash itself). No name at all reads "Anonymous trader".
+ */
+function bettorName(
+  displayUsername: string | null | undefined,
+  usernameHash: string | null | undefined,
+  provenance: string | readonly (string | null)[] | null | undefined,
+): string {
+  if (!usernamesAllowedFor(provenance)) {
+    return usernameHash && usernameHash !== UNIDENTIFIED_BETTOR ? toAuthorHandle(usernameHash) : ANONYMOUS;
+  }
+  return displayUsername?.trim() || ANONYMOUS;
+}
+
+function toBanbet(row: BanbetRow): WsbBanbet {
   return {
     id: row.id,
-    username: displayFor(row),
+    username: bettorName(row.displayUsername, row.usernameHash, row.provider),
     ticker: row.ticker,
     operator: row.operator as BanbetOperator,
     targetPrice: num(row.targetPrice) ?? 0,
@@ -193,7 +240,7 @@ function toBanbet(row: NonNullable<BanbetRow>): WsbBanbet {
     expiresAt: row.expiresAt.toISOString(),
     resolvedAt: row.resolvedAt?.toISOString() ?? null,
     subreddit: row.subreddit,
-    sourceUrl: row.sourceUrl,
+    sourceUrl: safeRedditLink(row.sourceUrl),
   };
 }
 
@@ -208,7 +255,7 @@ export interface BanbetFilters {
 export async function readResolvedBanbets(f: BanbetFilters): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
     where: {
-      ...OFFICIAL,
+      ...shown(),
       status: { in: ["won", "lost", "expired"] },
       ...(f.ticker ? { ticker: f.ticker.toUpperCase() } : {}),
       ...(f.side ? { side: f.side } : {}),
@@ -216,6 +263,7 @@ export async function readResolvedBanbets(f: BanbetFilters): Promise<WsbBanbet[]
     orderBy: [{ resolvedAt: { sort: "desc", nulls: "last" } }, { expiresAt: "desc" }],
     skip: f.skip ?? 0,
     take: f.limit,
+    select: BANBET_SELECT,
   });
   return rows.map(toBanbet);
 }
@@ -230,7 +278,7 @@ export async function readExpiringBanbets(
 ): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
     where: {
-      ...OFFICIAL,
+      ...shown(),
       status: "open",
       expiresAt: { gte: now },
       ...(f.ticker ? { ticker: f.ticker.toUpperCase() } : {}),
@@ -239,6 +287,7 @@ export async function readExpiringBanbets(
     orderBy: { expiresAt: "asc" },
     skip: f.skip ?? 0,
     take: f.limit,
+    select: BANBET_SELECT,
   });
   return rows.map(toBanbet);
 }
@@ -249,9 +298,10 @@ export async function readBanbetsForUser(
   limit: number,
 ): Promise<WsbBanbet[]> {
   const rows = await prisma.wsbBanbets.findMany({
-    where: { appUserId },
+    where: { appUserId, provider: { in: provenancesPermitting("metadata_only") } },
     orderBy: { createdAt: "desc" },
     take: limit,
+    select: BANBET_SELECT,
   });
   return rows.map(toBanbet);
 }
@@ -281,6 +331,7 @@ export async function readBanbetLeaderboard(limit: number): Promise<BanbetStandi
     {
       username_hash: string;
       display_username: string | null;
+      provenances: (string | null)[] | null;
       wins: bigint;
       losses: bigint;
       expired: bigint;
@@ -289,6 +340,7 @@ export async function readBanbetLeaderboard(limit: number): Promise<BanbetStandi
   >(
     `SELECT username_hash,
             max(display_username)                            AS display_username,
+            array_agg(DISTINCT provider)                     AS provenances,
             count(*) FILTER (WHERE status = 'won')           AS wins,
             count(*) FILTER (WHERE status = 'lost')          AS losses,
             count(*) FILTER (WHERE status = 'expired')       AS expired,
@@ -315,7 +367,7 @@ export async function readBanbetLeaderboard(limit: number): Promise<BanbetStandi
       const expired = Number(r.expired);
       const decided = wins + losses;
       return {
-        username: r.display_username?.trim() || "Anonymous trader",
+        username: bettorName(r.display_username, r.username_hash, r.provenances ?? []),
         wins,
         losses,
         expired,
@@ -400,10 +452,6 @@ export interface BanbetExtreme {
 /** The anonymous label, in one place so every panel agrees on it. */
 const ANONYMOUS = "Anonymous trader";
 
-function displayName(raw: string | null | undefined): string {
-  const trimmed = raw?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : ANONYMOUS;
-}
 
 /** Counts and averages across the WHOLE table, in one round trip. */
 export async function readBanbetSummary(): Promise<BanbetOverviewSummary> {
@@ -521,13 +569,15 @@ export async function readBanbetExtremes(limit = 5): Promise<{
   const select = {
     id: true,
     displayUsername: true,
+    usernameHash: true,
+    provider: true,
     ticker: true,
     resultPct: true,
     resolvedAt: true,
     sourceUrl: true,
   } as const;
   const where = {
-    ...OFFICIAL,
+    ...shown(),
     resultPct: { not: null },
     status: { in: ["won", "lost", "expired"] },
   };
@@ -551,11 +601,11 @@ export async function readBanbetExtremes(limit = 5): Promise<{
     rows
       .map((r) => ({
         id: r.id,
-        username: displayName(r.displayUsername),
+        username: bettorName(r.displayUsername, r.usernameHash, r.provider),
         ticker: r.ticker,
         returnPct: num(r.resultPct) ?? 0,
         resolvedAt: r.resolvedAt?.toISOString() ?? null,
-        sourceUrl: r.sourceUrl,
+        sourceUrl: safeRedditLink(r.sourceUrl),
       }))
       // A "biggest gain" must actually be a gain. With a thin corpus the
       // descending scan can otherwise surface losses at the top of the gains

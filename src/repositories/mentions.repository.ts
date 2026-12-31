@@ -1,4 +1,6 @@
 import { ACTIVE_REDDIT_COMMUNITIES } from "../config/redditCommunities.js";
+import { CONTENT_PROVENANCES } from "../config/redditContentPolicy.js";
+import { provenancesPermitting, provenancesWithAnalytics } from "../services/social/redditContentPresentation.service.js";
 import { prisma } from "../lib/prisma.js";
 import { toDbRows } from "../lib/rows.js";
 import type { TickerMention } from "../types/domain.js";
@@ -39,8 +41,16 @@ export const mentionsRepository = {
    * could repeat or skip a row.
    */
   async withPostForTicker(ticker: string, { limit = 100, offset = 0 } = {}) {
+    // Only posts stored from providers whose content may be listed AND counted,
+    // filtered here so a page is a full page (the route re-checks every row,
+    // which also covers a label outside CONTENT_PROVENANCES).
+    const listable = new Set(provenancesPermitting("metadata_only").filter((p) => provenancesWithAnalytics().includes(p)));
+    const hidden = CONTENT_PROVENANCES.filter((p) => !listable.has(p));
     const rows = await prisma.tickerMentions.findMany({
-      where: { ticker, redditPosts: { subreddit } },
+      where: {
+        ticker,
+        redditPosts: { subreddit, sources: { isEmpty: false }, NOT: { sources: { hasSome: hidden } } },
+      },
       select: {
         ...MENTION_COLUMNS,
         redditPosts: {
@@ -51,6 +61,8 @@ export const mentionsRepository = {
             numComments: true,
             permalink: true,
             redditCreatedAt: true,
+            // Provenance, so the route can apply the display policy per post.
+            sources: true,
           },
         },
       },

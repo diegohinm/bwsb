@@ -29,8 +29,8 @@ import type {
   SocialFeedSort,
   SocialProviderStatus,
   SocialSentiment,
-  SubredditPulseResponse,
-  TickerSocialFeedResponse,
+  PublicSubredditPulseResponse,
+  PublicTickerSocialFeedResponse,
 } from "./socialData.types.js";
 
 /**
@@ -61,7 +61,7 @@ export async function getSubredditPulse(params: {
   timeframe: PulseTimeframe;
   q?: string;
   subreddits?: readonly string[];
-}): Promise<SubredditPulseResponse> {
+}): Promise<PublicSubredditPulseResponse> {
   return getStoredSubredditPulse(params);
 }
 
@@ -74,7 +74,7 @@ export async function getTickerSocialFeed(params: {
   sentiment?: SocialSentiment | "all";
   subreddit?: string | "all";
   sort?: SocialFeedSort;
-}): Promise<TickerSocialFeedResponse> {
+}): Promise<PublicTickerSocialFeedResponse> {
   return getStoredTickerSocialFeed(params);
 }
 

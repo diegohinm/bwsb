@@ -13,6 +13,7 @@ import {
   type ArenaPeriod,
   type ArenaScope,
 } from "../services/arena/arenaPeriods.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * ARENA — four PUBLIC read-only routes and one private one.
@@ -27,6 +28,11 @@ import {
  */
 
 export const arenaRouter = Router();
+
+// Ticker standings are built from Reddit mention aggregates (path-scoped: this router sees all /api traffic).
+arenaRouter.use("/arena/tickers", requireRedditAnalytics);
+arenaRouter.use("/arena/summary", requireRedditAnalytics);
+arenaRouter.use("/arena/me", requireRedditAnalytics);
 
 const MAX_LIMIT = 100;
 

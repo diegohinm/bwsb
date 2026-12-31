@@ -6,6 +6,12 @@ import {
 } from "../../repositories/socialSnapshots.repository.js";
 import { mockSocialDataProvider } from "./socialDataProvider.factory.js";
 import { assemblePulseResponse, assembleTickerFeed } from "./socialData.assemble.js";
+import { getRedditContentPolicy } from "../../config/redditContentPolicy.js";
+import {
+  presentPulseResponse,
+  presentTickerFeedResponse,
+  searchableSocialItem,
+} from "./redditContentPresentation.service.js";
 import { newestRedditItemAt, utcMinute } from "../dashboard/redditCoverage.js";
 import {
   PULSE_TIMEFRAME_MS,
@@ -13,6 +19,8 @@ import {
   type SocialContentType,
   type SocialFeedSort,
   type SocialSentiment,
+  type PublicSubredditPulseResponse,
+  type PublicTickerSocialFeedResponse,
   type SubredditPulseResponse,
   type TickerSocialFeedResponse,
 } from "./socialData.types.js";
@@ -73,13 +81,15 @@ export async function getStoredSubredditPulse(params: {
   timeframe: PulseTimeframe;
   q?: string;
   subreddits?: readonly string[];
-}): Promise<SubredditPulseResponse> {
+}): Promise<PublicSubredditPulseResponse> {
   const selected = resolveEffectiveRedditCommunities(params.subreddits);
 
   // Sorted, so `stocks,wallstreetbets` and `wallstreetbets,stocks` are one entry.
+  // The content-policy version is part of the key: an entry built under one
+  // display policy is never served under another.
   const key =
-    `pulse-db:${params.timeframe}:${[...selected].sort().join(",")}:q=${params.q ?? ""}`;
-  const cached = memoryCache.get<SubredditPulseResponse>(key);
+    `pulse-db:p=${getRedditContentPolicy().version}:${params.timeframe}:${[...selected].sort().join(",")}:q=${params.q ?? ""}`;
+  const cached = memoryCache.get<PublicSubredditPulseResponse>(key);
   if (cached) return cached;
 
   const [items, meta] = await Promise.all([
@@ -106,8 +116,9 @@ export async function getStoredSubredditPulse(params: {
     });
     response.warning = WARN_NO_DATA;
   } else {
+    // The assembly (and its `q` search) sees only text the reader could see.
     response = assemblePulseResponse(
-      items,
+      items.map((i) => searchableSocialItem(i)),
       params.timeframe,
       params.q,
       {
@@ -128,8 +139,10 @@ export async function getStoredSubredditPulse(params: {
   }
 
   response.availableSubreddits = [...ACTIVE_REDDIT_COMMUNITIES];
-  memoryCache.set(key, response, READ_CACHE_SECONDS);
-  return response;
+  // Presented BEFORE it is cached: the cache holds only the public DTO.
+  const shown = presentPulseResponse(response, items);
+  memoryCache.set(key, shown, READ_CACHE_SECONDS);
+  return shown;
 }
 
 /** Ticker social feed rebuilt from stored items. */
@@ -141,11 +154,11 @@ export async function getStoredTickerSocialFeed(params: {
   sentiment?: SocialSentiment | "all";
   subreddit?: string | "all";
   sort?: SocialFeedSort;
-}): Promise<TickerSocialFeedResponse> {
+}): Promise<PublicTickerSocialFeedResponse> {
   const key =
-    `ticker-social-db:${params.ticker}:${params.timeframe}:${params.type ?? "all"}:` +
+    `ticker-social-db:p=${getRedditContentPolicy().version}:${params.ticker}:${params.timeframe}:${params.type ?? "all"}:` +
     `${params.sentiment ?? "all"}:${params.subreddit ?? "all"}:${params.sort ?? "newest"}:${params.q ?? ""}`;
-  const cached = memoryCache.get<TickerSocialFeedResponse>(key);
+  const cached = memoryCache.get<PublicTickerSocialFeedResponse>(key);
   if (cached) return cached;
 
   const subreddit =
@@ -168,7 +181,7 @@ export async function getStoredTickerSocialFeed(params: {
     response = await mockSocialDataProvider.getTickerSocialFeed({ ...params, subreddit: subreddit ?? (ACTIVE_REDDIT_COMMUNITIES.length === 1 ? ACTIVE_REDDIT_COMMUNITIES[0] : "all") });
     response.warning = WARN_NO_DATA;
   } else {
-    response = assembleTickerFeed(items, { ...params, subreddit }, {
+    response = assembleTickerFeed(items.map((i) => searchableSocialItem(i)), { ...params, subreddit }, {
       provider: (meta?.provider ?? items[0]?.provider ?? "mock") as TickerSocialFeedResponse["provider"],
       source: meta?.source ?? items[0]?.source ?? "mock",
       isMock: meta?.isMock ?? true,
@@ -177,6 +190,7 @@ export async function getStoredTickerSocialFeed(params: {
     });
   }
 
-  memoryCache.set(key, response, READ_CACHE_SECONDS);
-  return response;
+  const shown = presentTickerFeedResponse(response, items);
+  memoryCache.set(key, shown, READ_CACHE_SECONDS);
+  return shown;
 }

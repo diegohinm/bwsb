@@ -2,10 +2,7 @@ import type { Prisma } from "@prisma/client";
 
 import { prisma } from "../../lib/prisma.js";
 import { increment } from "../../lib/metrics.js";
-import {
-  canonicalCommentUrl,
-  canonicalRedditUrl,
-} from "../social/redditPermalink.js";
+import { canonicalCommentUrl } from "../social/redditPermalink.js";
 import {
   badgesForComments,
   badgesForPosts,
@@ -21,12 +18,19 @@ import {
 } from "../social/dailyDiscussion.service.js";
 import {
   toAuthorHandle,
-  toPreview,
   toSentiment,
   type DiscussionComment,
   type DiscussionCommentContext,
   type DiscussionPost,
 } from "../../realtime/discussionEvents.js";
+import {
+  analyticsAllowedFor,
+  presentContent,
+  provenancesPermitting,
+  provenancesWithAnalytics,
+  safeRedditLink,
+  type PresentedContent,
+} from "../social/redditContentPresentation.service.js";
 
 /**
  * The Discussion feed's READ path — the initial snapshot a client loads before
@@ -112,13 +116,39 @@ export type DiscussionSnapshot = {
   };
 };
 
-/** `tickers` is a text[]; `has` compiles to the GIN-indexed `@>` operator. */
+/**
+ * `tickers` is a text[]; `has` compiles to the GIN-indexed `@>` operator.
+ *
+ * The ticker association is DERIVED from the text, so a ticker-scoped feed only
+ * selects rows whose provenance is permitted analytics — the selection itself
+ * would otherwise publish the association.
+ */
 function tickerWhere(symbol: string, subreddits?: string[], since?: Date) {
   return {
     tickers: { has: symbol.toUpperCase() },
+    provider: { in: provenancesWithAnalytics() },
     ...(subreddits && subreddits.length > 0 ? { subreddit: { in: subreddits } } : {}),
     ...(since ? { postedAt: { gte: since } } : {}),
   };
+}
+
+/**
+ * Text clauses limited to the providers whose items SHOW that text.
+ *
+ * Searching hidden text and returning only the preview would still answer
+ * "does the part you cannot see contain X?" — repeated, that reconstructs the
+ * hidden part. So a title matches only where titles are displayed (PREVIEW and
+ * above) and a body only under FULL; tickers, subreddit and the pseudonymous
+ * handle stay searchable everywhere an item is shown.
+ */
+function visibleTitle(contains: Prisma.StringFilter<"SocialPosts">): Prisma.SocialPostsWhereInput {
+  return { title: contains, provider: { in: provenancesPermitting("preview") } };
+}
+function visiblePostBody(contains: Prisma.StringFilter<"SocialPosts">): Prisma.SocialPostsWhereInput {
+  return { body: contains, provider: { in: provenancesPermitting("full") } };
+}
+function visibleCommentBody(contains: Prisma.StringFilter<"SocialComments">): Prisma.SocialCommentsWhereInput {
+  return { body: contains, provider: { in: provenancesPermitting("full") } };
 }
 
 /**
@@ -133,8 +163,8 @@ function postSearch(search: NormalizedSearch): Prisma.SocialPostsWhereInput {
   const clauses: Prisma.SocialPostsWhereInput[] = searchTerms(search).flatMap((term) => {
     const contains = { contains: term, mode: "insensitive" as const };
     return [
-      { title: contains },
-      { body: contains },
+      visibleTitle(contains),
+      visiblePostBody(contains),
       { subreddit: contains },
       { authorHash: contains },
     ];
@@ -143,7 +173,7 @@ function postSearch(search: NormalizedSearch): Prisma.SocialPostsWhereInput {
   // A cashtag the catalog recognizes also matches the stored ASSOCIATION, so
   // "$UBER" finds a post that only ever wrote "Uber".
   for (const symbol of search.tickerSymbols) {
-    clauses.push({ tickerLinks: { some: tickerLinkFilter(symbol) } });
+    clauses.push({ tickerLinks: { some: tickerLinkFilter(symbol) }, provider: { in: provenancesWithAnalytics() } });
   }
 
   return { OR: clauses };
@@ -154,15 +184,15 @@ function postSearchTerm(term: string): Prisma.SocialPostsWhereInput {
   const contains = { contains: term, mode: "insensitive" as const };
   return {
     OR: [
-      { title: contains },
-      { body: contains },
+      visibleTitle(contains),
+      visiblePostBody(contains),
       { subreddit: contains },
       { authorHash: contains },
       // Searching "NVDA" must also return a post that only ever said "Nvidia".
       // The association is what the reader sees as a badge, so it is what the
       // search has to honour — matching the raw text alone would return a
       // different set than the one on screen.
-      { tickerLinks: { some: tickerLinkFilter(term) } },
+      { tickerLinks: { some: tickerLinkFilter(term) }, provider: { in: provenancesWithAnalytics() } },
     ],
   };
 }
@@ -170,10 +200,10 @@ function postSearchTerm(term: string): Prisma.SocialPostsWhereInput {
 function commentSearch(search: NormalizedSearch): Prisma.SocialCommentsWhereInput {
   const clauses: Prisma.SocialCommentsWhereInput[] = searchTerms(search).flatMap((term) => {
     const contains = { contains: term, mode: "insensitive" as const };
-    return [{ body: contains }, { subreddit: contains }, { authorHash: contains }];
+    return [visibleCommentBody(contains), { subreddit: contains }, { authorHash: contains }];
   });
   for (const symbol of search.tickerSymbols) {
-    clauses.push({ tickerLinks: { some: tickerLinkFilter(symbol) } });
+    clauses.push({ tickerLinks: { some: tickerLinkFilter(symbol) }, provider: { in: provenancesWithAnalytics() } });
   }
   return { OR: clauses };
 }
@@ -183,10 +213,10 @@ function commentSearchTerm(term: string): Prisma.SocialCommentsWhereInput {
   const contains = { contains: term, mode: "insensitive" as const };
   return {
     OR: [
-      { body: contains },
+      visibleCommentBody(contains),
       { subreddit: contains },
       { authorHash: contains },
-      { tickerLinks: { some: tickerLinkFilter(term) } },
+      { tickerLinks: { some: tickerLinkFilter(term) }, provider: { in: provenancesWithAnalytics() } },
     ],
   };
 }
@@ -287,26 +317,55 @@ export function resolvePermalink(url: string | null, body: string | null): strin
   }
 }
 
+/** The presentation fields every Discussion item carries, from one decision. */
+function presentationFields(shown: PresentedContent) {
+  return {
+    displayMode: shown.displayMode,
+    isTruncated: shown.isTruncated,
+    previewOmitted: shown.previewOmitted,
+    ...(shown.body !== undefined ? { body: shown.body } : {}),
+  };
+}
+
+/**
+ * A post as the public may see it, or NULL when its provenance is not cleared
+ * for display — the caller drops it. Built field by field from the policy's
+ * decision; the stored row is never spread into the response.
+ *
+ * Ticker badges and the sentiment badge are DERIVED from the text, so they are
+ * shown only where analytics are permitted for the item's provenance.
+ */
 export function normalizePost(
   row: PostRow,
   symbol: string,
   tickers: TickerBadge[] = [],
-): DiscussionPost {
+): DiscussionPost | null {
+  const shown = presentContent({
+    kind: "post",
+    provenance: row.provider,
+    title: row.title,
+    body: row.body,
+    authorHandle: toAuthorHandle(row.authorHash),
+  });
+  if (!shown) return null;
+  const derived = analyticsAllowedFor(row.provider);
+  // Ready to use by the client, which never assembles a URL itself.
+  const link = safeRedditLink(resolvePermalink(row.url, row.body));
   return {
     id: row.externalId,
     ticker: symbol.toUpperCase(),
     subreddit: row.subreddit ?? "",
-    author: toAuthorHandle(row.authorHash),
-    title: row.title ?? "",
-    preview: toPreview(row.body),
+    author: shown.authorHandle,
+    title: shown.title,
+    preview: shown.preview,
+    ...presentationFields(shown),
     upvotes: row.score,
     commentCount: row.commentCount,
-    sentiment: toSentiment(row.stance),
-    tickers,
+    sentiment: derived ? toSentiment(row.stance) : null,
+    tickers: derived ? tickers : [],
     flairText: row.flairText,
-    // Ready to use by the client, which never assembles a URL itself.
-    redditUrl: canonicalRedditUrl(resolvePermalink(row.url, row.body)),
-    permalink: resolvePermalink(row.url, row.body),
+    redditUrl: link,
+    permalink: link,
     createdAt: (row.postedAt ?? row.fetchedAt).toISOString(),
   };
 }
@@ -351,7 +410,7 @@ export async function resolveCommentContext(
               { redditId: { in: postIds.map((id) => `t3_${id}`) } },
             ],
           },
-          select: { externalId: true, redditId: true, title: true, url: true, body: true },
+          select: { externalId: true, redditId: true, title: true, url: true, body: true, provider: true },
         })
       : Promise.resolve([]),
     parentIds.length > 0
@@ -363,6 +422,7 @@ export async function resolveCommentContext(
             body: true,
             url: true,
             redditId: true,
+            provider: true,
           },
         })
       : Promise.resolve([]),
@@ -382,20 +442,32 @@ export async function resolveCommentContext(
     const post = row.postExternalId ? postByKey.get(row.postExternalId) : undefined;
     const parent = row.parentCommentId ? parentByKey.get(row.parentCommentId) : undefined;
 
+    // Each parent is presented under ITS OWN provenance: a comment cleared for
+    // display does not carry its thread's title or its parent's text with it.
+    const shownPost = post
+      ? presentContent({ kind: "post", provenance: post.provider, title: post.title, body: post.body })
+      : null;
+    const shownParent = parent
+      ? presentContent({
+          kind: "comment",
+          provenance: parent.provider,
+          body: parent.body,
+          authorHandle: toAuthorHandle(parent.authorHash),
+        })
+      : null;
+    const postUrl = post ? safeRedditLink(resolvePermalink(post.url, post.body)) : null;
     out.set(row.externalId, {
       // An empty title is not a title. Posts store "" when the source had none,
       // and rendering a "POST:" line with nothing after it is worse than none.
-      postTitle: post?.title && post.title.trim().length > 0 ? post.title : null,
-      postUrl: post ? canonicalRedditUrl(resolvePermalink(post.url, post.body)) : null,
-      parent: parent
+      postTitle: shownPost?.title && shownPost.title.trim().length > 0 ? shownPost.title : null,
+      postUrl: shownPost ? postUrl : null,
+      parent: parent && shownParent
         ? {
             id: parent.externalId,
-            author: toAuthorHandle(parent.authorHash),
-            preview: toPreview(parent.body),
-            redditUrl: canonicalCommentUrl(
-              resolvePermalink(parent.url, parent.body),
-              post ? canonicalRedditUrl(resolvePermalink(post.url, post.body)) : null,
-              parent.redditId,
+            author: shownParent.authorHandle,
+            preview: shownParent.preview,
+            redditUrl: safeRedditLink(
+              canonicalCommentUrl(resolvePermalink(parent.url, parent.body), postUrl, parent.redditId),
             ),
           }
         : null,
@@ -412,13 +484,22 @@ export const EMPTY_COMMENT_CONTEXT: DiscussionCommentContext = {
   parent: null,
 };
 
+/** A comment as the public may see it, or NULL (dropped). See normalizePost. */
 export function normalizeComment(
   row: CommentRow,
   symbol: string,
   tickers: TickerBadge[] = [],
   parentUrl: string | null = null,
   context: DiscussionCommentContext = EMPTY_COMMENT_CONTEXT,
-): DiscussionComment {
+): DiscussionComment | null {
+  const shown = presentContent({
+    kind: "comment",
+    provenance: row.provider,
+    body: row.body,
+    authorHandle: toAuthorHandle(row.authorHash),
+  });
+  if (!shown) return null;
+  const derived = analyticsAllowedFor(row.provider);
   return {
     id: row.externalId,
     ticker: symbol.toUpperCase(),
@@ -430,23 +511,22 @@ export function normalizeComment(
     // renders a comment without it instead of failing the request.
     context,
     subreddit: row.subreddit ?? "",
-    author: toAuthorHandle(row.authorHash),
-    preview: toPreview(row.body),
+    author: shown.authorHandle,
+    preview: shown.preview,
+    ...presentationFields(shown),
     score: row.score,
     // `social_comments` has no reply-count column; null means "not recorded",
     // and the UI omits the figure rather than printing 0.
     replyCount: null,
-    sentiment: toSentiment(row.stance),
-    tickers,
+    sentiment: derived ? toSentiment(row.stance) : null,
+    tickers: derived ? tickers : [],
     flairText: row.flairText,
     // The comment's own permalink when one was stored; otherwise the parent
     // thread, which is the right page rather than a fabricated anchor.
-    redditUrl: canonicalCommentUrl(
-      resolvePermalink(row.url, row.body),
-      parentUrl,
-      row.redditId,
+    redditUrl: safeRedditLink(
+      canonicalCommentUrl(resolvePermalink(row.url, row.body), parentUrl, row.redditId),
     ),
-    permalink: resolvePermalink(row.url, row.body),
+    permalink: safeRedditLink(resolvePermalink(row.url, row.body)),
     createdAt: (row.postedAt ?? row.fetchedAt).toISOString(),
   };
 }
@@ -550,11 +630,17 @@ export async function findLatestDailyDiscussionThread(
       externalId: true,
       redditId: true,
       title: true,
+      provider: true,
       postedAt: true,
       fetchedAt: true,
     },
   });
   if (!row) return null;
+  // The thread's title is Reddit content like any other: shown only as the
+  // policy allows for the thread's own provenance, and the thread is not
+  // reported at all when that provenance is not cleared for display.
+  const shown = presentContent({ kind: "post", provenance: row.provider, title: row.title });
+  if (!shown) return null;
 
   return {
     // THE REDDIT ID, NOT THE ROW'S external_id.
@@ -573,7 +659,7 @@ export async function findLatestDailyDiscussionThread(
     // `external_id` on the bare Reddit id already, so the two agree there and
     // either value works.
     postId: bareRedditId(row.redditId) ?? row.externalId,
-    title: row.title ?? "",
+    title: shown.title ?? "",
     createdAt: (row.postedAt ?? row.fetchedAt).toISOString(),
   };
 }
@@ -637,7 +723,9 @@ export async function readGlobalDiscussion(
     ...(!dailyMode && query.subreddits && query.subreddits.length > 0
       ? { subreddit: { in: query.subreddits } }
       : {}),
-    ...(sentiment !== "all" ? { stance: sentiment } : {}),
+    // Sentiment is derived: filtering on it is only offered over rows whose
+    // provenance is permitted analytics, or the filter would reveal it.
+    ...(sentiment !== "all" ? { stance: sentiment, provider: { in: provenancesWithAnalytics() } } : {}),
     ...(query.from || query.to
       ? {
           postedAt: {
@@ -729,21 +817,23 @@ export async function readGlobalDiscussion(
   // no user action can trigger a lookup.
   const commentContext = await resolveCommentContext(commentRows);
 
+  // An item whose provenance is not cleared for display is dropped HERE, before
+  // anything else can serialize it.
   const items: FeedItem[] = [
-    ...postRows.map((r) => ({
-      kind: "post" as const,
-      ...normalizePost(r, primary(r.tickers), postBadges.get(r.id) ?? []),
-    })),
-    ...commentRows.map((r) => ({
-      kind: "comment" as const,
-      ...normalizeComment(
+    ...postRows.flatMap((r) => {
+      const post = normalizePost(r, primary(r.tickers), postBadges.get(r.id) ?? []);
+      return post ? [{ kind: "post" as const, ...post }] : [];
+    }),
+    ...commentRows.flatMap((r) => {
+      const comment = normalizeComment(
         r,
         primary(r.tickers),
         commentBadges.get(r.id) ?? [],
         null,
         commentContext.get(r.externalId) ?? EMPTY_COMMENT_CONTEXT,
-      ),
-    })),
+      );
+      return comment ? [{ kind: "comment" as const, ...comment }] : [];
+    }),
   ];
 
   // Posts and comments are fetched separately, so the merged list is re-sorted
@@ -832,16 +922,20 @@ export async function readDiscussion(query: DiscussionQuery): Promise<Discussion
 
   const commentContext = await resolveCommentContext(commentRows);
 
-  const posts = postRows.map((r) => normalizePost(r, symbol, postBadges.get(r.id) ?? []));
-  const comments = commentRows.map((r) =>
-    normalizeComment(
-      r,
-      symbol,
-      commentBadges.get(r.id) ?? [],
-      null,
-      commentContext.get(r.externalId) ?? EMPTY_COMMENT_CONTEXT,
-    ),
-  );
+  const posts = postRows
+    .map((r) => normalizePost(r, symbol, postBadges.get(r.id) ?? []))
+    .filter((p): p is DiscussionPost => p !== null);
+  const comments = commentRows
+    .map((r) =>
+      normalizeComment(
+        r,
+        symbol,
+        commentBadges.get(r.id) ?? [],
+        null,
+        commentContext.get(r.externalId) ?? EMPTY_COMMENT_CONTEXT,
+      ),
+    )
+    .filter((c): c is DiscussionComment => c !== null);
 
   const providers = [
     ...new Set(

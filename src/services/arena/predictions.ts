@@ -2,6 +2,12 @@ import { attach } from "../../community/profiles.js";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import type { Request } from "express";
+import { toAuthorHandle } from "../../realtime/discussionEvents.js";
+import {
+  provenancesPermitting,
+  safeRedditLink,
+  usernamesAllowedFor,
+} from "../social/redditContentPresentation.service.js";
 
 export function offset(page: unknown) {
   return (Math.min(100000, Math.max(1, Math.floor(Number(page) || 1))) - 1) * 25;
@@ -38,8 +44,16 @@ export async function predictions(req: Request) {
   }
   const top = q.sort === "top";
   if (top) filters.push(Prisma.sql`score>0 AND status IN ('won','lost')`);
-  return attach(
-    await prisma.$queryRaw<{ owner: string | null; handle: string }[]>`
+  // A Banbet is a record DERIVED from Reddit comments: listed only where its
+  // provenance is cleared for at least METADATA_ONLY. Filtered in SQL so a
+  // page is still 25 rows, not 25 minus whatever was withheld.
+  filters.push(
+    Prisma.sql`(source='yolopulse' OR provenance = ANY(${provenancesPermitting("metadata_only")}::text[]))`,
+  );
+  const rows = await attach(
+    await prisma.$queryRaw<
+      { owner: string | null; handle: string; source: string; provenance: string | null; user_hash: string | null; url: string | null; resultUrl: string | null; redditAuthor: string | null }[]
+    >`
  WITH bets AS (
  SELECT b.id,'yolopulse' AS source,b.user_id AS owner,
  'Trader'::text AS handle,NULL::text AS avatar,
@@ -48,7 +62,8 @@ export async function predictions(req: Request) {
  -- outcome yet (see betResolution.service): shown as such, never as running.
  CASE WHEN b.status='active' AND b.expires_at<=now() THEN 'pending_verification' ELSE b.status END AS status,b.created_at AS created,b.expires_at AS expires,b.score_delta AS score,NULL::text AS url,b.resolved_at AS resolved,b.scoring_version AS version,NULL::int AS duration,false AS estimated,
  NULL::text AS result_url,
- 'yolopulse_entry'::text AS published_source
+ 'yolopulse_entry'::text AS published_source,
+ NULL::text AS provenance,NULL::text AS user_hash
  FROM yolo_bets b JOIN app_users u ON u.id=b.user_id
  UNION ALL
  SELECT b.id,'banbet',a.user_id,
@@ -69,7 +84,8 @@ export async function predictions(req: Request) {
  -- WHERE THE PUBLICATION TIME COMES FROM. created_at is the posted_at of the
  -- bot's Reddit confirmation (banbetIngest: never the fetch time), or, for a
  -- record rebuilt from an outcome alone, resolution minus the bot's duration.
- CASE WHEN b.created_at_estimated THEN 'estimated_from_outcome' ELSE 'reddit_confirmation' END
+ CASE WHEN b.created_at_estimated THEN 'estimated_from_outcome' ELSE 'reddit_confirmation' END,
+ b.provider,b.username_hash
  FROM wsb_banbets b LEFT JOIN reddit_accounts a
  ON a.verification_status='verified' AND a.reddit_username_normalized=lower(trim(b.display_username))
  AND a.verified_at IS NOT NULL
@@ -77,6 +93,7 @@ export async function predictions(req: Request) {
  WHERE confirmation='confirmed' AND NOT b.is_mock
  ), moves AS (SELECT *,CASE WHEN entry>0 THEN 100*(target-entry)/entry END AS move FROM bets)
  SELECT owner,id,source,handle,avatar,ticker,entry::float,target::float,status,created,expires,score::float,url,move::float,resolved,version,duration,estimated,
+ provenance,user_hash,
  created AS "publishedAt",published_source AS "publishedAtSource",
  result_url AS "resultUrl",
  CASE WHEN source='yolopulse' THEN ARRAY(
@@ -88,4 +105,29 @@ export async function predictions(req: Request) {
  ORDER BY ${top ? Prisma.sql`score DESC,` : Prisma.empty} "publishedAt" DESC,id,source
  LIMIT ${q.preview === "1" ? 5 : 26} OFFSET ${offset(q.page)}`,
   );
+  return rows.map(presentBanbetFeedRow);
+}
+
+/**
+ * The public form of one feed row. A Banbet's Reddit username is shown only
+ * where its provenance is permitted usernames; otherwise the stable
+ * pseudonymous handle from its hash. A Banbet a verified YOLOPulse member
+ * linked to their own account keeps that member's identity (`owner` was set),
+ * which is theirs to show. Links are validated; provenance and hash never
+ * leave this function.
+ */
+function presentBanbetFeedRow<T extends { source: string; provenance: string | null; user_hash: string | null; url: string | null; resultUrl: string | null; redditAuthor: string | null; handle: string; identity?: unknown }>(
+  row: T,
+): Omit<T, "provenance" | "user_hash"> {
+  const { provenance, user_hash, ...rest } = row;
+  if (rest.source !== "banbet") return rest;
+  const linked = rest.identity !== undefined && rest.identity !== null;
+  const names = usernamesAllowedFor(provenance);
+  return {
+    ...rest,
+    handle: linked || names ? rest.handle : toAuthorHandle(user_hash),
+    redditAuthor: linked && names ? rest.redditAuthor : null,
+    url: safeRedditLink(rest.url),
+    resultUrl: safeRedditLink(rest.resultUrl),
+  };
 }

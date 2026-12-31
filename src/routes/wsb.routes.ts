@@ -24,6 +24,7 @@ import {
   type DurationFilter,
   type OptionSort,
 } from "../services/wsb/wsb.types.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * WSB WORKSPACE — public, read-only.
@@ -81,6 +82,7 @@ const BAD_TIMEFRAME = `Unsupported timeframe. Use one of: ${WSB_TIMEFRAMES.join(
  */
 wsbRouter.get(
   "/wsb/portfolio/summary",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const timeframe = readTimeframe(req.query.timeframe);
     if (!timeframe) return fail(res, BAD_TIMEFRAME, 400);
@@ -99,6 +101,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/portfolio/options",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const timeframe = readTimeframe(req.query.timeframe);
     if (!timeframe) return fail(res, BAD_TIMEFRAME, 400);
@@ -119,6 +122,7 @@ wsbRouter.get(
 /** GET /api/wsb/portfolio/stocks?timeframe=&page=&limit= */
 wsbRouter.get(
   "/wsb/portfolio/stocks",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const timeframe = readTimeframe(req.query.timeframe);
     if (!timeframe) return fail(res, BAD_TIMEFRAME, 400);
@@ -137,6 +141,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/portfolio/crypto",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const timeframe = readTimeframe(req.query.timeframe);
     if (!timeframe) return fail(res, BAD_TIMEFRAME, 400);
@@ -158,6 +163,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/banbets/activity",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const { page, limit } = pagination(req.query);
     const section = oneOf<BanbetSection>(
@@ -192,6 +198,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/banbets/overview",
+  requireRedditAnalytics,
   asyncHandler(async (_req, res) => {
     const { data, meta } = await getBanbetOverview();
     return res.json({ data, meta });
@@ -206,6 +213,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/banbets/me",
+  requireRedditAnalytics,
   requireAuth,
   asyncHandler(async (req, res) => {
     const { limit } = pagination(req.query);
@@ -222,6 +230,7 @@ wsbRouter.get(
  */
 wsbRouter.get(
   "/wsb/banbets/board",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const { limit } = pagination(req.query);
     const { data, meta } = await getBanbetBoard(limit);

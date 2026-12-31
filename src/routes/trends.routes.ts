@@ -3,8 +3,12 @@ import { Router } from "express";
 import { ok, asyncHandler } from "../lib/response.js";
 import { metricsRepository } from "../repositories/metrics.repository.js";
 import { computeBreadth } from "../services/scoring/breadthConcentration.service.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const trendsRouter = Router();
+
+// Every trend is a statistic derived from stored Reddit content (path-scoped: this router sees all /api traffic).
+trendsRouter.use("/trends", requireRedditAnalytics);
 
 // Map public trend routes to internal classification names.
 const CLASSIFICATION: Record<string, string> = {

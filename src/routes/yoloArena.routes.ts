@@ -3,7 +3,7 @@ import { banbetSync } from '../services/arena/banbetCoverage.service.js';
 import { predictions } from '../services/arena/predictions.js';
 import { optionalAuth } from '../middleware/optionalAuth.js';
 import { championships } from './championships.js';
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 
 import { asyncHandler, ok } from "../lib/response.js";
 import { rateLimit } from "../middleware/rateLimit.js";
@@ -26,6 +26,7 @@ import {
 import { isYoloPeriod, YOLO_PERIODS, type YoloPeriod } from "../services/arena/yoloPeriods.js";
 import { createYoloBet, previewYoloBet } from "../services/arena/yoloBetCreate.service.js";
 import { YOLO_SCORE_CONFIG, YOLO_SCORING_VERSION } from "../services/arena/yoloScore.config.js";
+import { provenancesPermitting, requireRedditAnalytics, safeRedditLink } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * YOLO ARENA — leaderboards (public) and bet placement (authenticated).
@@ -40,6 +41,20 @@ import { YOLO_SCORE_CONFIG, YOLO_SCORING_VERSION } from "../services/arena/yoloS
  */
 
 export const yoloArenaRouter = Router();
+
+/**
+ * Standings built from Banbets (or mixing them in, as the global board does)
+ * are statistics derived from Reddit: they need analytics permission. The
+ * native YOLOPulse board does not — those bets were placed here.
+ */
+const banbetAnalyticsGate: RequestHandler = (req, res, next) => {
+  // readType defaults to "banbet": an unqualified request IS the Banbet board.
+  if (req.query.type === "global" || readType(req.query.type) === "banbet") {
+    requireRedditAnalytics(req, res, next);
+    return;
+  }
+  next();
+};
 yoloArenaRouter.use("/arena/tournaments", championships);
 
 /**
@@ -91,6 +106,7 @@ function readDirection(raw: unknown): "asc" | "desc" | undefined {
  */
 yoloArenaRouter.get(
   "/arena/leaderboard",
+  banbetAnalyticsGate,
   asyncHandler(async (req, res) => {
     const type = readType(req.query.type);
     const period = readPeriod(req.query.period);
@@ -143,6 +159,7 @@ yoloArenaRouter.get(
  */
 yoloArenaRouter.get(
   "/arena/banbets/user/:handle",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const handle = String(req.params.handle ?? "");
     const page = Math.max(1, Number(firstString(req.query.page) ?? 1) || 1);
@@ -178,6 +195,7 @@ yoloArenaRouter.get(
 /** GET /api/arena/summary-cards?type=&period= — the four cards. Public. */
 yoloArenaRouter.get(
   "/arena/summary-cards",
+  banbetAnalyticsGate,
   asyncHandler(async (req, res) => {
     const type = readType(req.query.type);
     const period = readPeriod(req.query.period);
@@ -251,8 +269,18 @@ yoloArenaRouter.get(
     const rows = await prisma.wsbBanbets.findMany({
       where: {
         confirmation: "confirmed",
+        // Derived from Reddit comments: only provenances cleared for display.
+        provider: { in: provenancesPermitting("metadata_only") },
         ...(wanted ? { status: { in: wanted } } : {}),
         ...(search ? { ticker: { contains: search } } : {}),
+      },
+      // Exactly the columns serialized below. An implicit SELECT * names every
+      // column of the current schema, so a deploy ahead of its migrations
+      // failed here on a column this response never used (P2022).
+      select: {
+        id: true, ticker: true, side: true, entryPrice: true, targetPrice: true, status: true,
+        createdAt: true, expiresAt: true, resolvedAt: true, difficulty: true, rawScore: true,
+        scoreDelta: true, sourceUrl: true, scoringVersion: true,
       },
       orderBy: { createdAt: "desc" },
       take: limit,
@@ -271,7 +299,7 @@ yoloArenaRouter.get(
         difficulty: b.difficulty === null ? null : Number(b.difficulty),
         rawScore: b.rawScore === null ? null : Number(b.rawScore),
         scoreDelta: b.scoreDelta === null ? null : Number(b.scoreDelta),
-        sourceUrl: b.sourceUrl,
+        sourceUrl: safeRedditLink(b.sourceUrl),
         scoringVersion: b.scoringVersion,
       })),
       meta: { type, status },

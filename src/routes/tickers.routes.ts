@@ -24,6 +24,14 @@ import { metricsRepository } from "../repositories/metrics.repository.js";
 import { alertsRepository } from "../repositories/alerts.repository.js";
 import { marketRepository } from "../repositories/market.repository.js";
 import { backtestsRepository } from "../repositories/backtests.repository.js";
+import {
+  analyticsAllowedFor,
+  presentContent,
+  redditAnalyticsPermission,
+  requireRedditAnalytics,
+  safeRedditLink,
+  sendRedditUnavailable,
+} from "../services/social/redditContentPresentation.service.js";
 
 export const tickersRouter = Router();
 
@@ -47,6 +55,11 @@ tickersRouter.get(
     const q = typeof req.query.q === "string" ? req.query.q.trim() || undefined : undefined;
     if (req.query.sort !== "popular") {
       return ok(res, await tickersRepository.listAll(q));
+    }
+    // The popular ordering IS a Reddit-derived ranking; the catalog above is not.
+    const permission = await redditAnalyticsPermission();
+    if (!permission.allowed) {
+      return sendRedditUnavailable(res, "reddit_analytics_disabled", permission.reason ?? undefined);
     }
 
     // An unsupported window falls back to the default rather than 400-ing: a
@@ -94,6 +107,7 @@ tickersRouter.get(
  */
 tickersRouter.get(
   "/tickers/mentions-trend",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const rawTf = typeof req.query.timeframe === "string" ? req.query.timeframe : "24h";
     const timeframe = isPulseTimeframe(rawTf) ? rawTf : "24h";
@@ -188,6 +202,17 @@ tickersRouter.get(
       }
     };
 
+    // The Reddit-derived sections are WITHHELD — not queried at all — unless
+    // analytics are permitted; market sections are served either way. Withheld
+    // sections are named, so the page says why they are empty.
+    const permission = await redditAnalyticsPermission();
+    const withheld: string[] = [];
+    const social = <T>(section: string, p: () => Promise<T>, fallback: T): Promise<T> => {
+      if (permission.allowed) return safe(section, p(), fallback);
+      withheld.push(section);
+      return Promise.resolve(fallback);
+    };
+
     const [
       market,
       metrics,
@@ -202,20 +227,20 @@ tickersRouter.get(
       catalysts,
     ] = await Promise.all([
       safe("market", marketRepository.latestSnapshot(symbol), null),
-      safe("metrics", metricsRepository.latest5mForTicker(symbol), null),
-      safe("stance_split", mentionsRepository.stanceSplit(symbol, socialSince), [] as unknown[]),
-      safe("positioning", metricsRepository.positioningForTicker(symbol), null),
-      safe("pump_coordination", metricsRepository.pumpForTicker(symbol), null),
-      safe("narratives", tickersRepository.narratives(symbol), [] as unknown[]),
-      safe("dd_quality", tickersRepository.ddQuality(symbol), [] as unknown[]),
+      social("metrics", () => metricsRepository.latest5mForTicker(symbol), null),
+      social("stance_split", () => mentionsRepository.stanceSplit(symbol, socialSince), [] as unknown[]),
+      social("positioning", () => metricsRepository.positioningForTicker(symbol), null),
+      social("pump_coordination", () => metricsRepository.pumpForTicker(symbol), null),
+      social("narratives", () => tickersRepository.narratives(symbol), [] as unknown[]),
+      social("dd_quality", () => tickersRepository.ddQuality(symbol), [] as unknown[]),
       // The SAME window as every other social aggregate here: only items posted
       // inside [socialSince, socialUntil], bucketed by UTC day.
-      safe(
+      social(
         "mentions_over_time",
-        tickersRepository.dailyMetrics(symbol, { since: new Date(socialSince), until: socialUntil }),
+        () => tickersRepository.dailyMetrics(symbol, { since: new Date(socialSince), until: socialUntil }),
         [] as unknown[],
       ),
-      safe("alerts", alertsRepository.forTicker(symbol), [] as unknown[]),
+      social("alerts", () => alertsRepository.forTicker(symbol), [] as unknown[]),
       safe("short_interest", marketRepository.shortInterest(symbol), null),
       safe("catalysts", marketRepository.catalystsForTicker(symbol), [] as unknown[]),
     ]);
@@ -244,7 +269,11 @@ tickersRouter.get(
       short_interest: shortInterest,
       catalysts,
       // Sections whose query failed and were served empty. [] when all loaded.
-      unavailable_sections: unavailable,
+      unavailable_sections: [...unavailable, ...withheld],
+      // Sections not served because Reddit analytics are not permitted.
+      withheld_sections: withheld.length > 0
+        ? { reason: "reddit_analytics_disabled", sections: withheld }
+        : null,
       disclaimer: "Signals are informational only, not investment advice.",
     });
   }),
@@ -264,6 +293,7 @@ tickersRouter.get(
  */
 tickersRouter.get(
   "/tickers/:ticker/reddit-mention-sentiment",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const range = isMentionRange(req.query.range) ? req.query.range : "24h";
     const subreddits = effectiveCommunitiesFromQuery(typeof req.query.subreddits === "string" ? req.query.subreddits : null);
@@ -296,6 +326,7 @@ function intQuery(value: unknown, fallback: number): number {
  */
 tickersRouter.get(
   "/tickers/:ticker/mentions",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const limit = intQuery(req.query.limit, MENTIONS_PAGE_MAX);
     const offset = intQuery(req.query.offset, 0);
@@ -310,8 +341,32 @@ tickersRouter.get(
       limit: limit + 1,
       offset,
     });
+    // Built field by field from an allowlist: each title is presented under the
+    // provenance its post was stored from, the link validated. A mention whose
+    // post is not cleared for display, or not permitted analytics, is omitted.
+    const data = rows.slice(0, limit).flatMap((r) => {
+      const sources = Array.isArray(r.sources) ? (r.sources as string[]) : [];
+      if (!analyticsAllowedFor(sources)) return [];
+      const shown = presentContent({ kind: "post", provenance: sources, title: r.title as string | null });
+      if (!shown) return [];
+      return [{
+        id: r.id,
+        ticker: r.ticker,
+        reddit_post_id: r.reddit_post_id,
+        pump_language_score: r.pump_language_score,
+        narrative_type: r.narrative_type,
+        created_at: r.created_at,
+        subreddit: r.subreddit,
+        score: r.score,
+        num_comments: r.num_comments,
+        reddit_created_at: r.reddit_created_at,
+        title: shown.title,
+        permalink: safeRedditLink(r.permalink as string | null),
+        display_mode: shown.displayMode,
+      }];
+    });
     return res.json({
-      data: rows.slice(0, limit),
+      data,
       meta: { limit, offset, has_more: rows.length > limit },
     });
   }),
@@ -320,6 +375,7 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/bets — structured bets for a ticker. */
 tickersRouter.get(
   "/tickers/:ticker/bets",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await betsRepository.forTicker(req.params.ticker.toUpperCase())),
   ),
@@ -328,6 +384,7 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/positioning — latest positioning index. */
 tickersRouter.get(
   "/tickers/:ticker/positioning",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await metricsRepository.positioningForTicker(req.params.ticker.toUpperCase())),
   ),
@@ -336,6 +393,7 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/alerts — alerts for a ticker. */
 tickersRouter.get(
   "/tickers/:ticker/alerts",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await alertsRepository.forTicker(req.params.ticker.toUpperCase())),
   ),
@@ -344,6 +402,7 @@ tickersRouter.get(
 /** GET /api/tickers/:ticker/narratives — narrative events + transitions. */
 tickersRouter.get(
   "/tickers/:ticker/narratives",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) =>
     ok(res, await metricsRepository.narrativesForTicker(req.params.ticker.toUpperCase())),
   ),

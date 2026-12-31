@@ -11,6 +11,7 @@ import { marketRepository } from "../../repositories/market.repository.js";
 import { metricsRepository } from "../../repositories/metrics.repository.js";
 import { mentionsRepository } from "../../repositories/mentions.repository.js";
 import { alertsRepository } from "../../repositories/alerts.repository.js";
+import { useTestRedditPolicy } from "../../services/social/__tests__/redditPolicyFixture.js";
 
 /**
  * Regression (audit 2026-12-21, QA-004): `GET /api/tickers/:t/overview?timeframe=24h`
@@ -18,7 +19,8 @@ import { alertsRepository } from "../../repositories/alerts.repository.js";
  * the social window and then called `dailyMetrics(symbol, 14)` without it.
  * Every windowed social field must be bounded by the requested timeframe.
  *
- * No database: every repository the route reads is stubbed.
+ * No database: every repository the route reads is stubbed. Runs under a test
+ * policy that permits Reddit analytics; the last case runs without it.
  */
 
 type Stubbed = Record<string, unknown>;
@@ -31,12 +33,14 @@ function stub(target: object, key: string, fn: unknown) {
 
 let dailyCalls: Array<unknown> = [];
 let stanceSince: string[] = [];
+let restorePolicy: () => void = () => {};
 
 describe("GET /tickers/:ticker/overview — social window", () => {
   let server: Server;
   let baseUrl: string;
 
   before(async () => {
+    restorePolicy = useTestRedditPolicy();
     stub(tickersRepository, "findByTicker", async (symbol: string) => ({ ticker: symbol, company_name: "Test" }));
     stub(tickersRepository, "narratives", async () => []);
     stub(tickersRepository, "ddQuality", async () => []);
@@ -66,6 +70,7 @@ describe("GET /tickers/:ticker/overview — social window", () => {
 
   after(async () => {
     for (const [target, key, value] of originals.reverse()) target[key] = value;
+    restorePolicy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -95,4 +100,24 @@ describe("GET /tickers/:ticker/overview — social window", () => {
       assert.equal(declared.bucket, "utc_day");
     });
   }
+
+  it("withholds every Reddit-derived section, without querying it, when analytics are not permitted", async () => {
+    restorePolicy();
+    restorePolicy = useTestRedditPolicy({ analytics: false });
+    dailyCalls = [];
+    stanceSince = [];
+    const res = await fetch(`${baseUrl}/tickers/RDDT/overview?timeframe=24h`);
+    assert.equal(res.status, 200, "market sections are still served");
+    const body = (await res.json()) as {
+      data: { withheld_sections: { reason: string; sections: string[] } | null; unavailable_sections: string[]; mentions_over_time: unknown[] };
+    };
+    assert.equal(dailyCalls.length, 0, "the social aggregate is not even queried");
+    assert.equal(stanceSince.length, 0);
+    assert.equal(body.data.withheld_sections?.reason, "reddit_analytics_disabled");
+    for (const section of ["metrics", "stance_split", "mentions_over_time", "narratives", "alerts"]) {
+      assert.ok(body.data.withheld_sections?.sections.includes(section), section);
+      assert.ok(body.data.unavailable_sections.includes(section), section);
+    }
+    assert.deepEqual(body.data.mentions_over_time, []);
+  });
 });

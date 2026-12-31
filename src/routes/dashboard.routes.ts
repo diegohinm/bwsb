@@ -8,6 +8,11 @@ import { getDashboardTickerStrip, type TickerStripResponse } from "../services/d
 import { getDashboardMarketPulse } from "../services/dashboard/marketPulse.service.js";
 import { getDashboardTrendingTickers } from "../services/dashboard/trendingTickers.service.js";
 import { isPulseTimeframe, PULSE_TIMEFRAMES } from "../services/social/index.js";
+import {
+  analyticsAllowedFor,
+  presentSocialItem,
+  requireRedditAnalytics,
+} from "../services/social/redditContentPresentation.service.js";
 
 export const dashboardRouter = Router();
 
@@ -44,6 +49,8 @@ function firstString(value: unknown): string | undefined {
  */
 dashboardRouter.get(
   "/dashboard/ticker-strip",
+  // Rankings and pulse are statistics derived from stored Reddit content.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const rawTimeframe = req.query.timeframe ?? "24h";
     if (!isPulseTimeframe(rawTimeframe)) {
@@ -87,6 +94,8 @@ const TRENDING_DEFAULT_LIMIT = 5;
  */
 dashboardRouter.get(
   "/dashboard/trending-tickers",
+  // Rankings and pulse are statistics derived from stored Reddit content.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const rawTimeframe = req.query.timeframe ?? "24h";
     if (!isPulseTimeframe(rawTimeframe)) {
@@ -126,6 +135,8 @@ dashboardRouter.get(
  */
 dashboardRouter.get(
   "/dashboard/market-pulse",
+  // Rankings and pulse are statistics derived from stored Reddit content.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const rawTimeframe = req.query.timeframe ?? "24h";
     if (!isPulseTimeframe(rawTimeframe)) {
@@ -153,6 +164,7 @@ dashboardRouter.get(
 // expose public excerpts from items carrying a stored ticker association.
 dashboardRouter.get(
   "/dashboard/top-mentions/:symbol",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const ticker = req.params.symbol.toUpperCase();
     if (!/^[A-Z0-9][A-Z0-9.\-^]{0,14}$/.test(ticker)) return fail(res, "Invalid symbol", 400);
@@ -160,14 +172,24 @@ dashboardRouter.get(
     const since = new Date(now - 86_400_000).toISOString();
     const items = await readSocialItems({ ticker, sinceIso: since, limit: 200 });
     const real = items.filter(item => item.provider !== "mock" && Date.parse(item.createdAt) <= now);
+    // Each mention is presented under its own provenance: a post shows its
+    // permitted title, a comment its bounded excerpt, and an item not cleared
+    // for display (or removed on Reddit) is not listed. Only items whose
+    // provenance is permitted analytics count — the ticker match is derived.
     const mentions = real
-      .map(item => ({
-        subreddit: item.subreddit,
-        excerpt: (item.title?.trim() || item.text?.trim() || "").slice(0, 200),
-        score: item.score ?? null,
-        url: item.url && /^https:\/\/(?:[\w-]+\.)?reddit\.com\/r\//i.test(item.url) ? item.url : null,
-      }))
-      .filter(item => item.excerpt && !/^\[(deleted|removed)\]$/i.test(item.excerpt))
+      .flatMap(item => {
+        const shown = analyticsAllowedFor(item.provider) ? presentSocialItem(item) : null;
+        if (!shown || shown.previewOmitted === "deleted") return [];
+        return [{
+          subreddit: item.subreddit,
+          kind: item.type === "comment" ? "comment" as const : "post" as const,
+          excerpt: shown.title || shown.preview,
+          isTruncated: shown.title ? false : shown.isTruncated,
+          displayMode: shown.displayMode,
+          score: item.score ?? null,
+          url: shown.url,
+        }];
+      })
       .sort((a,b) => (b.score ?? -Infinity) - (a.score ?? -Infinity))
       .slice(0, 2);
     // Provenance for the panel's tooltip: the window, who supplied the items,

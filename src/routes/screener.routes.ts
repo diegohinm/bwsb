@@ -4,8 +4,12 @@ import { ok, asyncHandler } from "../lib/response.js";
 import { metricsRepository } from "../repositories/metrics.repository.js";
 import { marketRepository } from "../repositories/market.repository.js";
 import { betsRepository, VERIFICATION_RANK } from "../repositories/bets.repository.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const screenerRouter = Router();
+
+// The screener ranks by Reddit-derived metrics (path-scoped: this router sees all /api traffic).
+screenerRouter.use("/screener", requireRedditAnalytics);
 
 interface ScreenerRow {
   ticker: string;

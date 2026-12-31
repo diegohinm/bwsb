@@ -6,6 +6,7 @@ import { env } from "../config/env.js";
 import { discussionHub, GLOBAL_SCOPE } from "./discussionHub.js";
 import { discussionSource } from "./discussionSource.js";
 import type { DiscussionFrame } from "./discussionEvents.js";
+import { getRedditContentPolicy } from "../config/redditContentPolicy.js";
 
 /**
  * WEBSOCKET TRANSPORT for the Discussion feed.
@@ -89,6 +90,12 @@ export function attachDiscussionSocket(server: Server): WebSocketServer {
 
   wss.on("connection", (raw, request) => {
     const socket = raw as Live;
+    // The upgrade never passes through Express, so the route guard cannot see
+    // it: the same policy is applied here. 1008 = policy violation.
+    if (getRedditContentPolicy().displayMode === "disabled") {
+      socket.close(1008, "reddit_content_disabled");
+      return;
+    }
     socket.isAlive = true;
     socket.on("pong", () => {
       socket.isAlive = true;

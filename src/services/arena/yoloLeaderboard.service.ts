@@ -2,6 +2,8 @@ import { identities } from '../../community/profiles.js';
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../../lib/prisma.js";
+import { toAuthorHandle } from "../../realtime/discussionEvents.js";
+import { usernamesAllowedFor } from "../social/redditContentPresentation.service.js";
 import { YOLO_SCORE_CONFIG } from "./yoloScore.config.js";
 import { yoloPeriodBounds, type YoloPeriod } from "./yoloPeriods.js";
 
@@ -132,6 +134,8 @@ interface AggregateRow {
   user_key: string;
   avatar?: string | null;
   handle: string | null;
+  /** Banbets only: every provider this trader's records came from. */
+  provenances?: (string | null)[] | null;
   bets: bigint;
   wins: bigint;
   losses: bigint;
@@ -209,6 +213,7 @@ function aggregateSql(type: BetType, start: Date | null, end: Date): Prisma.Sql 
       -- carried a null handle -- same person, half a record each, twice on the
       -- board.
       max(b.display_username) AS handle,
+      array_agg(DISTINCT b.provider) AS provenances,
       count(*)::bigint AS bets,
       count(*) FILTER (WHERE b.status = 'won')::bigint AS wins,
       -- LOSSES ARE LOSSES ONLY. Expired bets used to be folded in here, which
@@ -271,7 +276,15 @@ export async function readYoloLeaderboard(params: {
   const direction = params.direction ?? (sort === "handle" ? "asc" : "desc");
   const window = yoloPeriodBounds(period, params.now ?? new Date());
 
-  const rows = await prisma.$queryRaw<AggregateRow[]>(aggregateSql(type, window.start, window.end));
+  const raw = await prisma.$queryRaw<AggregateRow[]>(aggregateSql(type, window.start, window.end));
+  // A Reddit username is shown only where every provider the trader's records
+  // came from is permitted usernames; otherwise the stable pseudonym from the
+  // hash. Replaced BEFORE search, so searching cannot probe a hidden name.
+  const rows = type === "banbet"
+    ? raw.map((r) =>
+        usernamesAllowedFor(r.provenances ?? []) ? r : { ...r, handle: toAuthorHandle(r.user_key) },
+      )
+    : raw;
 
   // SEARCH RUNS BEFORE RANKING, on the server. A handle is matched
   // case-insensitively as a substring, which is what a user typing three

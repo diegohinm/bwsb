@@ -20,6 +20,7 @@ import type {
 import {
   TRACKED_SUBREDDITS,
 } from "../services/social/subreddits.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const pulseRouter = Router();
 
@@ -54,6 +55,9 @@ function firstString(value: unknown): string | undefined {
  */
 pulseRouter.get(
   "/pulse/subreddits",
+  // Pulse is statistics over the stored conversation; the items it embeds are
+  // additionally presented one by one under the display policy.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const raw = req.query.timeframe ?? "24h";
     if (!isPulseTimeframe(raw)) {
@@ -87,6 +91,8 @@ pulseRouter.get(
  */
 pulseRouter.get(
   "/tickers/:ticker/social",
+  // Selecting by ticker is the derived association itself.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const ticker = req.params.ticker.toUpperCase();
     const raw = req.query.timeframe ?? "24h";

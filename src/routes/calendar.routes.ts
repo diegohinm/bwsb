@@ -31,6 +31,7 @@ import {
   type EarningsTiming,
   type SocialTimeframe,
 } from "../services/calendar/calendarVocabulary.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * EARNINGS CALENDAR — two PUBLIC routes and three private ones.
@@ -100,6 +101,7 @@ function readLimitTickers(raw: unknown): number {
  */
 calendarRouter.get(
   "/calendar/earnings",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const { start, end } = readRange(req.query as Record<string, unknown>);
     const { data, meta } = await readPublicCalendar({

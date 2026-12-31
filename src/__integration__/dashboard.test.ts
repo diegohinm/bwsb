@@ -15,8 +15,18 @@ import { readSentiment, readTrend } from "../repositories/tickerSocialMetrics.re
 import { tickersRepository } from "../repositories/tickers.repository.js";
 import { refreshMarketPulse } from "../jobs/refreshMarketPulse.job.js";
 import { runJobOnce } from "../lib/jobRunner.js";
+import { useTestRedditPolicy } from "../services/social/__tests__/redditPolicyFixture.js";
 
-after(disconnectPrisma);
+// Every surface here publishes Reddit-derived data. They run under an explicit
+// policy (the production default shows none); every fixture row carries a
+// provenance, as stored rows do. The stored-corpus check itself runs against
+// SQL in redditContentExposure.test.ts (this database is shared across files).
+let restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mock"], usernames: true, corpus: ["arctic_shift", "mock"] });
+
+after(async () => {
+  restorePolicy();
+  await disconnectPrisma();
+});
 
 test("dashboard reads persisted job outputs and keeps unresolved Banbets unscored", async (t) => {
   const app = express();
@@ -48,12 +58,12 @@ test("dashboard reads persisted job outputs and keeps unresolved Banbets unscore
   };
   type Pulse = { snapshotAt?: string; status: string; score: unknown; refreshFailed?: boolean };
   await prisma.$executeRaw`INSERT INTO wsb_banbets
-    (username_hash,display_username,ticker,operator,target_price,side,status,created_at,expires_at,confirmation,score_delta,entry_price)
-    VALUES ('anon_unknown',null,'QFIX','>',120,'bull','awaiting_outcome',now()-interval '2 days',now()-interval '1 day','confirmed',null,100),
-    ('known','ActualAuthor','QFIX','>',120,'bull','lost',now()-interval '3 days',now()-interval '2 days','confirmed',-10,100)`;
+    (username_hash,display_username,ticker,operator,target_price,side,status,created_at,expires_at,confirmation,score_delta,entry_price,provider)
+    VALUES ('anon_unknown',null,'QFIX','>',120,'bull','awaiting_outcome',now()-interval '2 days',now()-interval '1 day','confirmed',null,100,'arctic_shift'),
+    ('anon_1a2b3c4d5e6f','ActualAuthor','QFIX','>',120,'bull','lost',now()-interval '3 days',now()-interval '2 days','confirmed',-10,100,'arctic_shift')`;
   await prisma.$executeRaw`INSERT INTO wsb_banbets
-    (username_hash,display_username,ticker,operator,target_price,side,status,created_at,expires_at,confirmation,outcome_comment_id)
-    VALUES ('official','BotNamed','QFIX','>',120,'bull','expired',now()-interval '4 days',now()-interval '3 days','confirmed','t1_verdict')`;
+    (username_hash,display_username,ticker,operator,target_price,side,status,created_at,expires_at,confirmation,outcome_comment_id,provider)
+    VALUES ('official','BotNamed','QFIX','>',120,'bull','expired',now()-interval '4 days',now()-interval '3 days','confirmed','t1_verdict','arctic_shift')`;
   const bets = await get<Bet[]>("arena/bets?feed=1&preview=1&type=banbet&ticker=QFIX");
   assert.equal(bets.length, 3);
   assert.equal(bets[2].status, "expired");
@@ -61,13 +71,24 @@ test("dashboard reads persisted job outputs and keeps unresolved Banbets unscore
   assert.equal(bets[0].status, "unresolved");
   assert.equal(bets[0].score, null);
   assert.equal(bets[0].identity, undefined);
-  assert.equal(bets[1].handle, "ActualAuthor");
+  assert.equal(bets[1].handle, "ActualAuthor", "shown because this policy permits usernames");
   assert.equal(bets[1].move, 20);
   assert.equal(bets[1].status, "lost");
   assert.equal(
     (await get<Bet[]>("arena/bets?feed=1&preview=1&type=yolopulse&ticker=QFIX")).length,
     0,
   );
+  // Without username permission (the production default) the same record is
+  // attributed to a pseudonym, and the real name appears nowhere in the response.
+  restorePolicy();
+  restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mock"], corpus: ["arctic_shift", "mock"] });
+  const pseudonymous = await fetch(`${origin}/api/arena/bets?feed=1&preview=1&type=banbet&ticker=QFIX`);
+  const pseudonymousText = await pseudonymous.text();
+  assert.equal(pseudonymous.status, 200);
+  assert.doesNotMatch(pseudonymousText, /ActualAuthor|BotNamed/);
+  assert.equal((JSON.parse(pseudonymousText) as { data: Bet[] }).data[1].handle, "anon_1a2b3c", "the stable pseudonym from the stored hash");
+  restorePolicy();
+  restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift", "mock"], usernames: true, corpus: ["arctic_shift", "mock"] });
   await prisma.$executeRaw`INSERT INTO social_posts
     (external_id,provider,subreddit,title,tickers,stance,score,posted_at)
     SELECT 'dashboard-'||n, CASE WHEN n=0 THEN 'mock' ELSE 'arctic_shift' END,

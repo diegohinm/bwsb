@@ -108,10 +108,27 @@ function toBet(r: Bets): Bet {
     entry_timestamp: r.entryTimestamp ? r.entryTimestamp.toISOString() : null,
     extraction_confidence: num(r.extractionConfidence),
     verification_level: r.verificationLevel as VerificationLevel | null,
-    raw_evidence: r.rawEvidence,
+    raw_evidence: publicEvidence(r.rawEvidence),
     created_at: r.createdAt.toISOString(),
     updated_at: r.updatedAt.toISOString(),
   };
+}
+
+/**
+ * The public part of a bet's extraction evidence: numbers and flags only.
+ *
+ * `raw_evidence` holds the TEXT the bet was extracted from (`text`, `matched`)
+ * — Reddit content, which no public response carries outside an authorized
+ * FULL mode. The extraction's numeric findings (a reported return, say) are
+ * kept; every string is dropped.
+ */
+export function publicEvidence(raw: unknown): Record<string, number | boolean> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, number | boolean> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if ((typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean") out[key] = value;
+  }
+  return out;
 }
 
 function toLeg(r: BetLegs): BetLeg {

@@ -31,6 +31,10 @@ import {
   readDiscussionSummary,
 } from "../services/discussion/discussionSummary.service.js";
 import type { DiscussionFrame } from "../realtime/discussionEvents.js";
+import {
+  requireRedditAnalytics,
+  requireRedditContent,
+} from "../services/social/redditContentPresentation.service.js";
 
 /**
  * DISCUSSION — the live Reddit feed, globally and per ticker.
@@ -190,6 +194,7 @@ function readSentiment(raw: unknown): SentimentFilter {
  */
 discussionRouter.get(
   "/discussion",
+  requireRedditContent,
   asyncHandler(async (req, res) => {
     // An explicit `from` (custom range) wins over a `range` preset; when only a
     // preset is given it becomes the lower bound.
@@ -252,6 +257,8 @@ discussionRouter.get(
  */
 discussionRouter.get(
   "/discussion/summary",
+  // Every figure here is derived from the stored conversation.
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const rawRange = firstString(req.query.range);
     const range = isDiscussionRange(rawRange) ? rawRange : "24h";
@@ -279,6 +286,7 @@ discussionRouter.get(
  */
 discussionRouter.get(
   "/discussion/stream",
+  requireRedditContent,
   asyncHandler(async (req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -326,6 +334,7 @@ discussionRouter.get(
  */
 discussionRouter.get(
   "/tickers/:symbol/discussion",
+  requireRedditContent,
   asyncHandler(async (req, res) => {
     const symbol = readSymbol(req.params.symbol);
     if (!symbol) return fail(res, "Invalid ticker symbol", 400);
@@ -364,6 +373,7 @@ discussionRouter.get(
  */
 discussionRouter.get(
   "/tickers/:symbol/discussion/stream",
+  requireRedditContent,
   asyncHandler(async (req, res) => {
     const symbol = readSymbol(req.params.symbol);
     if (!symbol) return fail(res, "Invalid ticker symbol", 400);

@@ -16,9 +16,15 @@ import { runDataRetention } from "../services/retention/dataRetention.service.js
 import { predictions } from "../services/arena/predictions.js";
 import type { Request } from "express";
 import type { SocialPostItem } from "../services/social/socialData.types.js";
+import { useTestRedditPolicy } from "../services/social/__tests__/redditPolicyFixture.js";
+
+// The Banbet feed below is a public Reddit-derived surface: it runs under an
+// explicit policy that permits arctic_shift (the production default shows none).
+const restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], corpus: ["arctic_shift"] });
 
 after(async () => {
   setRedditSourcesConfigForTests(undefined);
+  restorePolicy();
   await disconnectPrisma();
 });
 
@@ -204,9 +210,12 @@ test("retention: dry run counts only; enabled run deletes in batches, banbet-lin
   ]);
   await prisma.$executeRaw`INSERT INTO wsb_banbets
     (username_hash, ticker, operator, target_price, side, status, created_at, expires_at, confirmation, reddit_comment_id,
-     outcome_comment_id, outcome_url)
+     outcome_comment_id, outcome_url, provider, source)
     VALUES ('ret_test', 'GME', '>', 100, 'bull', 'lost', now() - interval '40 days', now() - interval '33 days', 'confirmed', 't1_oldbet1',
-     'oldverdict1', 'https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/')`;
+     'oldverdict1', 'https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/', 'arctic_shift', 'banbet_bot'),
+    -- The same kind of record with no provenance: nobody granted its display.
+    ('ret_test_unlabeled', 'GME', '>', 100, 'bull', 'lost', now() - interval '40 days', now() - interval '33 days', 'confirmed', 't1_oldbet2',
+     'oldverdict2', 'https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict2/', NULL, NULL)`;
   await recordCoverage({
     subreddit: "wallstreetbets", contentType: "COMMENTS", provider: "arctic_shift",
     startAt: new Date(old.getTime() - 600_000), endAt: old, status: "complete",
@@ -247,6 +256,10 @@ test("retention: dry run counts only; enabled run deletes in batches, banbet-lin
   assert.ok(
     feed.some((b) => b.resultUrl === "https://www.reddit.com/r/wallstreetbets/comments/1abc/_/oldverdict1/"),
     "the official result link survives the comment's retention",
+  );
+  assert.ok(
+    !feed.some((b) => b.resultUrl?.endsWith("/oldverdict2/")),
+    "a record without provenance is not shown (fails closed)",
   );
   assert.equal(real.tables.find((t) => t.table === "reddit_coverage_intervals")!.deletedRows, 1);
   assert.ok(await latestCompleteCoverageEnd("wallstreetbets", "COMMENTS"), "recent coverage is kept");

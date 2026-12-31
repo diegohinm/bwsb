@@ -1,5 +1,16 @@
+import { Prisma } from "@prisma/client";
+
 import { prisma } from "../../lib/prisma.js";
 import { hashAuthor } from "../../repositories/redditContent.repository.js";
+import { toAuthorHandle } from "../../realtime/discussionEvents.js";
+import {
+  provenancesPermitting,
+  safeRedditLink,
+  usernamesAllowedFor,
+} from "../social/redditContentPresentation.service.js";
+
+/** The pseudonymous handle the board shows: `anon_` + 6 hex of the hash. */
+const PSEUDONYM = /^anon_[0-9a-f]{6}$/i;
 import { SCORE_VERSION } from "./banbetScore.config.js";
 
 /**
@@ -149,12 +160,29 @@ export async function readBanbetUserHistory(params: {
   // The hash is derived from the handle the caller gave, so no internal
   // identifier has to cross the wire in either direction. The display-name
   // fallback covers capitalisation drift between the bot and the archive.
+  // WHO MAY BE LOOKED UP, AND BY WHAT. A Reddit username is a lookup key only
+  // over records whose provenance permits usernames; anywhere else the public
+  // key is the pseudonymous handle the board shows (`anon_` + 6 hex of the
+  // hash), matched on the hash prefix. Otherwise typing a real name would
+  // confirm that person's record while the board hides it.
+  const pseudonym = PSEUDONYM.test(handle) ? handle.toLowerCase() : null;
   const usernameHash = hashAuthor(handle);
+  const shown = provenancesPermitting("metadata_only");
+  const named = shown.filter((p) => usernamesAllowedFor(p));
   const identity = {
     confirmation: "confirmed",
     isMock: false,
-    OR: [{ usernameHash }, { displayUsername: { equals: handle, mode: "insensitive" as const } }],
+    provider: { in: shown },
+    OR: pseudonym
+      ? [{ usernameHash: { startsWith: pseudonym } }]
+      : [
+          { usernameHash, provider: { in: named } },
+          { displayUsername: { equals: handle, mode: "insensitive" as const }, provider: { in: named } },
+        ],
   };
+  const identitySql = pseudonym
+    ? Prisma.sql`provider = ANY(${shown}::text[]) AND left(username_hash, ${pseudonym.length}::int) = ${pseudonym}`
+    : Prisma.sql`provider = ANY(${named}::text[]) AND (username_hash = ${usernameHash} OR lower(display_username) = lower(${handle}))`;
 
   const [total, rows, aggregates, officialRow] = await Promise.all([
     prisma.wsbBanbets.count({ where: identity }),
@@ -183,6 +211,8 @@ export async function readBanbetUserHistory(params: {
         scoreDelta: true,
         scoringVersion: true,
         sourceUrl: true,
+        provider: true,
+        usernameHash: true,
       },
     }),
     prisma.$queryRaw<
@@ -220,7 +250,7 @@ export async function readBanbetUserHistory(params: {
         FROM wsb_banbets
        WHERE confirmation = 'confirmed'
          AND is_mock = false
-         AND (username_hash = ${usernameHash} OR lower(display_username) = lower(${handle}))`,
+         AND ${identitySql}`,
     // THE BOT'S OWN TALLY, newest first. A snapshot, never a sum: adding these
     // up across outcome messages would invent hundreds of bets.
     prisma.wsbBanbets.findFirst({
@@ -232,6 +262,8 @@ export async function readBanbetUserHistory(params: {
         botReportedWinRate: true,
         botRecordUpdatedAt: true,
         displayUsername: true,
+        provider: true,
+        usernameHash: true,
       },
     }),
   ]);
@@ -308,12 +340,17 @@ export async function readBanbetUserHistory(params: {
     yoloScore: round2(num(row.scoreDelta)),
     scoringVersion: row.scoringVersion,
     unscoredReason: unscoredReasonFor(row),
-    permalink: row.sourceUrl,
+    permalink: safeRedditLink(row.sourceUrl),
   }));
+
+  // The real name only when every record shown permits it; else the pseudonym.
+  const showName = rows.length > 0 && usernamesAllowedFor(rows.map((r) => r.provider)) &&
+    (!officialRow || usernamesAllowedFor(officialRow.provider));
+  const pseudonymous = toAuthorHandle(officialRow?.usernameHash ?? rows[0]?.usernameHash ?? null);
 
   return {
     // The handle as the record spells it, not as the caller typed it.
-    handle: officialRow?.displayUsername?.trim() || handle,
+    handle: showName ? (officialRow?.displayUsername?.trim() || handle) : pseudonymous,
     official,
     captured,
     entries,

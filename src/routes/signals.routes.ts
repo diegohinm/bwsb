@@ -8,8 +8,17 @@ import { marketRepository } from "../repositories/market.repository.js";
 import { tickersRepository } from "../repositories/tickers.repository.js";
 import { detectBagholder } from "../services/extraction/bagholderDetector.service.js";
 import { classifyPsychology } from "../services/extraction/psychologyClassifier.service.js";
+import { presentContent, requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const signalsRouter = Router();
+
+/** A legacy post's provenance list (`reddit_posts.sources`). Empty = unknown = withheld. */
+function sourcesOf(p: { sources?: unknown }): string[] {
+  return Array.isArray(p.sources) ? p.sources.filter((s): s is string => typeof s === "string") : [];
+}
+
+// Every signal is derived from stored Reddit content (path-scoped: this router sees all /api traffic).
+signalsRouter.use("/signals", requireRedditAnalytics);
 
 /** GET /api/signals/realtime — latest per-ticker sentiment snapshot. */
 signalsRouter.get(
@@ -79,16 +88,21 @@ signalsRouter.get(
   asyncHandler(async (_req, res) => {
     const posts = await postsRepository.recent(50);
     const rows = posts
-      .map((p) => {
+      .flatMap((p) => {
+        // Classified over the stored text; only what the policy allows leaves:
+        // the title as presented, and the matched phrases — quotations of the
+        // post — only under FULL.
+        const shown = presentContent({ kind: "post", provenance: sourcesOf(p), title: p.title });
+        if (!shown) return [];
         const result = detectBagholder(`${p.title} ${p.body_excerpt ?? ""}`);
-        return {
+        return [{
           reddit_post_id: p.reddit_post_id,
-          title: p.title,
+          title: shown.title,
           subreddit: p.subreddit,
           score: result.score,
           down_percent: result.downPercent,
-          matched: result.matched,
-        };
+          matched: shown.displayMode === "full" ? result.matched : [],
+        }];
       })
       .filter((r) => r.score > 0)
       .sort((a, b) => b.score - a.score);
@@ -102,15 +116,17 @@ signalsRouter.get(
   asyncHandler(async (_req, res) => {
     const posts = await postsRepository.recent(50);
     const rows = posts
-      .map((p) => {
+      .flatMap((p) => {
+        const shown = presentContent({ kind: "post", provenance: sourcesOf(p), title: p.title });
+        if (!shown) return [];
         const result = classifyPsychology(`${p.title} ${p.body_excerpt ?? ""}`);
-        return {
+        return [{
           reddit_post_id: p.reddit_post_id,
-          title: p.title,
+          title: shown.title,
           subreddit: p.subreddit,
           retail_psychology_score: result.retailPsychologyScore,
           tags: result.tags,
-        };
+        }];
       })
       .filter((r) => r.tags.length > 0)
       .sort((a, b) => b.retail_psychology_score - a.retail_psychology_score);

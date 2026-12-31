@@ -7,6 +7,7 @@ import { after, before, describe, test } from "node:test";
 import express from "express";
 import { disconnectPrisma, prisma } from "../lib/prisma.js";
 import { tickersRouter } from "../routes/tickers.routes.js";
+import { useTestRedditPolicy } from "../services/social/__tests__/redditPolicyFixture.js";
 
 /**
  * Regression for the latent 500s on GET /api/tickers/:t/overview and
@@ -14,7 +15,13 @@ import { tickersRouter } from "../routes/tickers.routes.js";
  * (`market_snapshots.volume`, `ticker_mentions.id`) straight into
  * `res.json`, which throws "Do not know how to serialize a BigInt" as soon as
  * one row exists. Every assertion below runs against POPULATED tables.
+ *
+ * Both endpoints publish Reddit-derived data: they run under an explicit test
+ * policy that permits arctic_shift (the production default shows none), and
+ * every fixture post carries that provenance, as stored posts do.
  */
+
+let restorePolicy: () => void = () => {};
 
 const A = "ZTKA";
 const B = "ZTKB";
@@ -47,6 +54,7 @@ async function get<T>(path: string): Promise<{ status: number; body: T }> {
 const ago = (ms: number) => new Date(Date.now() - ms);
 
 before(async () => {
+  restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], corpus: ["arctic_shift"] });
   const app = express();
   app.use("/api", tickersRouter);
   server = app.listen(0, "127.0.0.1");
@@ -74,6 +82,7 @@ before(async () => {
     numComments: i,
     permalink: i === 5 ? null : `/r/wallstreetbets/comments/ztk${i}/`,
     redditCreatedAt: i === 5 ? null : ago((i + 1) * HOUR),
+    sources: ["arctic_shift"],
   }));
   await prisma.redditPosts.createMany({
     data: [
@@ -83,6 +92,15 @@ before(async () => {
         subreddit: "inactive_fixture_community",
         title: "Out of scope",
         authorHash: "author_x",
+        sources: ["arctic_shift"],
+      },
+      // Stored from a provider nobody cleared for display: never listed.
+      {
+        redditPostId: "t3_ztkmc",
+        subreddit: "wallstreetbets",
+        title: "Not cleared",
+        authorHash: "author_y",
+        sources: ["arctic_shift", "mindcase"],
       },
     ],
   });
@@ -101,6 +119,7 @@ before(async () => {
       { ticker: B, redditPostId: "t3_ztk0", createdAt: sameInstant },
       { ticker: B, redditPostId: "t3_ztk1", createdAt: sameInstant },
       { ticker: A, redditPostId: "t3_ztkold", createdAt: sameInstant },
+      { ticker: A, redditPostId: "t3_ztkmc", createdAt: sameInstant },
     ],
   });
 
@@ -145,6 +164,7 @@ before(async () => {
 
 after(async () => {
   server?.close();
+  restorePolicy();
   await disconnectPrisma();
 });
 
@@ -214,7 +234,8 @@ describe("GET /api/tickers/:ticker/mentions", () => {
     const { status, body } = await get<MentionsPage>(`tickers/${A}/mentions`);
     assert.equal(status, 200, JSON.stringify(body));
     const rows = body.data;
-    assert.equal(rows.length, 6); // the inactive-community post is excluded
+    assert.equal(rows.length, 6); // the inactive-community and the uncleared post are excluded
+    assert.ok(!rows.some((r) => r.reddit_post_id === "t3_ztkmc"), "a merge with an uncleared provider is never listed");
     for (const r of rows) {
       assert.equal(typeof r.id, "number");
       assert.equal(r.ticker, A);
@@ -257,6 +278,24 @@ describe("GET /api/tickers/:ticker/mentions", () => {
     const past = await get<MentionsPage>(`tickers/${A}/mentions?offset=50`);
     assert.equal(past.status, 200);
     assert.deepEqual(past.body.data, []);
+  });
+
+  test("without analytics permission both endpoints withhold Reddit data", async () => {
+    restorePolicy();
+    restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], analytics: false, corpus: ["arctic_shift"] });
+    try {
+      const mentions = await get<{ reason: string }>(`tickers/${A}/mentions`);
+      assert.equal(mentions.status, 451);
+      assert.equal(mentions.body.reason, "reddit_analytics_disabled");
+      const overview = await get<Overview & { data: { withheld_sections: { sections: string[] } } }>(`tickers/${A}/overview`);
+      assert.equal(overview.status, 200, "market data is still served");
+      assert.ok(overview.body.data.market);
+      assert.deepEqual(overview.body.data.stance_split, []);
+      assert.ok(overview.body.data.withheld_sections.sections.includes("stance_split"));
+    } finally {
+      restorePolicy();
+      restorePolicy = useTestRedditPolicy({ providers: ["arctic_shift"], corpus: ["arctic_shift"] });
+    }
   });
 
   test("malformed paging is a 400, not a different page", async () => {

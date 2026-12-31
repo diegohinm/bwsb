@@ -59,6 +59,8 @@ export interface RedditPost {
   permalink: string | null;
   reddit_created_at: string | null;
   created_at: string;
+  /** Every provider the stored copy came from — the display policy's input. */
+  sources?: string[];
 }
 
 export interface TickerMention {

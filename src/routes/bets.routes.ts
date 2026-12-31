@@ -12,6 +12,7 @@ import {
   isPulseTimeframe,
   PULSE_TIMEFRAME_MS,
 } from "../services/social/socialData.types.js";
+import { requireRedditAnalytics } from "../services/social/redditContentPresentation.service.js";
 
 export const betsRouter = Router();
 
@@ -31,6 +32,7 @@ const extractLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, key: "bets-extr
  */
 betsRouter.get(
   "/bets",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const q = req.query;
     const timeframe = str(q.timeframe);
@@ -58,24 +60,28 @@ betsRouter.get(
 /** GET /api/bets/leaderboard — real-bet leaderboard by return, with reputation. */
 betsRouter.get(
   "/bets/leaderboard",
+  requireRedditAnalytics,
   asyncHandler(async (_req, res) => ok(res, await betsRepository.leaderboard())),
 );
 
 /** GET /api/bets/expiration-calendar — contracts/premium by expiration. */
 betsRouter.get(
   "/bets/expiration-calendar",
+  requireRedditAnalytics,
   asyncHandler(async (_req, res) => ok(res, await betsRepository.expirationCalendar())),
 );
 
 /** GET /api/bets/collective-pl — collective P/L across all bets per ticker. */
 betsRouter.get(
   "/bets/collective-pl",
+  requireRedditAnalytics,
   asyncHandler(async (_req, res) => ok(res, await betsRepository.collectivePl())),
 );
 
 /** GET /api/bets/positioning-index — latest positioning index per ticker. */
 betsRouter.get(
   "/bets/positioning-index",
+  requireRedditAnalytics,
   asyncHandler(async (_req, res) => ok(res, await metricsRepository.positioningLatest())),
 );
 
@@ -126,6 +132,7 @@ betsRouter.post(
 /** GET /api/bets/:id — single bet with legs, verifications and lifecycle. */
 betsRouter.get(
   "/bets/:id",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const bet = await betsRepository.findById(req.params.id);
     if (!bet) return fail(res, "Bet not found", 404);
@@ -142,12 +149,14 @@ betsRouter.get(
 /** GET /api/bets/:id/snapshots — value/return snapshots over time. */
 betsRouter.get(
   "/bets/:id/snapshots",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => ok(res, await betsRepository.snapshotsForBet(req.params.id))),
 );
 
 /** GET /api/bets/:id/performance — realized/peak/trough performance. */
 betsRouter.get(
   "/bets/:id/performance",
+  requireRedditAnalytics,
   asyncHandler(async (req, res) => {
     const perf = await betsRepository.performanceForBet(req.params.id);
     if (!perf) return fail(res, "No performance record for this bet", 404);

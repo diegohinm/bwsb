@@ -180,7 +180,8 @@ function toBet(spec: DemoBetSpec, now: number): Bet {
     entry_timestamp: entryAt,
     extraction_confidence: spec.extraction_confidence,
     verification_level: spec.verification_level,
-    raw_evidence: { text: spec.text },
+    // No text: public evidence carries numbers and flags only (bets.repository publicEvidence).
+    raw_evidence: {},
     // Not part of the Bet interface but present in the DB payload; the frontend
     // reads `metadata.demo` to render a "Demo data" badge.
     metadata: { demo: true },

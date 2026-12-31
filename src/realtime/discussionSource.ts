@@ -12,6 +12,7 @@ import {
   badgesForPosts,
 } from "../repositories/tickerAssociations.repository.js";
 import { DISPLAY_THRESHOLD } from "../services/extraction/tickerExtraction.service.js";
+import { analyticsAllowedFor } from "../services/social/redditContentPresentation.service.js";
 
 /**
  * WHERE DISCUSSION EVENTS COME FROM.
@@ -170,12 +171,17 @@ class DatabaseChangeSource {
       // would animate a screenful of items the user is already looking at.
       if (!this.primed || known === fingerprint) continue;
 
+      // THE SAME POLICY AS THE REST SNAPSHOT: an item not cleared for display
+      // is never pushed, and only an item permitted analytics joins a ticker
+      // room — room membership is itself the derived ticker association.
+      const shown = normalizePost(row, "", []);
+      if (!shown) continue;
       const type = known === undefined ? "newPost" : "updatedPost";
-      this.fanOut(row.tickers ?? [], at, (ticker) => ({
+      this.fanOut(analyticsAllowedFor(row.provider) ? (row.tickers ?? []) : [], at, (ticker) => ({
         type,
         ticker,
         at,
-        post: normalizePost(row, ticker, postBadges.get(row.id) ?? []),
+        post: normalizePost(row, ticker, postBadges.get(row.id) ?? []) ?? shown,
       }));
     }
 
@@ -187,8 +193,10 @@ class DatabaseChangeSource {
 
       if (!this.primed || known === fingerprint) continue;
 
+      const shown = normalizeComment(row, "", []);
+      if (!shown) continue;
       const type = known === undefined ? "newComment" : "updatedComment";
-      this.fanOut(row.tickers ?? [], at, (ticker) => ({
+      this.fanOut(analyticsAllowedFor(row.provider) ? (row.tickers ?? []) : [], at, (ticker) => ({
         type,
         ticker,
         at,
@@ -200,7 +208,7 @@ class DatabaseChangeSource {
           commentBadges.get(row.id) ?? [],
           null,
           commentContext.get(row.externalId) ?? EMPTY_COMMENT_CONTEXT,
-        ),
+        ) ?? shown,
       }));
     }
 

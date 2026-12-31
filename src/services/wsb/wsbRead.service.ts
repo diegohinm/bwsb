@@ -30,6 +30,7 @@ import type {
   WsbStockPosition,
   WsbTimeframe,
 } from "./wsb.types.js";
+import { getRedditContentPolicy } from "../../config/redditContentPolicy.js";
 
 /**
  * WSB workspace reads — DATABASE ONLY.
@@ -167,7 +168,7 @@ export async function getBanbetActivity(params: {
   ticker?: string;
   side?: BanbetSide;
 }): Promise<{ data: WsbBanbetActivity; meta: WsbResponseMeta }> {
-  const key = `wsb-banbets:${params.section}:${params.page}:${params.limit}:${params.ticker ?? ""}:${params.side ?? ""}`;
+  const key = `wsb-banbets:p=${getRedditContentPolicy().version}:${params.section}:${params.page}:${params.limit}:${params.ticker ?? ""}:${params.side ?? ""}`;
   const cached = memoryCache.get<{ data: WsbBanbetActivity; meta: WsbResponseMeta }>(key);
   if (cached) return cached;
 
@@ -226,7 +227,7 @@ export async function getBanbetOverview(): Promise<{
   };
   meta: WsbResponseMeta;
 }> {
-  const key = "wsb-banbets-overview";
+  const key = `wsb-banbets-overview:p=${getRedditContentPolicy().version}`;
   const cached = memoryCache.get<Awaited<ReturnType<typeof getBanbetOverview>>>(key);
   if (cached) return cached;
 
@@ -296,7 +297,7 @@ export async function getBanbetsForUser(
 }
 
 export async function getBanbetBoard(limit: number) {
-  const key = `wsb-banbets-board:${limit}`;
+  const key = `wsb-banbets-board:p=${getRedditContentPolicy().version}:${limit}`;
   const cached = memoryCache.get<Awaited<ReturnType<typeof readBanbetLeaderboard>>>(key);
   const rows = cached ?? (await readBanbetLeaderboard(limit));
   if (!cached) memoryCache.set(key, rows, READ_CACHE_SECONDS);

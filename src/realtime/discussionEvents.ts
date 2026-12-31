@@ -43,18 +43,35 @@ export interface DiscussionTicker {
   confidence: number;
 }
 
-export interface DiscussionPost {
+/**
+ * What the content policy allowed for this item (services/social/
+ * redditContentPresentation.service.ts). Items whose mode is DISABLED are never
+ * sent, so a client only ever sees these three.
+ */
+export interface DiscussionPresentation {
+  displayMode: "metadata_only" | "preview" | "full";
+  /** The excerpt was cut; the complete text is on Reddit. */
+  isTruncated: boolean;
+  /** Why `preview` is null: nothing stored, removed on Reddit, or too short to excerpt. */
+  previewOmitted: "empty" | "deleted" | "short_content" | null;
+  /** Complete text. Present ONLY under an explicitly authorized FULL mode. */
+  body?: string;
+}
+
+export interface DiscussionPost extends DiscussionPresentation {
   id: string;
   ticker: string;
   subreddit: string;
-  /** Anonymized, stable per author. Not a Reddit username. */
-  author: string;
-  title: string;
-  /** A short excerpt only — the full post is read on Reddit. */
-  preview: string;
+  /** Anonymized, stable per author. Not a Reddit username. Null for removed content. */
+  author: string | null;
+  /** Null in METADATA_ONLY mode and for removed content. */
+  title: string | null;
+  /** A bounded excerpt only — the post is read on Reddit. Null when not permitted. */
+  preview: string | null;
   upvotes: number | null;
   commentCount: number | null;
-  sentiment: DiscussionSentiment;
+  /** Null when analytics are not permitted for this item's provenance. */
+  sentiment: DiscussionSentiment | null;
   /** Validated securities this post refers to. Empty when none was confident. */
   tickers: DiscussionTicker[];
   /**
@@ -96,13 +113,13 @@ export interface DiscussionCommentContext {
    */
   parent: {
     id: string;
-    author: string;
-    preview: string;
+    author: string | null;
+    preview: string | null;
     redditUrl: string | null;
   } | null;
 }
 
-export interface DiscussionComment {
+export interface DiscussionComment extends DiscussionPresentation {
   id: string;
   ticker: string;
   /** The post this comment belongs to, when the source recorded it. */
@@ -114,12 +131,12 @@ export interface DiscussionComment {
    */
   context: DiscussionCommentContext;
   subreddit: string;
-  author: string;
-  preview: string;
+  author: string | null;
+  preview: string | null;
   score: number | null;
   /** Replies to this comment, when the source recorded it. */
   replyCount: number | null;
-  sentiment: DiscussionSentiment;
+  sentiment: DiscussionSentiment | null;
   tickers: DiscussionTicker[];
   flairText: string | null;
   /** The comment's own permalink, or its parent thread as an honest fallback. */
@@ -164,7 +181,11 @@ export function toSentiment(stance: string | null | undefined): DiscussionSentim
   return "neutral";
 }
 
-/** First few lines of a body, for the card preview. Never the whole post. */
+/**
+ * First few lines of a body. NOT a public preview — those come only from
+ * redditContentPresentation.service.ts, which applies the display policy. Kept
+ * for internal, non-public summaries.
+ */
 export function toPreview(body: string | null | undefined, maxChars = 240): string {
   if (!body) return "";
   const collapsed = body.replace(/\s+/g, " ").trim();
