@@ -7,6 +7,7 @@ import {
   ALLOW_REDDIT_COMMUNITY_SELECTION,
   activeCommunityOptions,
 } from "../config/redditCommunities.js";
+import { getRedditContentPolicy } from "../config/redditContentPolicy.js";
 
 /**
  * RUNTIME CONFIGURATION — how the worker and the frontend learn what the
@@ -73,12 +74,25 @@ internalRuntimeConfigRouter.get(
  * before login.
  */
 runtimeConfigRouter.get("/runtime-config", (_req: Request, res: Response) => {
+  const policy = getRedditContentPolicy();
   return ok(res, {
     reddit: {
       communities: activeCommunityOptions(),
       // DERIVED from the list, never configured beside it — the two cannot
       // contradict each other. One community means nothing to choose between.
       allowCommunitySelection: ALLOW_REDDIT_COMMUNITY_SELECTION,
+      // What the client may expect the API to return, so a disabled surface
+      // renders as "not enabled" rather than as an outage. The CEILING only —
+      // each item still carries its own effective mode, and the API enforces
+      // it; nothing here grants anything.
+      content: {
+        displayMode: policy.displayMode,
+        previewMaxLength: policy.previewMaxLength,
+        expandEnabled: policy.expandEnabled,
+        externalLinks: policy.externalLinks,
+        analyticsEnabled: policy.analyticsEnabled,
+        policyVersion: policy.version,
+      },
     },
   });
 });

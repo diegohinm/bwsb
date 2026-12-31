@@ -1,3 +1,5 @@
+import { getRedditContentPolicy } from "../config/redditContentPolicy.js";
+
 /**
  * THE API RESPONSE CACHE — layer 3 of three.
  *
@@ -54,16 +56,24 @@ export class ResponseCache {
     private readonly namespaces: Record<string, CacheNamespaceConfig>,
     private readonly maxEntries = 500,
     private readonly now: () => number = Date.now,
+    /**
+     * Prefixed to every key: the Reddit content-policy version. A response
+     * built under one display policy is a different entry from the same request
+     * under another, so a policy change can never be answered from a cache
+     * filled before it.
+     */
+    private readonly policyVersion: () => string = () => "",
   ) {}
 
   private keyFor(namespace: string, key: string, userId: string | null | undefined): string {
     const config = this.namespaces[namespace];
     if (!config) throw new Error(`responseCache: unknown namespace "${namespace}"`);
+    const policy = `p:${this.policyVersion()}`;
     if (config.perUser) {
       if (!userId) throw new Error(`responseCache: namespace "${namespace}" is per-user and needs a userId`);
-      return `${namespace}|u:${userId}|${key}`;
+      return `${namespace}|${policy}|u:${userId}|${key}`;
     }
-    return `${namespace}|${key}`;
+    return `${namespace}|${policy}|${key}`;
   }
 
   /** Read through the cache. `load` MUST be a database read. */
@@ -134,6 +144,11 @@ export class ResponseCache {
     return changed;
   }
 
+  /** Drop every entry of every namespace. */
+  invalidateAll(): void {
+    this.entries.clear();
+  }
+
   invalidate(namespace: string): void {
     for (const [key, entry] of this.entries) {
       if (entry.namespace === namespace) this.entries.delete(key);
@@ -162,6 +177,12 @@ export const RESPONSE_CACHE_NAMESPACES = {
   "dashboard.trending": { ttlMs: ttl(15) },
   "dashboard.market-pulse": { ttlMs: ttl(15) },
   "market.movers": { ttlMs: ttl(15) },
+  /**
+   * Holds no entries. Bumped when Reddit content is redacted or deleted, so
+   * every API process drops its in-memory Reddit responses (Pulse, Banbets,
+   * the dashboard) at its next poll instead of after their TTL.
+   */
+  "reddit.content": { ttlMs: ttl(15) },
 } satisfies Record<string, CacheNamespaceConfig>;
 
 export type ResponseCacheNamespace = keyof typeof RESPONSE_CACHE_NAMESPACES;
@@ -169,4 +190,6 @@ export type ResponseCacheNamespace = keyof typeof RESPONSE_CACHE_NAMESPACES;
 export const responseCache = new ResponseCache(
   RESPONSE_CACHE_NAMESPACES,
   Number(process.env.RESPONSE_CACHE_MAX_ENTRIES) || 500,
+  Date.now,
+  () => getRedditContentPolicy().version,
 );

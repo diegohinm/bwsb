@@ -60,6 +60,7 @@ import { refreshTickerCatalog } from "./jobs/refreshTickerCatalog.job.js";
 import { runRedditIngestion } from "./workers/redditWorker.js";
 import { buildArcticShiftWorker } from "./workers/reddit/startArcticShiftWorker.js";
 import type { ArcticShiftWorkerHandle } from "./workers/reddit/arcticShiftWorker.js";
+import { describeRedditContentPolicy, getRedditContentPolicy } from "./config/redditContentPolicy.js";
 
 /**
  * YOLOPulse INGESTION WORKER (bwsb-worker).
@@ -171,6 +172,9 @@ function banner(): void {
   // to spend and on which communities. Seeing it TWICE in one startup means the
   // scheduler was registered twice and the bill is doubled.
   console.log(describeRedditIngestion());
+  // Validated at boot in BOTH processes: the worker applies per-provider raw
+  // retention from it, and a bad value must stop the process, not a job.
+  console.log(describeRedditContentPolicy(getRedditContentPolicy()));
 
   console.log(
     // Pulse aggregation reads stored rows only; WHO collects them is the

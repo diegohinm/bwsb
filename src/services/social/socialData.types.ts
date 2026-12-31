@@ -261,3 +261,53 @@ export interface TickerSocialFeedResponse {
   warning?: string;
   items: SocialPostItem[];
 }
+
+/**
+ * A stored item as the PUBLIC may see it — the only social item shape any
+ * public response carries (services/social/redditContentPresentation.service.ts
+ * builds it). Allowlisted field by field: there is no `text`, no external link,
+ * no provider-internal id. `body` exists only under an authorized FULL mode.
+ */
+export interface PublicSocialItem {
+  id: string;
+  /** Source attribution: which provider the stored copy came from. */
+  provider: SocialDataProviderName;
+  source: string;
+  subreddit: string;
+  type: SocialContentType;
+  displayMode: "metadata_only" | "preview" | "full";
+  /** Post title as the policy allows; null for comments and in METADATA_ONLY. */
+  title: string | null;
+  /** Bounded excerpt; null when not permitted, removed, or too short to excerpt. */
+  preview: string | null;
+  isTruncated: boolean;
+  previewOmitted: "empty" | "deleted" | "short_content" | null;
+  body?: string;
+  /** The original on Reddit, validated; null when none was stored. */
+  url: string | null;
+  /** Pseudonymous; null for removed content. */
+  authorHash: string | null;
+  score?: number;
+  numComments?: number;
+  createdAt: string;
+  /** Derived; empty when analytics are not permitted for the provenance. */
+  tickers: string[];
+  sentiment: SocialSentiment | null;
+  stance: SocialStance | null;
+  confidence: number | null;
+  isScreenshot: boolean;
+  flair?: string;
+}
+
+export type PublicSubredditPulseMetric = Omit<SubredditPulseMetric, "recentPosts" | "recentComments"> & {
+  recentPosts: PublicSocialItem[];
+  recentComments: PublicSocialItem[];
+};
+
+export type PublicSubredditPulseResponse = Omit<SubredditPulseResponse, "subreddits"> & {
+  subreddits: PublicSubredditPulseMetric[];
+};
+
+export type PublicTickerSocialFeedResponse = Omit<TickerSocialFeedResponse, "items"> & {
+  items: PublicSocialItem[];
+};
