@@ -274,6 +274,29 @@ const envSchema = z.object({
    * REDDIT_DATA_MODE then decides which upstream(s) run.
    */
   REDDIT_INGESTION_ENABLED: boolFromString(false),
+  /**
+   * WORKER KILL SWITCH for EVERY Reddit acquisition job: post and comment sync,
+   * the Banbet stream, the legacy ingestion job and the paced archive loop.
+   * False: the jobs keep their schedule and record a run, but fetch nothing
+   * (success_without_change), and everything already stored is still served.
+   * Default true: acquisition then follows the per-provider flags as before.
+   */
+  REDDIT_ACQUISITION_ENABLED: boolFromString(true),
+  /**
+   * WORKER KILL SWITCH for settlement (resolveYoloBets). False: no prediction
+   * is won or lost, so the weekly and monthly tournament boards stop moving.
+   * Bets stay active and settle on the first run after it is switched back on;
+   * retention keeps the evidence bars of every active bet.
+   */
+  TOURNAMENT_SETTLEMENT_ENABLED: boolFromString(true),
+  /**
+   * WORKER KILL SWITCH for market data acquisition: the quote refresh, the bar
+   * queue (enqueue and drain) and prediction-evidence acquisition request
+   * nothing from the market provider. Stored quotes and bars are still served,
+   * labelled by their age; a switched-off feed never serves mock data.
+   * Default true. MARKET_PREDICTION_ACQUISITION_ENABLED still gates its own job.
+   */
+  MARKET_DATA_ACQUISITION_ENABLED: boolFromString(true),
   /** WORKER: seconds between Reddit ingestion runs. */
   REDDIT_INGESTION_REFRESH_SECONDS: intEnv(900, 60, 86_400),
 

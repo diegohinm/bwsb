@@ -366,6 +366,16 @@ async function runWithLease(
  * optional stagger) so a fresh deploy fills the tables without waiting a full
  * interval.
  */
+/**
+ * A job behind a kill switch. Switched off it still runs on its schedule and
+ * records a healthy run (so it is not reported as stale), but does nothing:
+ * no provider request, no write. `flag` names the switch in the run log.
+ */
+export function pausedUnless(enabled: boolean, flag: string, run: JobFn): JobFn {
+  if (enabled) return run;
+  return async () => ({ status: "success_without_change", paused: true, reason: `${flag}=false: paused by its kill switch` });
+}
+
 export function startJobLoop(options: {
   name: string;
   intervalSeconds: number;

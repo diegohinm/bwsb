@@ -16,7 +16,7 @@ import { SERVICE_ROLE, isApiRole } from "./config/serviceRole.js";
 import { WORKER_NAME } from "./config/ingestion.js";
 import { WORKER_JOB_INTERVAL_SECONDS } from "./config/workerSchedule.js";
 import { describePrismaPool } from "./config/databasePool.js";
-import { isMainModule, startJobLoop, type JobLoopHandle } from "./lib/jobRunner.js";
+import { isMainModule, pausedUnless, startJobLoop, type JobLoopHandle } from "./lib/jobRunner.js";
 import {
   disconnectPrisma,
   prisma,
@@ -265,7 +265,11 @@ export function startSchedulers(): void {
       name: "refreshMarketQuotes",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.refreshMarketQuotes,
       exclusive: true,
-      run: withCacheBump(refreshMarketQuotes, ["dashboard.ticker-strip", "dashboard.trending", "market.movers"]),
+      run: pausedUnless(
+        env.MARKET_DATA_ACQUISITION_ENABLED,
+        "MARKET_DATA_ACQUISITION_ENABLED",
+        withCacheBump(refreshMarketQuotes, ["dashboard.ticker-strip", "dashboard.trending", "market.movers"]),
+      ),
       initialDelayMs: 0,
     }),
     // THE MARKET-DATA PIPELINE, in two halves that never touch Reddit.
@@ -288,7 +292,7 @@ export function startSchedulers(): void {
     startJobLoop({
       name: "enqueueMarketDataJobs",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.enqueueMarketDataJobs,
-      run: enqueueMarketDataWork,
+      run: pausedUnless(env.MARKET_DATA_ACQUISITION_ENABLED, "MARKET_DATA_ACQUISITION_ENABLED", enqueueMarketDataWork),
       // After the first quote refresh, so a cold start does not queue work for
       // symbols the legacy job is about to fetch anyway.
       initialDelayMs: 30_000,
@@ -296,7 +300,7 @@ export function startSchedulers(): void {
     startJobLoop({
       name: "marketDataQueue",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.marketDataQueue,
-      run: runMarketDataQueue,
+      run: pausedUnless(env.MARKET_DATA_ACQUISITION_ENABLED, "MARKET_DATA_ACQUISITION_ENABLED", runMarketDataQueue),
       initialDelayMs: 45_000,
     }),
     // RESOLUTION EVIDENCE: the 1-minute bars active predictions settle from,
@@ -308,7 +312,7 @@ export function startSchedulers(): void {
       name: "acquirePredictionEvidence",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.acquirePredictionEvidence,
       exclusive: true,
-      run: () => acquirePredictionEvidence(),
+      run: pausedUnless(env.MARKET_DATA_ACQUISITION_ENABLED, "MARKET_DATA_ACQUISITION_ENABLED", () => acquirePredictionEvidence()),
       initialDelayMs: 50_000,
     }),
     startJobLoop({
@@ -339,7 +343,7 @@ export function startSchedulers(): void {
       name: "syncRedditPosts",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncRedditPosts,
       exclusive: true,
-      run: syncRedditPosts,
+      run: pausedUnless(env.REDDIT_ACQUISITION_ENABLED, "REDDIT_ACQUISITION_ENABLED", syncRedditPosts),
       initialDelayMs: 15_000,
     }),
     // TICKS EVERY MINUTE; SPENDS FAR LESS OFTEN. The cadence is not enforced by
@@ -353,7 +357,7 @@ export function startSchedulers(): void {
       name: "syncRedditComments",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncRedditComments,
       exclusive: true,
-      run: syncRedditComments,
+      run: pausedUnless(env.REDDIT_ACQUISITION_ENABLED, "REDDIT_ACQUISITION_ENABLED", syncRedditComments),
       initialDelayMs: 45_000,
     }),
     // Rolling retention, once a day, database only. DRY RUN unless
@@ -452,13 +456,13 @@ export function startSchedulers(): void {
       name: "syncWsbBanbets",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.syncWsbBanbets,
       exclusive: true,
-      run: syncWsbBanbets,
+      run: pausedUnless(env.REDDIT_ACQUISITION_ENABLED, "REDDIT_ACQUISITION_ENABLED", syncWsbBanbets),
       initialDelayMs: 135_000,
     }),
     startJobLoop({
       name: "resolveYoloBets",
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.resolveYoloBets,
-      run: resolveYoloBetsJob,
+      run: pausedUnless(env.TOURNAMENT_SETTLEMENT_ENABLED, "TOURNAMENT_SETTLEMENT_ENABLED", resolveYoloBetsJob),
       initialDelayMs: 150_000,
     }),
   );
@@ -498,7 +502,9 @@ export function startSchedulers(): void {
   //
   // Kept behind its flag rather than deleted because it is still the only way
   // to run a paced multi-subreddit backfill, which is a real (manual) need.
-  if (arcticShiftWorkerConfig.enabled) {
+  if (arcticShiftWorkerConfig.enabled && !env.REDDIT_ACQUISITION_ENABLED) {
+    console.log("[worker] arctic_shift paced loop not started: REDDIT_ACQUISITION_ENABLED=false.");
+  } else if (arcticShiftWorkerConfig.enabled) {
     console.warn(
       "[worker] ⚠ ARCTIC_SHIFT_ENABLED=true starts the LEGACY paced loop IN ADDITION to the " +
         "scheduled Reddit sync jobs. Both fetch the same community from the same archive. " +
@@ -534,7 +540,7 @@ export function startSchedulers(): void {
         name: "runRedditIngestion",
         intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.runRedditIngestion,
         exclusive: true,
-        run: runRedditIngestion,
+        run: pausedUnless(env.REDDIT_ACQUISITION_ENABLED, "REDDIT_ACQUISITION_ENABLED", runRedditIngestion),
         // Last of the staggered starts: it is the heaviest provider job.
         initialDelayMs: 20_000,
       }),
