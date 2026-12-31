@@ -402,6 +402,41 @@ export class DatabentoMarketDataProvider implements MarketDataProvider {
     });
   }
 
+  /**
+   * RESOLUTION EVIDENCE (jobs/acquirePredictionEvidence.job.ts): regular-session
+   * 1-minute bars for several symbols, one call per requested span carrying
+   * every symbol that misses it. Coverage-based like every other purchase:
+   * under the dataset/schema acquisition lock, minus what market_data_coverage
+   * already proves, never past the publication edge — so a covered minute is
+   * never bought twice, whoever asked for it first.
+   */
+  async acquireMinuteSpans(
+    requests: ReadonlyArray<{ span: Span; symbols: readonly string[] }>,
+  ): Promise<{ requests: number; records: number; alreadyCovered: number; fetched: AcquisitionResult["fetched"] }> {
+    if (!this.configured) throw new DatabentoNotConfiguredError(this.missing());
+    const total = { requests: 0, records: 0, alreadyCovered: 0, fetched: [] as AcquisitionResult["fetched"] };
+    if (requests.length === 0) return total;
+    const dataset = this.equitiesDataset;
+    const schema = ohlcvSchema("1m");
+    const published = await this.datasetAvailableEnd(schema, dataset);
+    if (!published) throw new Error(`Databento ${dataset} ${schema}: publication end unknown; nothing requested`);
+    for (const request of requests) {
+      const acquired = await acquireCoverage({
+        store: this.coverage,
+        key: this.coverageKey(dataset, schema, "1m"),
+        symbols: request.symbols,
+        span: request.span,
+        publishedThrough: new Date(published),
+        fetch: (symbols, s) => this.fetchBars(dataset, schema, symbols, s),
+      });
+      total.requests += acquired.requests;
+      total.records += acquired.records;
+      total.alreadyCovered += acquired.alreadyCovered;
+      total.fetched.push(...acquired.fetched);
+    }
+    return total;
+  }
+
   async getMarketMovers(params: {
     session: MarketSession | "all";
     limit?: number;

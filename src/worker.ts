@@ -35,6 +35,7 @@ import { setTickerAllowlist } from "./services/social/tickerExtractor.service.js
 import { refreshMarketQuotes } from "./jobs/refreshMarketQuotes.job.js";
 import { enqueueMarketDataWork } from "./jobs/enqueueMarketDataJobs.job.js";
 import { runMarketDataQueue } from "./workers/market/databentoWorker.js";
+import { acquirePredictionEvidence } from "./jobs/acquirePredictionEvidence.job.js";
 import { refreshMarketMovers } from "./jobs/refreshMarketMovers.job.js";
 import { refreshSocialPulse } from "./jobs/refreshSocialPulse.job.js";
 import { describeRedditIngestion, syncRedditPosts } from "./jobs/syncRedditPosts.job.js";
@@ -293,6 +294,18 @@ export function startSchedulers(): void {
       intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.marketDataQueue,
       run: runMarketDataQueue,
       initialDelayMs: 45_000,
+    }),
+    // RESOLUTION EVIDENCE: the 1-minute bars active predictions settle from,
+    // bought on schedule so resolution never waits for a chart view. Exclusive:
+    // one instance buys per tick. Skipped (zero requests) unless
+    // MARKET_PREDICTION_ACQUISITION_ENABLED; bounded by its instrument cap and
+    // daily minute budget, and by the same market-hours gate as the quotes.
+    startJobLoop({
+      name: "acquirePredictionEvidence",
+      intervalSeconds: WORKER_JOB_INTERVAL_SECONDS.acquirePredictionEvidence,
+      exclusive: true,
+      run: () => acquirePredictionEvidence(),
+      initialDelayMs: 50_000,
     }),
     startJobLoop({
       name: "refreshMarketMovers",

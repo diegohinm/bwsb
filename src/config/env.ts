@@ -745,6 +745,28 @@ const envSchema = z.object({
   MARKET_QUEUE_POLL_SECONDS: intEnv(20, 5, 3_600),
   /** How many jobs one drain may claim. Bounds a single run's provider spend. */
   MARKET_QUEUE_BATCH_LIMIT: intEnv(200, 1, 5_000),
+  /**
+   * RESOLUTION EVIDENCE FOR ACTIVE PREDICTIONS (jobs/acquirePredictionEvidence).
+   *
+   * When true the worker buys the 1-minute regular-session bars every active
+   * YOLOPulse bet (championship bets included) needs to be resolved, whether
+   * or not anybody opens a chart: one request per missing span, shared by every
+   * symbol that is missing the same span, never twice for a covered minute.
+   * OFF BY DEFAULT: turning it on is a spending decision with its own limit
+   * below. Off, nothing changes: such bets stay PENDING_VERIFICATION until
+   * their bars exist, and are never marked lost for want of data.
+   */
+  MARKET_PREDICTION_ACQUISITION_ENABLED: boolFromString(false),
+  /** Most distinct instruments one run acquires for (soonest expiry first). */
+  MARKET_PREDICTION_MAX_INSTRUMENTS: intEnv(50, 1, 1_000),
+  /**
+   * Spending limit, in symbol-minutes of 1-minute bars requested per UTC day
+   * (one symbol for one regular-session minute = 1). Counted from this job's
+   * own worker_runs rows, so a restart does not reset it. 0 buys nothing.
+   * 20,000 ≈ 51 symbols for a full 390-minute session; see
+   * docs/DATA_INFRASTRUCTURE.md for the cost estimate.
+   */
+  MARKET_PREDICTION_DAILY_MINUTE_BUDGET: intEnv(20_000, 0, 2_000_000),
 
   /**
    * Whether `prisma db seed` may insert DEVELOPMENT/DEMO content — fake users,

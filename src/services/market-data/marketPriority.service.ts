@@ -33,6 +33,11 @@ import { MARKET_PRIORITY, type MarketPriority } from "./marketDataQueue.service.
  * market_data_jobs keep their meaning and the claim order is unchanged:
  *
  *   P0  open yolo bets and active banbets — they resolve against prices   → REALTIME
+ *       (their QUOTES; the 1-minute bars a YOLOPulse bet is settled from are
+ *       bought by jobs/acquirePredictionEvidence from the same bets, see
+ *       predictionEvidence.service.ts. Official Banbets are settled by the WSB
+ *       bot's verdict and candidate ones from stored quotes, so neither needs
+ *       minute bars.)
  *   P1  the top N trending tickers (Top Tickers)                         → REALTIME
  *   P2  watchlists, portfolios, open virtual positions                   → REALTIME
  *   P3  benchmarks SPY QQQ DIA IWM and the MAG7                          → TRENDING

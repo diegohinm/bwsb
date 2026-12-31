@@ -28,6 +28,7 @@
     "leaderboard:recalculate": "tsx src/jobs/recalculateLeaderboard.job.ts",
     "market:enqueue": "tsx src/jobs/enqueueMarketDataJobs.job.ts",
     "market:refresh": "tsx src/jobs/refreshMarketQuotes.job.ts",
+    "market:evidence": "tsx src/jobs/acquirePredictionEvidence.job.ts",
     "market:coverage": "tsx src/scripts/marketCoverage.ts",
     "mindcase:agent": "tsx src/scripts/inspectMindcaseAgent.ts",
     "movers:refresh": "tsx src/jobs/refreshMarketMovers.job.ts",

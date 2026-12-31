@@ -15,6 +15,9 @@ export const WORKER_JOB_INTERVAL_SECONDS = {
   refreshMarketQuotes: env.MARKET_DATA_REFRESH_SECONDS,
   enqueueMarketDataJobs: env.MARKET_DATA_REFRESH_SECONDS,
   marketDataQueue: env.MARKET_QUEUE_POLL_SECONDS,
+  // Resolution evidence for active predictions; a no-op unless
+  // MARKET_PREDICTION_ACQUISITION_ENABLED (same cadence as the quote refresh).
+  acquirePredictionEvidence: env.MARKET_DATA_REFRESH_SECONDS,
   refreshMarketMovers: env.MARKET_MOVERS_REFRESH_SECONDS,
   syncRedditPosts: env.REDDIT_POSTS_INTERVAL_MINUTES * 60,
   // Ticks every minute; the spend cadence is each thread's persisted next_sync_at.
