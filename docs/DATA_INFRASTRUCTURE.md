@@ -668,36 +668,278 @@ because it is the only writer that can hit the new indexes.
   dedup migration.
 - Dropping one is a deliberate, approved decision that comes with a dedup plan.
 
-## 8. Verification status (2026-12-30, third round)
+### 7.5 Since the merge: new code on the old schema (2026-12-31)
 
-Full detail is in `.ai/reports/20261230-data-infrastructure-report.md` (part 4)
-and `.ai/reports/20261230-provider-validation-report.md`, outside this
-repository. Branch `feat/data-infrastructure` in both repositories, not pushed.
+`feat/data-infrastructure` was merged into `main` (bwsb `17d80b6`, fwsb
+`1b9d69b`) and Render auto-deployed bwsb. **None of the four migrations has been
+applied** (read-only check, 2026-12-31: `_prisma_migrations` shows 33 applied,
+newest `20261216100000_community`). So since that deploy the API and worker run
+code that expects tables and columns the database does not have:
 
-- **Tests:** bwsb `npm test` 1,613/1,613; integration
-  `--only=disposable` 34/34; `typecheck` and `eslint .` clean. fwsb: vitest
-  750/750, script tests 27/27, `tsc -p e2e`, and the build passes.
-- **Isolated E2E** (synthetic fixtures, local Postgres, API and Vite; no
-  production credentials): **128 passed, 0 failed, 0 skipped, 0 flaky**. The
-  API's network guard recorded 0 outbound connections during the run.
-- **Earlier E2E rounds:**
+| Symptom (read-only evidence) | Cause | Data lost or spent? |
+|---|---|---|
+| `refreshMarketQuotes` and the market-data queue fail; 646 QUOTE jobs FAILED after 4 attempts, 154 PENDING | `market_data_coverage` is missing | No. A failing pass makes only free metadata calls. Nothing is deleted |
+| `dataRetention` fails | `reddit_coverage_intervals` is missing | No: it fails before counting, so nothing is deleted |
+| `syncReddit*` fails | `reddit_ingestion_cursors.circuit_state` is missing | No new content is stored. The outage is visible as gaps once coverage exists |
+| `syncWsbBanbets` and some Banbet reads fail (P2022) | `wsb_banbets.outcome_url` is missing | No. Reads without an explicit select fail; the explicit selects added since avoid it |
+| `/api/market-data/candles/:symbol` can answer 500 | `market_data_coverage` is missing | No |
 
-  | Run | Data | Passed | Failed | Skipped |
-  |---|---|---|---|---|
-  | baseline (`521646b`/`43dc749`) | demo seed | 93 | 15 | 20 |
-  | branch before the E2E fixes | demo seed | 94 | 14 | 20 |
-  | branch with E2E fixes, run 3 | synthetic fixtures | 128 | 0 | 0 |
-  | third round (this) | synthetic fixtures | **128** | **0** | **0** |
+**Do not delete, retry or edit the failed or pending jobs** (no approval for
+that, and none is needed). The FAILED rows are history. The PENDING ones drain
+by themselves at the next gate window once the table exists.
 
-- **Fixed this round:**
-  - Prediction resolution: pending verification instead of a loss on
-    incomplete coverage (§3.1).
-  - Databento: the live intraday edge is now used, not only T+1 (§3).
-  - Retention: banbet-linked content now expires, and the verdict permalink is
-    kept (§5).
-  - The job-lease tests are deterministic.
-  - An RLS regression test was added.
-- **Still open:** Reddit's terms are unread (automated fetching refused). The
-  FetchLayer probe is blocked because no API key is available. The live
-  intraday check needs a regular session. Resolution bars are only acquired
-  through chart reads (§3).
+**The code on `main` after `16589fa` prevents a repeat of this.** The schema
+gate (`c4c1eba`) makes `/health` answer 503 and the worker stand down while the
+schema is incompatible: Render keeps the previous deploy instead of switching
+to one that cannot work. The build currently deployed (`17d80b6`) predates the
+gate. So migrate **before** the next deploy, or that deploy is held back by its
+own health check. That is the intended outcome, but it is still a deploy that
+does not go live.
+
+**Coordinated procedure** (each step needs approval; nothing here has run):
+
+1. **Window.** Outside the regular session (before 09:30 or after 16:15 ET).
+   Approval for: suspending `bwsb-worker`, applying 4 migrations, deploying.
+2. **Backup.** Confirm the Supabase backup/PITR recency. `pg_dump` of
+   `reddit_ingestion_cursors`, `wsb_banbets`, `social_posts` and
+   `social_comments` to an encrypted location outside every repository.
+3. **Read-only pre-checks** (`BEGIN READ ONLY`, counts and catalog only):
+   ```sql
+   SELECT migration_name FROM _prisma_migrations
+    WHERE finished_at IS NOT NULL ORDER BY migration_name DESC LIMIT 1;  -- 20261216100000_community
+   -- the canonical indexes' own expression (migration 20261230120000):
+   SELECT count(*) FROM (SELECT 1 FROM social_comments WHERE reddit_id IS NOT NULL
+     GROUP BY regexp_replace(reddit_id, '^t[0-9]_', '') HAVING count(*) > 1) d;  -- 0
+   SELECT count(*) FROM (SELECT 1 FROM social_posts WHERE reddit_id IS NOT NULL
+     GROUP BY regexp_replace(reddit_id, '^t[0-9]_', '') HAVING count(*) > 1) d;  -- 0
+   SELECT indexrelid::regclass, indisvalid FROM pg_index
+    WHERE indexrelid::regclass::text LIKE '%canonical%';                  -- no rows
+   SELECT count(*) FROM pg_stat_activity
+    WHERE state <> 'idle' AND xact_start < now() - interval '5 seconds';  -- 0
+   ```
+4. **Suspend `bwsb-worker`** (Render dashboard, operator). Wait until its
+   sessions are gone (`pg_stat_activity` by application name) and its
+   `job_leases` have expired. The API stays up.
+5. **Migrate, from a clean checkout of `main`** at the release commit, on the
+   operator machine, with `DATABASE_URL` set to the **session** pooler in the
+   shell only (never printed, never committed):
+   ```sh
+   git status --short            # must be empty
+   npm ci
+   node scripts/prisma-migrate.mjs status   # lists exactly the 4 pending
+   npm run db:setup                         # = prisma migrate deploy, in order:
+   # 20261217120000_enable_rls_remaining_tables
+   # 20261230120000_data_infrastructure
+   # 20261230160000_market_data_coverage
+   # 20261230180000_banbet_outcome_permalink
+   node scripts/prisma-migrate.mjs status   # "Database schema is up to date"
+   ```
+   Lock waits are bounded by the role's `statement_timeout` (2 min observed
+   2026-12-31). `lock_timeout` is 0. A shorter bound can be put in the URL
+   (`options=-c%20lock_timeout%3D5s`), but it is UNVERIFIED that Prisma's schema
+   engine forwards it. Do not change the role's settings for this.
+   **Never** use `migrate reset`, `db push`, or `migrate resolve --applied` for a
+   migration that did not run.
+6. **Verify.** `GET /health/schema` (operator-only: internal secret or admin session) reports
+   `compatible` with no missing objects. Also: the 4 rows in
+   `_prisma_migrations` are finished; the 5 tables and 3 columns exist; the two
+   canonical indexes are valid; RLS is on everywhere (§7.3 step 6).
+7. **Deploy `bwsb-api`** (the current `main`). Its health check passes only
+   with the schema verified. Smoke-test as in §7.3 step 7. **Note the content
+   policy (§9):** with no `REDDIT_CONTENT_*` variables set, Reddit content and
+   Reddit-derived statistics are OFF in production. Pages show a neutral "not
+   enabled" notice. Set the variables (§9.4) before or with this deploy if
+   anything is to be shown, and only for a provider whose terms permit it.
+8. **Deploy fwsb**, then **`bwsb-worker`** with every paid and destructive flag
+   at its default, and unsuspend it. Watch: the PENDING QUOTE jobs drain;
+   `market_data_coverage` rows appear; no P2022, 23505 or lease errors;
+   `/health/schema` stays compatible.
+9. **Rollback** as in §7.4. The unique indexes are not dropped as a rollback
+   step. The previous API build is compatible with the new schema.
+
+## 8. Intraday market data: what is verified, and how to verify the rest
+
+**What the code does** (§3): the worker buys `ohlcv-1m` up to Databento's
+**live edge**, read from the 422 `available_end` answer to a probe. It does not
+stop at the T+1 boundary (05:00Z). On EQUS.MINI the edge is normally 10–25 min
+behind the clock during the session; the 15-minute cutoff is applied on top.
+
+**What is NOT verified:** that this happens in production during a regular
+session. Every check so far ran outside one, or against stubs. Until the check
+below passes, the status is **UNVERIFIED** and nothing may call the data
+"delayed intraday". Before it passes, the honest description is "previous
+session".
+
+**Words.** The **last regular-session bar close** is the close of the 15:59 ET
+`ohlcv-1m` bar, which is what the store holds. The **official close** is the
+exchange's closing auction price. They can differ and are labelled
+differently. Next-day (T+1) data is never described as delayed intraday data.
+
+**Bounded verification procedure** (one regular session, after §7.5; read-only
+except what the worker writes on its normal schedule):
+
+1. Between 10:30 and 15:30 ET, with the worker running at
+   `MARKET_DATA_REFRESH_SECONDS=300`:
+   ```sql
+   SELECT symbol, max(range_end) AS covered_to, now() - max(range_end) AS behind
+     FROM market_data_coverage
+    WHERE schema = 'ohlcv-1m' AND status = 'covered' AND invalidated_at IS NULL
+    GROUP BY symbol ORDER BY behind LIMIT 10;
+   ```
+   **Pass:** `behind` is between about 15 and 40 minutes and moves forward on
+   the next run. **Fail:** `covered_to` is the previous session's close, which
+   means the edge probe failed and the worker fell back to T+1 (safe, but
+   stale).
+2. One API read: `GET /api/market-data/candles/SPY?timeframe=1m`. The last bar
+   matches `covered_to`, and its label says delayed, not real-time.
+3. After 16:15 ET: the 15:59 ET bar is stored and labelled as the last
+   regular-session bar, not as the official close.
+4. Spend: the Databento portal shows the session's bytes. Compare with the
+   estimate below, which is not billing evidence.
+
+**Cost estimate** (the measured `get_cost` basis only: SPY, one regular session
+of `ohlcv-1m` = $0.000244, i.e. about $6.26 × 10⁻⁷ per symbol-minute; 390 minutes ×
+21 sessions a month). This is **not an invoice**, and **no saving is claimed
+without billing evidence**. No data was bought to produce it.
+
+| Instruments | Per session | Per month (21 sessions) |
+|---|---|---|
+| 10 | ≈ $0.0024 | ≈ $0.05 |
+| 50 | ≈ $0.012 | ≈ $0.26 |
+| 100 | ≈ $0.024 | ≈ $0.51 |
+| 250 | ≈ $0.061 | ≈ $1.28 |
+
+Prediction evidence (`MARKET_PREDICTION_ACQUISITION_ENABLED`, off by default)
+buys only the instruments of open predictions, capped by
+`MARKET_PREDICTION_MAX_INSTRUMENTS` (50) and
+`MARKET_PREDICTION_DAILY_MINUTE_BUDGET` (20,000 symbol-minutes a day ≈ $0.0125
+a day at the same basis).
+
+## 9. Reddit content display policy
+
+### 9.1 Three permissions, not one
+
+Being able to **fetch** a comment, being allowed to **count** it, and being
+allowed to **show** it are separate permissions. None of them implies another:
+
+| Permission | Variables | Default |
+|---|---|---|
+| acquisition | `<P>_ENABLED` (sourceConfig) | unchanged |
+| analytics (sentiment, mentions, trends, rankings, Banbet boards) | `REDDIT_ANALYTICS_ENABLED` + `<P>_ANALYTICS_ENABLED` | off |
+| display | `REDDIT_CONTENT_DISPLAY_MODE` + `<P>_CONTENT_DISPLAY_MODE` | `disabled` |
+| usernames (Banbet authors) | `<P>_USERNAME_DISPLAY_ENABLED` | off: stable pseudonym |
+| raw retention | `REDDIT_RETENTION_DAYS` + `<P>_RAW_RETENTION_DAYS` (shorter only) | 30 days, job is a dry run |
+
+Changing any of these changes what the API returns. It never starts a
+provider, never spends money, and never changes what the worker fetches.
+
+### 9.2 Modes and enforcement
+
+- `disabled`: the item is not returned. Content routes answer **451** with
+  `reason: reddit_content_disabled`; statistics routes answer 451 with
+  `reddit_analytics_disabled`; the WebSocket closes with 1008. All carry
+  `Cache-Control: no-store`.
+- `metadata_only`: id, time, score, subreddit and link. No title, no text.
+- `preview`: a bounded excerpt (default 100 characters, configurable from 20
+  to 500). It is grapheme-safe, cut at a word boundary, with the ellipsis
+  inside the limit, and markup, invisible and direction-override characters
+  are stripped. A short comment is excerpted to at most half of itself, or
+  shown as metadata only. Nothing is invented. A long title is bounded the
+  same way.
+- `full`: complete text. Needs `REDDIT_CONTENT_FULL_DISPLAY_ENABLED=true` as
+  well, and is never reached by default or by fallback.
+  `REDDIT_CONTENT_EXPAND_ENABLED` is only valid with `full`.
+
+The **effective mode** of an item is the most restrictive of the global mode
+and the mode of every provider its stored copy came from (`provider`, or
+`reddit_posts.sources[]`). Unknown or missing provenance is `disabled`. A
+record merged from two providers is never upgraded to the more permissive one.
+Statistics are published only while **every provenance present in the stored
+corpus** (posts and comments inside the retention window, and every Banbet) is
+permitted analytics. The check fails closed and is cached for a minute per
+policy version.
+
+Enforcement is in the API, before the response exists
+(`services/social/redditContentPresentation.service.ts`): allowlisted DTOs
+built field by field. Below `full` there is no `body`, `selftext`, `rawText`,
+`rawData` or `originalContent`. Searches match only the text the reader would
+see, so repeated queries cannot reconstruct hidden text. The frontend never
+receives more than it may show. "Read on Reddit" is a validated https link to
+a Reddit host: opening it makes no request of ours and loads no embed or
+script.
+
+The policy is validated at boot by both processes. An invalid combination
+stops the process: `full` without its flag, expand without `full`,
+enforcement off in production, an out-of-range value, a provider limit longer
+than the global one, or a misspelt provider prefix. Its short hash
+(`policyVersion`) is part of every response-cache key and is exposed in
+`/api/runtime-config`.
+
+### 9.3 Deletion and retention
+
+- **Specific deleted or removed content:** `npm run reddit:redact -- --kind
+  comment|post --ids a,b --reason author_deleted|moderator_removed|account_deleted|provider_notice|reddit_notice`
+  is a dry run (counts only) unless `--execute` is given. It redacts in place
+  with `[deleted]`, so a provider re-delivering the item cannot restore it. An
+  account deletion also clears the author reference and the Banbet display
+  username. It writes a `deleted_or_changed_content_events` row (open live
+  clients drop the item) and bumps the `reddit.content` cache version (every
+  API process drops its cached Reddit responses). Nothing schedules it, and it
+  has not been run against production.
+- **By age:** the retention job (§5), with optional shorter per-provider
+  periods. Derived aggregates are not raw content and are kept.
+- Reviewer-supplied policy findings (Data API Terms §3.1 and others) are
+  recorded, labelled as such, in
+  `.ai/reports/20261230-provider-validation-report.md`. They were not
+  independently retrieved: the fetch tools refuse reddit.com and redditinc.com.
+
+### 9.4 Recommended Render environment (not applied: operator decision)
+
+Nothing is set by this repository. `render.yaml` does not carry these values.
+For a provider whose terms the operator has confirmed permit the use:
+
+```
+REDDIT_CONTENT_DISPLAY_MODE=preview        # or metadata_only
+REDDIT_CONTENT_PREVIEW_MAX_LENGTH=100
+REDDIT_CONTENT_EXTERNAL_LINK=true
+REDDIT_ANALYTICS_ENABLED=true              # only if statistics are permitted
+<P>_CONTENT_DISPLAY_MODE=preview           # per permitted provider
+<P>_ANALYTICS_ENABLED=true                 # per permitted provider
+# Leave unset: REDDIT_CONTENT_FULL_DISPLAY_ENABLED, REDDIT_CONTENT_EXPAND_ENABLED,
+# <P>_USERNAME_DISPLAY_ENABLED, REDDIT_CONTENT_POLICY_ENFORCEMENT_ENABLED.
+```
+
+Until then production shows no Reddit content and no Reddit-derived
+statistics. Market data, native YOLOPulse predictions and community features
+are unaffected.
+
+**Statistics need every stored provenance.** A read-only check on 2026-12-31
+(the API's own corpus query) found, inside the 30-day window, 46
+`mindcase` posts dated 2026-12-16 to 2026-12-23 beside the `arctic_shift`
+rows. With only `ARCTIC_SHIFT_ANALYTICS_ENABLED=true`, every Reddit-derived
+statistic therefore stays withheld (451 `reddit_analytics_disabled`, or listed
+in the ticker overview's `withheld_sections`) until
+about 2027-01-22. Content display is per record, so it is not affected. To
+publish statistics sooner, either set `MINDCASE_ANALYTICS_ENABLED=true` (this
+does not activate Mindcase acquisition; only if Mindcase's terms permit it) or
+remove those rows (a production deletion: needs its own approval).
+
+## 10. Verification status (2026-12-31)
+
+- **bwsb:** `npm test` 1,694/1,694; integration `--only=disposable` 48/48
+  (including the exposure crawler over every GET route in three modes, SSE,
+  search oracles, the SQL corpus check, and redaction); `tsc` and `eslint .`
+  clean.
+- **fwsb:** vitest 757/757 (run from PowerShell: under Git Bash, the
+  lowercase `c:` path breaks one glob-import test, `publicEnv.test.ts`); script
+  tests 27/27; `tsc -p e2e`; build.
+- **Isolated E2E** (disposable Postgres with fixtures; the API run with an
+  explicit `preview` + analytics policy for `arctic_shift`, since the defaults
+  turn both off): Playwright 128/128, none skipped. The first run had 8
+  failures, all one stale locator (`u/<pseudonym>`); after the fix, the banbet
+  spec passed 40/40 and a fresh full run passed 128/128. The API's network
+  guard recorded no outbound request.
+- **Still open:** production migrations (§7.5, approval); live intraday
+  verification (§8, a regular session after migrating); Reddit terms are
+  unread by any tool here; the FetchLayer probe is blocked without
+  `FETCHLAYER_API_KEY`.

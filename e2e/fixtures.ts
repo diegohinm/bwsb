@@ -486,6 +486,9 @@ async function writeLegacyMentions(): Promise<number> {
         permalink: i % 5 === 0 ? null : `/r/wallstreetbets/comments/${id}/`,
         redditCreatedAt: created,
         source: "arctic_shift",
+        // As ingestion stores it (redditContent.repository): the provenance
+        // the content display policy is applied to.
+        sources: ["arctic_shift"],
         fetchedAt: created,
       },
     });
