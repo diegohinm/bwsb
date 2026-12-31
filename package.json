@@ -11,6 +11,7 @@
     "backfill:reddit": "tsx src/scripts/backfillRedditAnalytics.ts",
     "reddit:validate:fetchlayer": "tsx src/scripts/validateFetchLayer.ts",
     "reddit:recover": "tsx src/scripts/recoverRedditHistory.ts",
+    "reddit:redact": "tsx src/scripts/redactRedditContent.ts",
     "build": "npm run version:generate && tsc",
     "calendar:earnings:refresh": "tsx src/jobs/refreshEarningsCalendar.job.ts",
     "db:backfill-avatars": "tsx src/scripts/backfillAvatars.ts",

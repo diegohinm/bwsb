@@ -27,6 +27,7 @@ import type {
   SubredditPulseMetric,
   PulseTimeframe,
 } from "../services/social/socialData.types.js";
+import { REDACTION_MARKER } from "../services/social/redditContentDeletion.service.js";
 
 /**
  * Social snapshot storage — the handoff between the ingestion worker and the API.
@@ -110,6 +111,20 @@ async function skipOnUniqueConflict<T>(write: () => Promise<T>): Promise<T | nul
   }
 }
 
+async function redactedExternalIds(items: SocialPostItem[]): Promise<Set<string>> {
+  const commentIds = items.filter((i) => i.type === COMMENT_TYPE).map((i) => i.id);
+  const postIds = items.filter((i) => i.type !== COMMENT_TYPE).map((i) => i.id);
+  const [c, p] = await Promise.all([
+    commentIds.length > 0
+      ? prisma.socialComments.findMany({ where: { externalId: { in: commentIds }, body: REDACTION_MARKER }, select: { externalId: true } })
+      : Promise.resolve([]),
+    postIds.length > 0
+      ? prisma.socialPosts.findMany({ where: { externalId: { in: postIds }, body: REDACTION_MARKER, title: null }, select: { externalId: true } })
+      : Promise.resolve([]),
+  ]);
+  return new Set([...c, ...p].map((r) => r.externalId));
+}
+
 export async function saveSocialItems(
   items: SocialPostItem[],
 ): Promise<{ posts: number; comments: number }> {
@@ -117,7 +132,14 @@ export async function saveSocialItems(
   let comments = 0;
   const pending: PendingAssociation[] = [];
 
+  // TOMBSTONES STAY TOMBSTONES. A row redacted to the deletion marker
+  // (services/social/redditContentDeletion.service.ts) is skipped entirely: the
+  // update branch never restores its text, and it must not re-derive tickers or
+  // sentiment from a provider copy that still holds the removed content either.
+  const redacted = await redactedExternalIds(items);
+
   for (const it of items) {
+    if (redacted.has(it.id)) continue;
     if (it.type === COMMENT_TYPE) {
       const row = await skipOnUniqueConflict(() => prisma.socialComments.upsert({
         where: { externalId: it.id },

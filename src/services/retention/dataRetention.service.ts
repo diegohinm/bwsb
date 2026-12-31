@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { env } from "../../config/env.js";
 import { prisma } from "../../lib/prisma.js";
 import { getRedditSourcesConfig } from "../reddit/sources/sourceConfig.js";
+import { getRedditContentPolicy } from "../../config/redditContentPolicy.js";
 
 /**
  * ROLLING RETENTION — 30 days of Reddit content by PUBLICATION time, plus the
@@ -82,22 +83,39 @@ async function avgRowBytes(
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/**
+ * Shorter periods for content from particular providers (`<P>_RAW_RETENTION_DAYS`,
+ * which config/redditContentPolicy.ts refuses to set LONGER than the global
+ * period). Only providers whose period is actually shorter are listed.
+ */
+export function providerCutoffs(now: Date, globalDays: number): { provider: string; cutoff: Date }[] {
+  return Object.values(getRedditContentPolicy().providers)
+    .filter((p) => p.rawRetentionDays < globalDays)
+    .map((p) => ({ provider: p.provenance, cutoff: new Date(now.getTime() - p.rawRetentionDays * 86_400_000) }));
+}
+
 async function socialTable(params: {
   table: "social_posts" | "social_comments";
   cutoff: Date;
+  providerCutoffs?: { provider: string; cutoff: Date }[];
   dryRun: boolean;
   batchSize: number;
   maxBatches: number;
 }): Promise<RetentionTableReport> {
   const t = Prisma.raw(params.table);
   // By publication time only. No reference — a Banbet's, the bot's — keeps it.
-  const eligible = Prisma.sql`x.posted_at < ${params.cutoff}`;
+  // A provider with a shorter period expires its own rows earlier.
+  const shorter = (params.providerCutoffs ?? []).map(
+    (c) => Prisma.sql` OR (x.provider = ${c.provider} AND x.posted_at < ${c.cutoff})`,
+  );
+  // Prisma.join refuses an empty list, hence the explicit empty case.
+  const eligible = Prisma.sql`(x.posted_at < ${params.cutoff}${shorter.length > 0 ? Prisma.join(shorter, "") : Prisma.empty})`;
 
   const [counts] = await prisma.$queryRaw<{ eligible: number; old: number }[]>(Prisma.sql`
     SELECT count(*) FILTER (WHERE ${eligible})::int AS eligible,
            count(*)::int AS old
       FROM ${t} x
-     WHERE x.posted_at < ${params.cutoff}`);
+     WHERE ${eligible}`);
   const eligibleRows = Number(counts?.eligible ?? 0);
   const preservedRows = Number(counts?.old ?? 0) - eligibleRows;
   const width = await avgRowBytes(params.table).catch(() => null);
@@ -193,9 +211,17 @@ export async function runDataRetention(options: { now?: Date; forceDryRun?: bool
   const cutoff = new Date(now.getTime() - config.days * 86_400_000);
 
   const tables: RetentionTableReport[] = [];
+  const shorter = providerCutoffs(now, config.days);
   for (const table of ["social_comments", "social_posts"] as const) {
     tables.push(
-      await socialTable({ table, cutoff, dryRun, batchSize: config.batchSize, maxBatches: config.maxBatches }),
+      await socialTable({
+        table,
+        cutoff,
+        providerCutoffs: shorter,
+        dryRun,
+        batchSize: config.batchSize,
+        maxBatches: config.maxBatches,
+      }),
     );
   }
   tables.push(
