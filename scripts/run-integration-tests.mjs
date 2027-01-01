@@ -17,6 +17,8 @@
  *
  * Both passes always run; the exit code is 1 if either failed. Docker is
  * required for pass 2: without it pass 2 FAILS. It is never skipped.
+ * The one exception is the global switch: RUN_TESTS=false in .env.docker runs
+ * nothing and exits 77 (scripts/test-control.mjs), which no caller counts as a pass.
  *
  * `--only=supabase` or `--only=disposable` runs a single pass.
  * `--files=<substring>` runs only the files whose name contains it (still in
@@ -233,5 +235,8 @@ async function main(argv) {
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  // RUN_TESTS=false in .env.docker: prints "Tests skipped: RUN_TESTS=false" and
+  // exits 77 before any container starts. Only here, never at import time.
+  await import('./test-control.mjs')
   process.exitCode = await main(process.argv.slice(2))
 }
