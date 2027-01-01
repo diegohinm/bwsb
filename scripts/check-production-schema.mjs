@@ -382,6 +382,13 @@ export async function runProductionSchemaCheck({
     report.completed = true
   }
 
+  // The deadline timer is deliberately NOT unref()'d. While the check waits on a
+  // database or container that never answers, this timer can be the only thing
+  // keeping the event loop alive; unref()'d, Node would let the loop drain with
+  // the check still pending (node:test then cancels it: "Promise resolution is
+  // still pending but the event loop has already resolved") instead of
+  // reporting the timeout. `finally` clears it, so it never outlives the check,
+  // and the CLI exits explicitly after a timeout, whatever work was abandoned.
   try {
     await Promise.race([
       work(),
@@ -390,7 +397,6 @@ export async function runProductionSchemaCheck({
           () => reject(new CheckTimeoutError(`the check did not finish within ${Math.round(timeoutMs / 1000)} s`)),
           timeoutMs,
         )
-        timer.unref?.()
       }),
     ])
   } catch (err) {
