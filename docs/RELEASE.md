@@ -48,8 +48,10 @@ humans and smoke tests: a slow database must not fail a deploy or a rollback.
    wait until `GET /version` on the API reports the new commit, then merge fwsb.
 4. **Merge to `main`.** CI runs lint, typecheck, unit and integration tests
    (integration applies the migrations to the **test** project), build and
-   *Generate Version*, then *Deploy Production* calls both Render deploy hooks
-   with the same `ref`. API and worker always run the same commit.
+   *Generate Version*, then the **Database Compatibility Check** compares the
+   production database with the commit (section 5). Only if it passes does
+   *Deploy Production* recheck and call both Render deploy hooks with the same
+   `ref`. API and worker always run the same commit.
 5. **Verify.** See *After a deploy or rollback* below.
 
 Render keeps the old instance running until the new one is live, so for a short
@@ -57,16 +59,12 @@ window the old and the new code run side by side against the same schema
 ([RELIABILITY.md](RELIABILITY.md), connection budget). That is one more reason
 every migration must work with the previous release.
 
-**Timing the migration.** The merge itself starts the deploy, so the migration
-has to land in between:
-
-- *Preferred:* protect the `production` GitHub environment with a required
-  reviewer. *Deploy Production* then waits for approval after the integration
-  job has applied the migration to the test project. Apply it to production
-  (section 3), then approve.
-- *Without that protection:* apply the migration to production right before
-  merging the reviewed pull request. An expand-only migration is harmless to
-  the release that is still running.
+**Timing the migration.** A merge whose migrations production does not have yet
+is not deployed: the Database Compatibility Check fails and lists them, and the
+running release keeps serving. Either apply the (expand-only) migration to
+production right before merging, or merge, apply it (section 3) and re-run the
+blocked run's failed jobs (section 5). No approval step is needed for a release
+whose schema is already in place.
 
 ## 3. Database migrations
 
@@ -243,3 +241,136 @@ from `main` with a revert commit first. Prisma applies whatever is in
 - Frontend: `https://<site>/build-info.json` reports the expected version; the
   browser console shows *YOLOPulse — Application Versions*.
 - `npm run prisma:status`: the schema matches what the running commit expects.
+
+## 5. Database Compatibility Check (automatic pre-deploy gate)
+
+Every push to `main` deploys automatically **only if** the production database
+already has everything that commit needs. Nothing in CI ever changes the
+production schema: no `prisma migrate deploy|dev|reset|resolve`, no `db push`,
+no DDL or DML (`scripts/__tests__/ci-deploy-gate.test.mjs` keeps it so).
+
+```
+push to main → Lint, Typecheck, Tests, Build, Integration Tests (TEST project), Generate Version
+             → Database Compatibility Check ── blocked → nothing deployed, running release untouched
+             → Deploy Production: recheck → still main's head? → API hook → Worker hook (ref = this commit)
+```
+
+**What it checks** (`scripts/check-production-schema.mjs`, logic in
+`src/lib/productionSchemaCheck.ts`), in one `READ ONLY REPEATABLE READ`
+transaction as a dedicated role:
+
+1. *Expected schema*: a throwaway `postgres:17-alpine` (production's major) on
+   the runner, built from the commit's migration files exactly like
+   integration pass 2; its `public` catalog is what the commit expects.
+2. *Production*: the role's privileges; `_prisma_migrations`;
+   `checkSchemaCompatibility` (the runtime gate's own check: required
+   migrations, failed migrations, the tables/columns/indexes the code queries);
+   and every relation, column (type, nullability, default), index, constraint,
+   function, trigger and extension of step 1, which production must have with
+   the same definition. Extra objects in production are fine.
+3. *`prisma migrate status`* (Prisma 6.19.3, pinned) with the same credential:
+   exit 0 required; only the exit code is used (its output names the host and,
+   on auth failure, the user). It is not enough alone: it reports "up to date"
+   when production has a migration the commit lacks and when a checksum changed.
+
+**It blocks** (job fails, Deploy Production is skipped, no hook is called) on:
+pending migrations; failed/unfinished migrations; a migration recorded in
+production but absent from the commit (divergent history); no
+`_prisma_migrations`, or one the role cannot read; any missing or different
+table, column, index, constraint, function, trigger or extension; Prisma not
+reporting "up to date"; a credential that can write, own, or run DDL; a
+missing or malformed secret; connection, authentication, TLS or permission
+failure; a lock or statement timeout, or the whole check exceeding 5 minutes;
+the expected schema not being buildable; any unexpected error. An unknown
+result is a block. A checksum that matches no LF/CRLF form of the file is only
+a warning: two migrations in production were applied from a checkout with
+mixed line endings and can never match a Linux checkout, and the catalog
+comparison already covers what a changed migration would have done.
+
+**Required GitHub secrets** (Settings → Secrets and variables → Actions):
+
+| Secret | Scope | Value |
+|---|---|---|
+| `PRODUCTION_DATABASE_READONLY_URL` | repository | `postgresql://yolopulse_schema_checker.<PROJECT_REF>:<PASSWORD>@aws-0-<region>.pooler.supabase.com:5432/postgres` (session pooler; GitHub runners have no IPv6 for the direct host) |
+| `PRODUCTION_DATABASE_CA_CERT` | repository, optional | Supabase → Database settings → SSL certificate (PEM). Without it TLS is used but the certificate is not verified (warning in the summary). If the check then reports `tls_failed`, that certificate does not sign the pooler's chain: remove the secret. |
+| `RENDER_API_DEPLOY_HOOK_URL`, `RENDER_WORKER_DEPLOY_HOOK_URL` | `production` environment (unchanged) | Render deploy hooks |
+
+Missing `PRODUCTION_DATABASE_READONLY_URL` blocks every deploy. Never use the
+application's `DATABASE_URL` here: the check refuses any role that can write.
+(Read-only check of production on 2027-01-01: `PUBLIC` holds no privilege on
+schema `public` or its tables and only CONNECT/TEMPORARY on the database, so
+the role below inherits nothing more; Supavisor's `pgbouncer.get_auth` exists,
+which is what lets a custom role log in through the pooler as
+`ROLE.PROJECT_REF` — not yet tried with this role.)
+
+**Minimum database permissions.** Run once on production as `postgres`, with
+separate approval (the checker never does it). Generate the password with
+`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`;
+it goes only into the secret. `checkerRoleSql()` produces this exact SQL and
+the integration test runs it on a real PostgreSQL:
+
+```sql
+CREATE ROLE yolopulse_schema_checker WITH LOGIN PASSWORD 'REPLACE_WITH_GENERATED_PASSWORD'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 3;
+ALTER ROLE yolopulse_schema_checker SET default_transaction_read_only = on;
+ALTER ROLE yolopulse_schema_checker SET statement_timeout = '30s';
+ALTER ROLE yolopulse_schema_checker SET idle_in_transaction_session_timeout = '60s';
+GRANT CONNECT ON DATABASE postgres TO yolopulse_schema_checker;
+GRANT USAGE ON SCHEMA public TO yolopulse_schema_checker;
+GRANT SELECT ON TABLE public._prisma_migrations TO yolopulse_schema_checker;
+CREATE POLICY yolopulse_schema_checker_read_migration_history ON public._prisma_migrations
+  FOR SELECT TO yolopulse_schema_checker USING (true);
+```
+
+Why the policy: `0_init` enabled row-level security on every table in
+`public`, `_prisma_migrations` included, with no policy, so a non-owner role
+reads zero history rows (and `prisma migrate status` then calls every
+migration pending). The policy applies to this role only. The catalog
+(`pg_catalog`) is readable without table privileges, so nothing else is
+granted: the role cannot read application data, write, or create objects.
+
+**Identify pending migrations**: the job summary and the `::error` annotation
+of the Database Compatibility Check list them by name. Actions → *YOLOPulse
+CI* → *Run workflow* on `main` runs the check without deploying (a manual run
+never deploys). Locally, `npm run prisma:status` with the session-pooler URL.
+
+**Re-run a blocked release**: apply the migrations (section 3, with approval
+and a backup), then Actions → the **newest** run on `main` → *Re-run failed
+jobs*. The check runs again against the schema as it is now, and Deploy
+Production rechecks right before the hooks. A run overtaken by a newer push
+deploys nothing (its summary says *superseded*); re-run the newest one.
+
+**Two layers.** This gate keeps an incompatible commit from being deployed.
+The runtime gate (`src/lib/schemaGate.ts`) protects a process that starts
+anyway (a manual deploy, a rollback, a schema changed afterwards): `/health`
+and `/health/ready` answer 503 and `/api` answers 503, so Render keeps the
+previous instance; the worker schedules nothing, makes no provider request and
+exits non-zero. Keep both. A code rollback to an older commit is done in
+Render (section 4), not through CI: the pre-deploy gate calls a database that
+is ahead of the commit divergent and blocks it, while the runtime gate accepts
+it.
+
+**Frontend.** fwsb deploys only after `scripts/check-backend-compatibility.mjs`
+confirms the production API is healthy, reports its schema as verified
+(`/health/ready` → `checks.schema.status: "compatible"`), runs a compatible
+bwsb release (`backend-compatibility.json`: same major, at least the minimum
+version) and answers each API contract the frontend needs (fwsb README,
+*Production deployment*). It never touches the database.
+
+**Paths that bypass the gate — keep them closed** (not configured by this repository):
+
+- Render *Auto-Deploy* must stay **Off** for `bwsb-api` and `bwsb-worker`;
+  deploy hooks work with it off.
+- Render Blueprint *Auto Sync*: a pushed `render.yaml` change is applied and
+  redeploys the affected services. Set Auto Sync to *No* (manual sync) if the
+  services are Blueprint-managed; `render.yaml` declares no `autoDeployTrigger`
+  (an existing service keeps its dashboard value).
+- Render dashboard *Manual Deploy* and the hook URLs themselves: anyone holding
+  a hook URL can deploy. Keep them only in the `production` environment;
+  rotate one that was ever stored elsewhere (a local `.env`, a shell script).
+- Vercel: *Redeploy*, *Promote to Production*, project deploy hooks, and
+  `vercel --prod` from any machine with a token. `vercel.json` turns the Git
+  integration off for `main` only; the project's Production Branch must stay
+  `main`.
+- GitHub: an admin bypassing branch protection, or a new workflow file calling
+  a hook (the gate test fails on one).

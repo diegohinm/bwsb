@@ -63,7 +63,7 @@ function fakeDb(catalog: FakeCatalog, calls: string[] = []): SchemaQuery {
       if (sql.includes("unnest($1::text[]) AS t")) {
         return (params[0] as string[]).map((name) => ({ name, present: tables.has(name) })) as T[];
       }
-      if (sql.includes("information_schema.columns")) {
+      if (sql.includes("pg_catalog.pg_attribute")) {
         const [ts, cs] = params as [string[], string[]];
         return ts
           .map((t, i) => ({ table_name: t, column_name: cs[i] }))

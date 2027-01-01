@@ -441,6 +441,15 @@ Nothing in this section has been run. No migration was applied, no service was
 stopped, nothing was deployed. Migration order: `20261217120000` →
 `20261230120000` → `20261230160000` → `20261230180000`.
 
+**Automatic gate (2027-01-01).** CI no longer deploys a commit whose migrations
+production lacks: the *Database Compatibility Check* (docs/RELEASE.md §5)
+compares production with the commit through a read-only role and blocks Deploy
+Production, listing the pending migrations; CI never applies them. Run against
+production on 2027-01-01 (read-only), it named exactly these four and 104
+missing or different objects. After an approved migration, *Re-run failed
+jobs* on the newest `main` run deploys automatically. The runtime gate
+(`schemaGate.ts`, §7.5) remains the second layer.
+
 ### 7.0 Independent security release (RLS), before everything else
 
 There is no confirmed exposure, so this is hardening, not an emergency. It is

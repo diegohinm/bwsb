@@ -242,9 +242,17 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
 
-  deploy:
-    name: Deploy Production
+  # DATABASE COMPATIBILITY CHECK (docs/RELEASE.md). Compares the production
+  # database with THIS commit — migration history, every object its migrations
+  # create, `prisma migrate status` as a second opinion — through a dedicated
+  # read-only role, in a READ ONLY transaction. It never migrates anything:
+  # pending migrations block the deploy and are listed in the job summary; the
+  # operator applies them (docs/RELEASE.md) and re-runs this run's failed jobs.
+  # Any unknown outcome (no secret, no connection, timeout, error) blocks too.
+  schema:
+    name: Database Compatibility Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     needs:
       - lint
@@ -252,7 +260,52 @@ jobs:
       - test
       - integration
       - build
+
+    # Pushes to main (what deploys), and a manual run on main (Actions tab →
+    # Run workflow) to verify the secret or list pending migrations; a manual
+    # run never deploys.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The secret reaches this step only (not npm ci's install scripts).
+      - name: Check the production database against this commit (read-only)
+        env:
+          PRODUCTION_DATABASE_READONLY_URL: ${{ secrets.PRODUCTION_DATABASE_READONLY_URL }}
+          PRODUCTION_DATABASE_CA_CERT: ${{ secrets.PRODUCTION_DATABASE_CA_CERT }}
+        run: node --import tsx scripts/check-production-schema.mjs
+
+
+  deploy:
+    name: Deploy Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # Every check, the Database Compatibility Check included. No
+    # continue-on-error and no status function in `if`, so a failed or skipped
+    # dependency always skips this job and no hook is called.
+    needs:
+      - lint
+      - typecheck
+      - test
+      - integration
+      - build
       - version
+      - schema
 
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
@@ -262,33 +315,34 @@ jobs:
       group: production-deployment
       cancel-in-progress: false
 
+    permissions:
+      contents: read
+
     steps:
-    
-      - name: Deploy API
-        env:
-          DEPLOY_URL: ${{ secrets.RENDER_API_DEPLOY_HOOK_URL }}
-        run: |
-          curl --fail --silent --show-error \
-            "${DEPLOY_URL}&ref=${GITHUB_SHA}"
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      - name: Deploy Worker
-        env:
-          DEPLOY_URL: ${{ secrets.RENDER_WORKER_DEPLOY_HOOK_URL }}
-        run: |
-          curl --fail --silent --show-error \
-            "${DEPLOY_URL}&ref=${GITHUB_SHA}"
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
 
-      # Both hooks pin ref=GITHUB_SHA: API and Worker build the commit that
-      # passed CI, and `npm run build` on Render resolves the version from that
-      # commit's tag. Render builds asynchronously — check GET /version and the
+      - name: Install dependencies
+        run: npm ci
+
+      # scripts/deploy-production.mjs rechecks the database against this commit
+      # right before the hooks, confirms the commit is still main's head, then
+      # calls the API hook and (if Render accepted it) the Worker hook, both
+      # with ref=GITHUB_SHA: API and Worker build the commit that passed CI, and
+      # `npm run build` on Render resolves the version from that commit's tag.
+      # Render builds asynchronously — check GET /version and the
       # "[API] Version:" / "[worker] Version:" startup lines once it finishes.
-      - name: Job summary
+      - name: Recheck the database, then trigger the Render deploys
         env:
+          PRODUCTION_DATABASE_READONLY_URL: ${{ secrets.PRODUCTION_DATABASE_READONLY_URL }}
+          PRODUCTION_DATABASE_CA_CERT: ${{ secrets.PRODUCTION_DATABASE_CA_CERT }}
+          RENDER_API_DEPLOY_HOOK_URL: ${{ secrets.RENDER_API_DEPLOY_HOOK_URL }}
+          RENDER_WORKER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_WORKER_DEPLOY_HOOK_URL }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          {
-            echo "### Render deploy triggered: bwsb \`v${VERSION}\`"
-            echo ""
-            echo "API and Worker deploy hooks were called with \`ref=${GITHUB_SHA}\`."
-            echo "Once Render finishes, \`GET /version\` should report \`${VERSION}\` and commit \`${GITHUB_SHA::7}\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: node --import tsx scripts/deploy-production.mjs

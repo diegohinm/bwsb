@@ -121,12 +121,18 @@ function psql(container, sql) {
   )
 }
 
-async function startDisposableDatabase() {
+/**
+ * A throwaway PostgreSQL on 127.0.0.1 with every migration of `root` applied
+ * from the SQL files (no Prisma history table). Pass 2 runs its tests on it;
+ * scripts/check-production-schema.mjs reads the catalog the migrations produce
+ * from it (with the production major as `image`). Call `remove()` when done.
+ */
+export async function startDisposableDatabase({ image = POSTGRES_IMAGE, root = ROOT } = {}) {
   const name = `bwsb-integration-pg-${process.pid}-${randomBytes(3).toString('hex')}`
   const password = randomBytes(18).toString('hex')
   docker(['run', '--detach', '--rm', '--name', name, '--label', 'yolopulse.integration=disposable',
     '--env', `POSTGRES_PASSWORD=${password}`, '--publish', '127.0.0.1::5432',
-    '--tmpfs', '/var/lib/postgresql/data', POSTGRES_IMAGE])
+    '--tmpfs', '/var/lib/postgresql/data', image])
   const remove = () => spawnSync('docker', ['rm', '--force', name], { stdio: 'ignore' })
   try {
     // The image's init step runs a socket-only server first; TCP on 127.0.0.1
@@ -140,10 +146,10 @@ async function startDisposableDatabase() {
     const port = Number(docker(['port', name, '5432/tcp']).split('\n')[0].split(':').pop())
     if (!Number.isInteger(port) || port <= 0) throw new Error('could not read the disposable PostgreSQL port')
     psql(name, SUPABASE_ROLES_SQL)
-    const names = migrationNames()
+    const names = migrationNames(root)
     for (const migration of names) {
       try {
-        psql(name, readFileSync(path.join(ROOT, 'prisma', 'migrations', migration, 'migration.sql'), 'utf8'))
+        psql(name, readFileSync(path.join(root, 'prisma', 'migrations', migration, 'migration.sql'), 'utf8'))
       } catch (err) {
         throw new Error(`migration ${migration} failed on the disposable database: ${err.message}`, { cause: err })
       }

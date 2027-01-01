@@ -157,11 +157,18 @@ export async function checkSchemaCompatibility(
   );
   const missingTables = tableRows.filter((r) => !r.present).map((r) => r.name);
 
+  // pg_catalog, not information_schema: information_schema.columns lists only
+  // the columns of tables the current role holds a privilege on, so the CI
+  // release gate's read-only role (SELECT on _prisma_migrations only) would see
+  // every column as missing. The owner role the services use sees the same rows
+  // either way.
   const columnRows = await db.query<{ table_name: string; column_name: string }>(
-    `SELECT c.table_name, c.column_name
-       FROM information_schema.columns c
-       JOIN unnest($1::text[], $2::text[]) AS w(t, col) ON w.t = c.table_name AND w.col = c.column_name
-      WHERE c.table_schema = 'public'`,
+    `SELECT c.relname AS table_name, a.attname AS column_name
+       FROM pg_catalog.pg_attribute a
+       JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN unnest($1::text[], $2::text[]) AS w(t, col) ON w.t = c.relname AND w.col = a.attname
+      WHERE n.nspname = 'public' AND a.attnum > 0 AND NOT a.attisdropped`,
     [objects.columns.map(([t]) => t), objects.columns.map(([, c]) => c)],
   );
   const foundColumns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`));
