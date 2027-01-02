@@ -537,6 +537,11 @@ export async function planStream(
     /** Per-thread operation (postComments) instead of the community feed. */
     threadScoped?: boolean;
     readRow?: typeof readCursor;
+    /**
+     * False for a caller that only READS the plan to follow it (the banbet
+     * job), so a probe is counted once, by the job that actually sends it.
+     */
+    countProbe?: boolean;
   } = {},
 ): Promise<StreamPlan> {
   const now = options.now ?? new Date();
@@ -602,7 +607,7 @@ export async function planStream(
   const runs: StreamRun[] = [];
   if (decision.probe) runs.push({ source: decision.probe, role: "probe" });
   if (decision.serve) runs.push({ source: decision.serve, role: "serve" });
-  if (decision.probe) increment("reddit_recovery_probes_total");
+  if (decision.probe && options.countProbe !== false) increment("reddit_recovery_probes_total");
   return {
     resource,
     operation,

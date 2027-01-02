@@ -1,7 +1,11 @@
 import { env } from "../config/env.js";
 import { isMainModule, runJobAsScript, type JobMetadata } from "../lib/jobRunner.js";
 import { ingestBanbetsFromBot } from "../services/arena/banbetIngest.service.js";
-import { syncBanbetBotComments } from "../services/wsb/banbetBotStream.service.js";
+import {
+  botStreamNotRun,
+  planBotCollection,
+  syncBanbetBotComments,
+} from "../services/wsb/banbetBotStream.service.js";
 import { recoverBanbetBettors } from "../services/wsb/banbetParentRecovery.service.js";
 
 /**
@@ -21,6 +25,13 @@ import { recoverBanbetBettors } from "../services/wsb/banbetParentRecovery.servi
  * ingesting fills a table nobody reads, ingesting without collecting can only
  * ever see what the general comment sync happened to catch, and a verdict that
  * never gets reconsidered leaves a resolvable bet unresolved for ever.
+ *
+ * THE PROVIDER MANAGER DECIDES WHO COLLECTS (see `routeBotCollection`). Steps 1
+ * and 4 ask Arctic Shift only while its circuit on the comment stream is
+ * CLOSED. While another provider serves the subreddit-wide comment feed, the
+ * bot's messages arrive through that feed and step 2 reads them from the same
+ * table: no extra request, paid or free, and the archive checkpoint is kept for
+ * the archive's return. Steps 2 and 3 never call a provider.
  *
  * ITS COST IS AT MOST TWO FREE REQUESTS PER TICK. Arctic Shift is unmetered, the bot
  * posts a handful of comments a day, and `maxPages` is 1 here — a tick that
@@ -75,7 +86,9 @@ export async function syncWsbBanbets(): Promise<JobMetadata> {
 
   // One page per tick. A backlog drains over successive ticks instead of
   // turning a routine job into an unbounded crawl.
-  const stream = await syncBanbetBotComments({ maxPages: 1 });
+  const route = await planBotCollection();
+  const archive = route.mode === "archive";
+  const stream = archive ? await syncBanbetBotComments({ maxPages: 1 }) : await botStreamNotRun();
   const ingest = await ingestBanbetsFromBot({ limit: env.WSB_BANBET_FETCH_LIMIT * 5 });
 
   // RECONCILIATION, every tick, because it is free. It reads only verdicts that
@@ -89,7 +102,7 @@ export async function syncWsbBanbets(): Promise<JobMetadata> {
   // ATTRIBUTION, bounded to one batched archive request per tick. Fifty bets a
   // minute clears a thousand-bet backlog inside half an hour without ever
   // looking like a crawl to the archive.
-  const bettors = await recoverBanbetBettors({ limit: 50, batchSize: 50 });
+  const bettors = await recoverBanbetBettors({ limit: 50, batchSize: 50, archive });
 
   const quiet =
     stream.newComments === 0 &&
@@ -121,6 +134,9 @@ export async function syncWsbBanbets(): Promise<JobMetadata> {
     status: verdict.status,
 
     // ── collection ──
+    botCollection: route.mode,
+    botCollectionProvider: route.provider,
+    botCollectionReason: route.reason,
     providerRequests: stream.providerRequests,
     botCommentsFetched: stream.rowsReceived,
     botCommentsStored: stream.newComments,

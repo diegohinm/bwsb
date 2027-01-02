@@ -89,6 +89,13 @@ export interface ParentRecoveryOptions {
    */
   activeFirst?: boolean;
   delayMs?: number;
+  /**
+   * Whether the archive may be asked (pass 2). False while Arctic Shift is not
+   * serving the comment stream: no live provider fetches a comment by id, so
+   * only the free database pass runs, nothing is counted as "not in archive",
+   * and the rest waits for the archive's recovery.
+   */
+  archive?: boolean;
 }
 
 export interface ParentRecoveryResult {
@@ -218,10 +225,11 @@ export async function recoverBanbetBettors(
 
   // ── Pass 2: ask the archive for the rest, in batches ─────────────────────
   const missingIds = parentIds.filter((id) => !stored.has(id));
-  const missingSet = new Set(missingIds);
+  const askArchive = options.archive !== false;
+  const missingSet = new Set(askArchive ? missingIds : []);
   r.needArchive = missingIds.length;
   let fetched = new Map<string, ArcticShiftComment>();
-  if (!dryRun && missingIds.length > 0) {
+  if (!dryRun && askArchive && missingIds.length > 0) {
     try {
       fetched = await fetchCommentsByIds(missingIds, stats, { batchSize, delayMs });
     } catch (err) {

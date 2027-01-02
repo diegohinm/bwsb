@@ -2,6 +2,8 @@ import { env } from "../../config/env.js";
 import { getRedditDataConfig } from "../../config/redditDataConfig.js";
 import { prisma } from "../../lib/prisma.js";
 import { hashAuthor } from "../../repositories/redditContent.repository.js";
+import { planStream, type StreamPlan } from "../reddit/redditSourceRouter.js";
+import { REDDIT_SOURCE_CATALOG, type RedditSourceId } from "../reddit/sources/catalog.js";
 import {
   newRequestStats,
   parentCommentIdFrom,
@@ -82,6 +84,84 @@ export interface BotStreamResult {
 
 const str = (v: unknown): string | null =>
   typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+
+/**
+ * WHO COLLECTS THE BOT'S MESSAGES THIS TICK — decided by the provider manager.
+ *
+ * The author query below exists only on Arctic Shift. It used to run on every
+ * tick whatever the archive's health, so during the outage that began
+ * 2026-12-17 the banbet job failed every minute on the same HTTP 500 while the
+ * subreddit-wide comment feed was being served by another provider.
+ *
+ * The bot's messages are ordinary comments in the subreddit. A provider that
+ * serves the subreddit-wide feed (catalog: `banbetCommandDetection`) collects
+ * them in the comment sync, and `banbetIngest` reads bot messages from
+ * `social_comments` whatever their provider. So:
+ *
+ *   archive    Arctic Shift's circuit on the comment stream is CLOSED: the
+ *              free author query runs, from its own checkpoint, as before.
+ *   delegated  another provider serves the feed: no author query, and the
+ *              checkpoint stays where it is, so once the archive is back the
+ *              query resumes from it and fills the gap for free.
+ *   paused     nothing can serve the feed: no request; the comment sync
+ *              reports the pause and probes the archive on its own cadence.
+ *
+ * Pure: the plan is the one the comment sync reads from durable state.
+ */
+export type BotCollectionRoute =
+  | { mode: "archive"; provider: "arctic_shift"; reason: string }
+  | { mode: "delegated"; provider: RedditSourceId; reason: string }
+  | { mode: "paused"; provider: null; reason: string };
+
+export function routeBotCollection(plan: Pick<StreamPlan, "decision">): BotCollectionRoute {
+  const archive = plan.decision.states.find((s) => s.id === ARCTIC_SHIFT_PROVIDER);
+  if (archive?.state === "CLOSED") {
+    return { mode: "archive", provider: "arctic_shift", reason: "arctic_shift serves the comment stream" };
+  }
+  const serving = plan.decision.serve;
+  if (
+    serving &&
+    serving !== ARCTIC_SHIFT_PROVIDER &&
+    REDDIT_SOURCE_CATALOG[serving].capabilities.banbetCommandDetection
+  ) {
+    return {
+      mode: "delegated",
+      provider: serving,
+      reason: `arctic_shift ${archive?.state ?? "not in the chain"}; bot messages arrive in the ${serving} subreddit-wide comment feed`,
+    };
+  }
+  return { mode: "paused", provider: null, reason: plan.decision.reason };
+}
+
+/** The route for this tick, from the same plan the comment sync follows. No network. */
+export async function planBotCollection(): Promise<BotCollectionRoute> {
+  const plan = await planStream(
+    { community: env.WSB_BANBET_SUBREDDIT, stream: "COMMENTS", threadId: "" },
+    { countProbe: false },
+  );
+  return routeBotCollection(plan);
+}
+
+/** A bot-stream result for a tick that sent no author query. Checkpoint untouched. */
+export async function botStreamNotRun(): Promise<BotStreamResult> {
+  const stored = await readBotCursor();
+  const at = stored?.toISOString() ?? null;
+  return {
+    providerRequests: 0,
+    rowsReceived: 0,
+    newComments: 0,
+    duplicateComments: 0,
+    pages: 0,
+    oldestFetchedAt: null,
+    newestFetchedAt: null,
+    checkpointBefore: at,
+    checkpointAfter: at,
+    reachedEnd: false,
+    dryRun: false,
+    providerThrottles: 0,
+    errors: [],
+  };
+}
 
 export async function readBotCursor(): Promise<Date | null> {
   const cursor = await prisma.redditIngestionCursor.findFirst({
