@@ -100,10 +100,19 @@ async function walkThreadSnapshot(params: {
 //   POST /community-comments {subreddit, pages, after} → {items[], nextCursor} (newest first)
 // https://fetchlayer.dev/documentation/reddit/openapi/content.json
 //   POST /post {url, sort, pages} → {comments[] (nested `children`), moreComments[]}
-// Auth: Authorization: Bearer <key>. 1 credit per page of 25; empty/failed free; 402 = no credits.
+// Auth: Authorization: Bearer <key>. 1 credit per page of 25 (limit>25 just bills more pages);
+// a 2xx empty page is billed too (verified live); failed requests are free; 402 = no credits.
+// /community-comments ignores `before` and has no time filter: every call is the newest page.
 
-function fetchLayerUnits(body: Record<string, unknown>, records: number): number {
-  if (records === 0) return 0; // "empty or failed responses cost nothing"
+/**
+ * Credits one successful FetchLayer page cost. The docs say an empty result is
+ * free, but live checks (2027-01-02) showed an empty /community-posts page
+ * (createdAfter = now) billed 1 credit and reporting pagesScraped: 1. So the
+ * provider's own pagesScraped figure is used whether or not rows came back, and
+ * a 2xx page that does not report it (/post does not) counts as 1. Failed
+ * requests never reach here: the walk settles or releases them in gate.fail.
+ */
+function fetchLayerUnits(body: Record<string, unknown>): number {
   const scraped = num(body, "pagesScraped");
   return scraped !== null && scraped >= 0 ? scraped : 1;
 }
@@ -217,7 +226,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
           );
           const raw = page(envelope, "items", "community-posts");
           const records = parseRecords("fetchlayer", raw, fetchLayerPost(request.community, now), "community-posts");
-          const units = fetchLayerUnits(envelope, raw.length);
+          const units = fetchLayerUnits(envelope);
           return {
             records,
             nextCursor: str(envelope, "nextCursor"),
@@ -242,7 +251,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
           );
           const raw = page(envelope, "items", "community-comments");
           const records = parseRecords("fetchlayer", raw, fetchLayerComment(request.community, now), "community-comments");
-          const units = fetchLayerUnits(envelope, raw.length);
+          const units = fetchLayerUnits(envelope);
           return { records, nextCursor: str(envelope, "nextCursor"), units };
         },
       });
@@ -259,7 +268,7 @@ export const fetchLayerAdapter: RedditSourceAdapter = {
         );
         const raw = page(envelope, "comments", "post");
         const records = parseRecords("fetchlayer", raw, fetchLayerComment(request.community, now, request.threadId), "post");
-        const units = fetchLayerUnits(envelope, raw.length);
+        const units = fetchLayerUnits(envelope);
         return { records, nextCursor: null, units };
       },
     });

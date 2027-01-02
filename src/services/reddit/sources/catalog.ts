@@ -28,12 +28,21 @@ export function isRedditSourceId(value: string): value is RedditSourceId {
   return (REDDIT_SOURCE_IDS as readonly string[]).includes(value);
 }
 
-/** The exact default order the product requires. Mindcase is deliberately absent. */
+/**
+ * The exact default order the product requires, used when
+ * REDDIT_PROVIDER_PRIORITY is unset or empty. Mindcase is deliberately absent.
+ *
+ * Order is preference, not permission: a provider still serves only an
+ * operation its capabilities and verified contract cover, and only when it is
+ * enabled, funded and within the shared budget. SocialTap ahead of FetchLayer
+ * therefore changes nothing for the subreddit-wide comment feed, which
+ * SocialTap does not have.
+ */
 export const DEFAULT_REDDIT_PROVIDER_PRIORITY: readonly RedditSourceId[] = [
   "arctic_shift",
   "pullpush",
-  "fetchlayer",
   "socialtap",
+  "fetchlayer",
   "scrapecreators",
 ];
 
@@ -235,7 +244,7 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
       postIds: true,
       commentIds: true,
       // NOT on the subreddit-wide feed: /community-comments returns
-      // parentFullname = null (per the OpenAPI summary), so continuous comment
+      // parentFullname = null (verified live 2027-01-02: 100 of 100), so continuous comment
       // ingestion stores replies unthreaded. Only a /post thread fetch carries
       // parents. Not an eligibility requirement (see capabilityRequirementsMet).
       parentCommentIds: false,
@@ -251,8 +260,11 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     contracts: {
       // OpenAPI read verbatim: POST /community-posts {subreddit, sort, createdAfter, createdBefore, after, pages, limit}.
       subredditPosts: "verified",
-      // /community-comments parameters came from a summary of the OpenAPI file, not verbatim text.
+      // /community-comments: {subreddit, pages, after} verified live 2027-01-02 (25 per credit,
+      // cursor walk works, `before` ignored). Kept "partial": it has no time filter, so a
+      // window is reached only by walking back from the newest page.
       subredditComments: "partial",
+      // /post sort=new verified live: parents present, but a newest-branch snapshot only.
       postComments: "partial",
       historicalWindow: "unverified",
     },
@@ -261,10 +273,13 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
       unitPriceUsd: 1.99 / 1000,
       recordsPerUnit: 25,
       failedRequestsBilled: false,
-      emptyResponsesBilled: false,
+      // The docs say empty is free; live, an empty /community-posts page billed 1 credit
+      // and reported pagesScraped: 1 (2027-01-02). The adapter settles what it reports.
+      emptyResponsesBilled: true,
       freeCredits: 30,
       plans: ["Pay as you go $1.99 / 1,000 credits (never expire)", "Starter $25/month, 15,000 requests"],
-      usageReporting: "pagesScraped in the response body (1 credit per page).",
+      usageReporting:
+        "pagesScraped in the response body (1 credit per page; absent on /post). Balance: GET /fetchlayer/me/credits (free).",
     },
     pageSize: { posts: 25, comments: 25 },
     rateLimits: "Self-serve plans: no fixed limit; 429 with Retry-After on trial/enterprise limits.",
@@ -274,9 +289,13 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     storageRestrictions: "Provider stores nothing; customer is responsible for storage and redistribution.",
     knownLimitations: [
       "/community-comments: newest first and no sort/time parameter per a SUMMARY of the OpenAPI file (not verbatim); the adapter walks the cursor from newest and stops at the window start.",
-      "/community-comments: parentFullname is always null on that route (summary) — replies are stored without their parent comment id.",
+      "/community-comments: parentFullname is always null on that route (verified live: 100 of 100) — replies are stored without their parent comment id.",
       "createdAfter is inclusive ('at or after'); createdBefore is exclusive and only valid with sort=new.",
       "No fetch by Reddit id.",
+      "Live 2027-01-02: /community-comments ignores `before` (a 39-min-old pivot still returned the newest 25) and has no timestamp filter, so no 'newer than checkpoint' request exists; every call bills the newest page.",
+      "Live: limit=50 returned 50 comments for 2 credits; no more than 25 records per credit on any route.",
+      "Live: /post sort=new pages=2 on a megathread billed 1 credit for 37 comments (all with parents) spanning 4 minutes, with 2,450 left in moreComments: thread coverage is a newest snapshot, not the thread.",
+      "The JSON feed (before= on /new paths) needs a dashboard feed token; not configured, not tested, same 1 credit per 25.",
     ],
     docs: [
       "https://fetchlayer.dev/documentation/reddit/endpoints",
@@ -315,9 +334,11 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
       botResponseRetrieval: false,
     },
     contracts: {
-      // The literal sort value for "new" is inconsistent across its own pages (newest vs new).
+      // The docs disagree on "new" vs "newest"; live 2027-01-02 both were accepted (23 posts, 1 credit).
       subredditPosts: "partial",
       subredditComments: "unverified",
+      // /comments verified live: t1_ ids, parent_id, post_id, author, published_at, since honoured,
+      // but the newest page is not a chronological listing (missed 8 of 25 comments FetchLayer saw).
       postComments: "partial",
       historicalWindow: "unverified",
     },
@@ -335,7 +356,8 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
       ],
       usageReporting: "meta.credits_charged / x-credits-charged and x-credits-remaining headers.",
     },
-    pageSize: { posts: 25, comments: 200 },
+    // Docs say comments up to 200; live, limit=200 was ignored and every page held <= 25.
+    pageSize: { posts: 25, comments: 25 },
     rateLimits: "No plan rate limit; an unpublished per-second safety ceiling returns rate_limited (free).",
     historicalCoverage: "About the newest 1,000 posts per sort; reads public logged-out pages.",
     latency: "Live; cached responses flagged meta.is_cached and free.",
@@ -344,6 +366,10 @@ export const REDDIT_SOURCE_CATALOG: Record<RedditSourceId, RedditSourceCatalogEn
     knownLimitations: [
       "No subreddit-wide comment feed: comments only per thread.",
       "Cursor expires after 1 h (posts) / 24 h (comments).",
+      "Live 2027-01-02: /comments returned 25 per credit (never 200); page 2 of a small thread returned 1 comment for 1 credit.",
+      "Live: an exact repeat request was not served from cache and was billed; an empty answer (since in the future) was billed; a 400 was free.",
+      "Live: sort=new is not chronological — in a 3-minute megathread window it returned 17 of the 25 comments FetchLayer saw, on a small thread 7 of 49.",
+      "search_comments: 10 per credit. query=\"BanBet Created\" found bot confirmations with parent_id; completeness unverified, so it is not wired in.",
     ],
     docs: [
       "https://socialtap.dev/apis/reddit/subreddit-posts/",

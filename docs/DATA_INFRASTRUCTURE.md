@@ -15,8 +15,12 @@ syncRedditPosts / syncRedditComments (worker)
 ```
 
 **Providers** (`services/reddit/sources/catalog.ts`). The default order is
-`arctic_shift → pullpush → fetchlayer → socialtap → scrapecreators`, set by
-`REDDIT_PROVIDER_PRIORITY`. Each catalog entry records the documented contract:
+`arctic_shift → pullpush → socialtap → fetchlayer → scrapecreators`
+(`DEFAULT_REDDIT_PROVIDER_PRIORITY`). `REDDIT_PROVIDER_PRIORITY` overrides it
+when set and non-empty; unknown or repeated names are refused at startup. The
+order is a preference only: each provider still needs its own enable flag,
+key, credits, budget and the capability for the operation, so changing it
+never enables a provider. Each catalog entry records the documented contract:
 endpoints, pagination, billing model and price, rate limits, terms and known
 limitations, with links to the docs it came from. Where an entry is incomplete,
 it says so.
@@ -32,6 +36,32 @@ it says so.
 
 Posts and comments fail over **independently**: each stream has its own plan
 and its own circuit.
+
+**Measured live on 2027-01-02** (FetchLayer 10 credits, SocialTap 13, all in
+the ledger; see the catalog's `knownLimitations`):
+
+| | FetchLayer | SocialTap |
+|---|---|---|
+| Posts per credit | 25 per page; an **empty page is billed** 1 | 23 per credit; empty answers billed |
+| Comments per credit | 25 (`limit` > 25 bills more pages) | 25 (the documented 200 is not honoured) |
+| Subreddit-wide comments | yes, newest first | **none** |
+| Thread comments | `/post`: a newest snapshot, with parents | `/comments`: with parents, **not chronological** |
+| Parent comment id | thread route only | yes |
+| Incremental | cursor walk back from newest; `before` ignored, no time filter | `since` honoured on threads |
+| Repeat request | billed | billed (not served from cache) |
+
+So each operation is served as follows, whatever the order:
+- **Subreddit-wide comments:** FetchLayer. SocialTap is not eligible.
+- **Posts:** SocialTap would serve posts if it were enabled, because it sits
+  ahead in the default order. At about 23 posts per credit and
+  $0.0029 per credit it is not cheaper, so it stays off until enabled on purpose.
+- **Thread comments:** only the degraded thread mode
+  (`REDDIT_THREAD_COMMENTS_FALLBACK_ENABLED`, off), never alongside the
+  community feed.
+
+A FetchLayer walk that spends its page budget before reaching the checkpoint
+records the unread span as `missing` coverage (`reason: page budget (N) spent`).
+Only the span it read is recorded as `complete`.
 
 To enable a provider, all of the following must hold:
 - it is listed in the priority;
@@ -126,7 +156,9 @@ npm run reddit:recover -- --resume <job-id> --max-requests 50
 - **Settlement.** After the response the reservation is settled with the units
   the provider reported (FetchLayer `pagesScraped`, SocialTap
   `meta.credits_charged`, ScrapeCreators `credits_charged`), priced at
-  `<P>_COST_PER_UNIT_USD` (basis `provider_units`).
+  `<P>_COST_PER_UNIT_USD` (basis `provider_units`). A FetchLayer page that
+  returns no rows is still settled at its `pagesScraped` (or 1), because the
+  provider bills it.
 - **Failed requests, conservatively** (`gate.fail`):
   - A definite HTTP error answer from a provider whose docs say failures are
     free (FetchLayer, SocialTap) is **released**.

@@ -52,7 +52,7 @@ const PAID_ENV = {
 describe("source configuration", () => {
   it("defaults to the required order with Mindcase absent and paid providers off", () => {
     const config = buildRedditSourcesConfig({});
-    assert.deepEqual(config.priority, ["arctic_shift", "pullpush", "fetchlayer", "socialtap", "scrapecreators"]);
+    assert.deepEqual(config.priority, ["arctic_shift", "pullpush", "socialtap", "fetchlayer", "scrapecreators"]);
     assert.equal(config.paidProvidersEnabled, false);
     assert.equal(config.providers.fetchlayer.enabled, false);
     assert.equal(config.providers.mindcase.enabled, false);
@@ -570,6 +570,15 @@ describe("live adapters (mocked HTTP)", () => {
     assert.equal(r.items[0]!.redditId, "t3_1abc");
     assert.deepEqual(r.removedRedditIds, ["1abd"]);
     assert.equal(r.reachedWindowStart, true, "createdAfter bounds the listing server-side");
+  });
+
+  it("FetchLayer: an empty page is settled at the credits it reports, not as free", async () => {
+    // Live 2027-01-02: an empty /community-posts page billed 1 credit (pagesScraped: 1).
+    const settled: number[] = [];
+    const recording: SpendGate = { ...freeGate, async settle(_r, actual) { settled.push(actual.units); return 0; } };
+    respond({ items: [], nextCursor: null, pagesScraped: 1 });
+    await fetchLayerAdapter.fetch({ ...request("POSTS"), gate: recording });
+    assert.deepEqual(settled, [1]);
   });
 
   it("FetchLayer: a body without the documented array is invalid_response, not 'no data'", async () => {
